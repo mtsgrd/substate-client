@@ -1,7 +1,7 @@
 mod context;
 mod origins;
 pub(crate) use context::Comparison;
-pub use context::repository_name;
+pub use context::{SetupIssue, repository_name, setup_issue};
 
 use crate::Fingerprints;
 use std::collections::BTreeMap;
@@ -155,10 +155,7 @@ impl Checkout {
         let state = self.state()?;
         let selected = comparison.resolve(&self.root)?;
         let git = selected.context(&self.root, &state)?;
-        let base = output(
-            &self.root,
-            &["merge-base", &state.head, "--", &selected.base],
-        )?;
+        let base = selected.merge_base(&self.root, &state.head)?;
         let base = utf8(&base)?.trim_end();
         // A staged edit remains live even when the file on disk has been
         // restored to its base contents. Both views use base coordinates.

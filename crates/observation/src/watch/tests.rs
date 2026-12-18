@@ -12,6 +12,8 @@ use worktrees::{FILE, ORIGINAL, Repo, git};
 
 mod labels;
 mod origins;
+#[cfg(unix)]
+mod setup;
 mod transitions;
 
 impl Repo {

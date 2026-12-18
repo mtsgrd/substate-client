@@ -6,7 +6,6 @@ use rustix::process::getppid;
 use std::io::{self, Write};
 use std::time::Duration;
 use substate_client::{output::public as output, remote::Remote};
-use substate_observation::discover;
 use substate_protocol::{
     SessionId,
     public::{self, Operation, Overlap, State, View},
@@ -50,7 +49,8 @@ fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
         stream,
         Request::PublicRegistration {
             id: SessionId(name.to_owned()),
-            checkout: discover(std::env::current_dir()?)?,
+            checkout: crate::git_setup::discover(&std::env::current_dir()?)
+                .map_err(io::Error::other)?,
         },
         &mut id,
     )?;

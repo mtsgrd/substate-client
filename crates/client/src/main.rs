@@ -2,6 +2,7 @@
 mod args;
 mod codex;
 mod daemon;
+mod git_setup;
 mod groups;
 mod live;
 mod local_groups;
@@ -51,6 +52,9 @@ Substate
       Shared jobs require the organisation owner to confirm.
   substate start --session NAME [--title TEXT] [--repository-name LABEL]
       Register the worktree. Only your personal dashboard receives these labels.
+      Compare against the selected remote's default branch or local main if
+      there are no remotes. With several remotes, choose one first with
+      git config --local substate.remote NAME.
       The repository defaults to owner/repository from a supported Git remote.
       A title is optional. Your local session name stays on this machine.
       Repeat start to edit labels. Omit a flag to keep its value or pass \"\" to
@@ -286,8 +290,8 @@ fn login(words: &[&str]) -> io::Result<()> {
     if fixture_mode()? {
         return Err(io::Error::other("login requires a live worktree"));
     }
-    let (root, repository) = substate_observation::discover(std::env::current_dir()?)
-        .map_err(|_| io::Error::other("login requires a Git worktree"))?;
+    let (root, repository) =
+        git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
     let home = Home::base()?;
     if home.path().canonicalize()?.starts_with(&root) {
         return Err(io::Error::other(

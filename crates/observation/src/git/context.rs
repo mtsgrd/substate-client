@@ -7,6 +7,43 @@ use std::path::Path;
 use substate_protocol::github::GitContext;
 use substate_protocol::validate_repository_name;
 
+/// Actionable setup failures. No repository data is embedded in an issue.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetupIssue {
+    RemoteChoice,
+    RemoteHead,
+    LocalMain,
+    NoCommit,
+    NoMergeBase,
+}
+
+impl std::fmt::Display for SetupIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::RemoteChoice => {
+                "select one remote with git config --local substate.remote <name>"
+            }
+            Self::RemoteHead => "remote default unknown, specify the comparison branch explicitly",
+            Self::LocalMain => "no local main branch, specify the comparison branch explicitly",
+            Self::NoCommit => "no commit at HEAD",
+            Self::NoMergeBase => "no merge base with the comparison branch",
+        })
+    }
+}
+
+impl std::error::Error for SetupIssue {}
+
+impl SetupIssue {
+    fn error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, self)
+    }
+}
+
+/// Classify known setup errors without interpreting or exposing arbitrary I/O text.
+pub fn setup_issue(error: &io::Error) -> Option<SetupIssue> {
+    error.get_ref()?.downcast_ref().copied()
+}
+
 pub(crate) enum Comparison {
     Explicit(String),
     Remote,
@@ -20,7 +57,18 @@ pub(super) struct Selection {
 
 impl Comparison {
     pub(crate) fn check(&self, dir: &Path) -> io::Result<()> {
-        self.resolve(dir).map(drop)
+        // Explicit bases may arrive later. For automatic setup, give the
+        // caller a useful error before it registers an unusable watch.
+        if matches!(self, Self::Explicit(_)) {
+            return self.resolve(dir).map(drop);
+        }
+        let head = commit_at(dir, "HEAD")?.ok_or_else(|| SetupIssue::NoCommit.error())?;
+        let selected = self.resolve(dir)?;
+        // symbolic-ref can succeed even after the target was pruned.
+        if selected.remote.is_some() && commit_at(dir, &selected.base)?.is_none() {
+            return Err(SetupIssue::RemoteHead.error());
+        }
+        selected.merge_base(dir, &head).map(drop)
     }
 
     pub(super) fn resolve(&self, dir: &Path) -> io::Result<Selection> {
@@ -32,20 +80,14 @@ impl Comparison {
                 let head = format!("{prefix}HEAD");
                 let target = optional_output(dir, &["symbolic-ref", "--quiet", &head])?;
                 if !target.is_some_and(|t| t.starts_with(prefix.as_bytes())) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "remote default unknown, specify the comparison branch explicitly",
-                    ));
+                    return Err(SetupIssue::RemoteHead.error());
                 }
                 head
             }
             (Self::Automatic, None) => {
                 let main = "refs/heads/main";
                 if optional_output(dir, &["show-ref", "--verify", "--quiet", main])?.is_none() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "no local main branch, specify the comparison branch explicitly",
-                    ));
+                    return Err(SetupIssue::LocalMain.error());
                 }
                 main.to_owned()
             }
@@ -82,13 +124,15 @@ fn selected_remote(dir: &Path) -> io::Result<Option<String>> {
     } else if let (first, None) = (names.next(), names.next()) {
         return Ok(first.map(str::to_owned));
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "select one remote with git config --local substate.remote <name>",
-    ))
+    Err(SetupIssue::RemoteChoice.error())
 }
 
 impl Selection {
+    pub(super) fn merge_base(&self, dir: &Path, head: &str) -> io::Result<Vec<u8>> {
+        optional_output(dir, &["merge-base", head, "--", &self.base])?
+            .ok_or_else(|| SetupIssue::NoMergeBase.error())
+    }
+
     pub(super) fn context(
         &self,
         dir: &Path,
@@ -145,21 +189,22 @@ fn tracking_head(dir: &Path, remote: &str, reference: &str) -> io::Result<Option
     if name != remote || !tracking.starts_with(&format!("refs/remotes/{remote}/")) {
         return Ok(None);
     }
-    let Some(oid) = optional_output(
+    Ok(commit_at(dir, tracking)?.filter(|oid| is_sha1(oid)))
+}
+
+fn commit_at(dir: &Path, reference: &str) -> io::Result<Option<String>> {
+    let oid = optional_output(
         dir,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
             "--end-of-options",
-            &format!("{tracking}^{{commit}}"),
+            &format!("{reference}^{{commit}}"),
         ],
-    )?
-    else {
-        return Ok(None);
-    };
-    let oid = utf8(&oid)?.trim_end();
-    Ok(is_sha1(oid).then(|| oid.to_owned()))
+    )?;
+    oid.map(|bytes| Ok(utf8(&bytes)?.trim_end().to_owned()))
+        .transpose()
 }
 
 /// Suggest an owner/repository label for this worktree's personal dashboard.

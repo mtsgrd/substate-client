@@ -1295,6 +1295,136 @@ fn labelled_start(server: &Server, root: &Path, name: &str, flags: &[&str]) -> i
 }
 
 #[test]
+fn failed_remote_setup_stays_local_and_retries_with_the_same_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service);
+    let repo = Repo::new();
+    let git = |args: &[&str]| worktrees::git(&repo.linked, args);
+    let start = || {
+        labelled_start(
+            &server,
+            &repo.linked,
+            "private-session",
+            &["--title", "private-title"],
+        )
+    };
+    git(&["remote", "add", "origin", repo.main.to_str().unwrap()]);
+    git(&[
+        "remote",
+        "add",
+        "private-fork",
+        "https://private-user@example.invalid/private-repo",
+    ]);
+    let choice = start().unwrap_err().to_string();
+    assert!(choice.contains("git remote") && choice.contains("substate.remote"));
+    git(&[
+        "config",
+        "--local",
+        "--replace-all",
+        "substate.remote",
+        "origin",
+    ]);
+    let head = start().unwrap_err().to_string();
+    assert!(
+        head.contains("git fetch origin") && head.contains("git remote set-head origin --auto")
+    );
+    let log = server.send(Request::Diagnostics).unwrap();
+    for text in [choice, head, log] {
+        assert!(!text.contains("private-") && !text.contains(repo.main.to_str().unwrap()));
+    }
+    assert!(reports.try_recv().is_err());
+    assert!(!home.checkpoint(false).exists());
+    git(&["fetch", "origin"]);
+    git(&["remote", "set-head", "origin", "--auto"]);
+    start().unwrap();
+    let (_, work) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    assert_eq!(work.base, repo.base);
+    assert_eq!(work.task_title.as_deref(), Some("private-title"));
+}
+
+#[test]
+fn local_setup_errors_distinguish_missing_commits_branches_and_shared_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service);
+    let repo = Repo::new();
+    let start = || server.session(Action::Start, "new", &repo.linked);
+    let failure = || start().unwrap_err().to_string();
+    worktrees::git(&repo.linked, &["switch", "--orphan", "new"]);
+    assert!(failure().contains("first commit"));
+    worktrees::git(&repo.linked, &["commit", "--allow-empty", "-m", "root"]);
+    assert!(failure().contains("no common ancestor"));
+    worktrees::git(&repo.main, &["branch", "-m", "old-main"]);
+    assert!(failure().contains("git branch main BASE"));
+    assert!(reports.try_recv().is_err());
+    let base = worktrees::git(&repo.linked, &["rev-parse", "HEAD"]);
+    worktrees::git(&repo.linked, &["branch", "main", &base]);
+    start().unwrap();
+    assert_eq!(reports.recv_timeout(REQUEST_TIMEOUT).unwrap().1.base, base);
+}
+
+fn stage_unsupported_path(repo: &Repo) -> &'static str {
+    let name = "tracked-private\tfile";
+    fs::write(repo.linked.join(name), "private contents").unwrap();
+    worktrees::git(&repo.linked, &["add", name]);
+    name
+}
+
+#[test]
+fn rejected_first_snapshot_does_not_leave_a_reporting_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service);
+    let repo = Repo::new();
+    let name = stage_unsupported_path(&repo);
+    let start = || server.session(Action::Start, "new", &repo.linked);
+    let error = start().unwrap_err().to_string();
+    assert!(error.contains("git status") && !error.contains("private"));
+    assert!(server.send(Request::Status).unwrap().contains("active=0"));
+    assert!(reports.try_recv().is_err());
+    worktrees::git(&repo.linked, &["mv", name, "valid"]);
+    assert!(
+        server
+            .session(Action::Read, "new", &repo.linked)
+            .unwrap_err()
+            .to_string()
+            .contains("substate start")
+    );
+    start().unwrap();
+    let (_, work) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    assert!(work.files.contains_key("valid"));
+}
+
+#[test]
+fn a_broken_scan_after_restart_only_rejects_new_registrations() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    server
+        .session(Action::Start, "existing", &repo.linked)
+        .unwrap();
+    let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    drop(server);
+    let name = stage_unsupported_path(&repo);
+    let server = Server::start(home.path(), &home, service);
+    let error = server
+        .session(Action::Start, "new", &repo.linked)
+        .unwrap_err();
+    assert!(error.to_string().contains("git status"));
+    assert!(server.send(Request::Status).unwrap().contains("active=1"));
+    worktrees::git(&repo.linked, &["mv", name, "valid"]);
+    let (same, work) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    assert_eq!(actor, same);
+    assert!(work.files.contains_key("valid"));
+}
+
+#[test]
 fn repeated_start_edits_and_clears_labels_without_changing_identity_or_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo_with_origin();

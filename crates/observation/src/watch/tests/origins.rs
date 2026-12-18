@@ -88,6 +88,89 @@ fn deletion_requires_absence_in_the_index_and_on_disk() {
 }
 
 #[test]
+fn shared_file_directory_swaps_keep_the_deleted_paths_through_a_merge() {
+    let repo = Repo::new();
+    repo.git(&["rm", "old", FILE]);
+    fs::create_dir(repo.linked.join("old")).unwrap();
+    repo.write("old/module", "split module\n");
+    repo.write("src", "collapsed module\n");
+    repo.git(&["add", "old", "src"]);
+    let shared = commit(&repo, "reorganise modules");
+
+    repo.git(&["switch", "-c", "integration", "main"]);
+    repo.write("data", "\0other");
+    commit(&repo, "unrelated");
+    repo.git(&["merge", "--no-edit", "topic"]);
+    let mut observer = GitObserver::new(&repo.linked, "main").unwrap();
+    let merged = observer.rescan().unwrap();
+    for path in ["old", "old/module", FILE, "src"] {
+        assert_eq!(merged.origins.get(path), Some(&shared), "{path}");
+    }
+
+    // A real file restored at the old location is a new local edit.
+    repo.git(&[
+        "restore",
+        "--source",
+        "main",
+        "--staged",
+        "--worktree",
+        "--",
+        "old",
+    ]);
+    repo.write("old", "independent\n");
+    let edited = observer.rescan().unwrap();
+    assert!(edited.files.contains_key("old"));
+    assert!(!edited.origins.contains_key("old"));
+    assert_eq!(edited.origins[FILE], shared);
+}
+
+#[test]
+fn a_cherry_pick_and_an_inherited_change_have_different_origins() {
+    let repo = Repo::new();
+    repo.write(FILE, "shared bytes\n");
+    let original = commit(&repo, "change the file");
+    repo.git(&["switch", "-c", "picked", "main"]);
+    repo.write("old", "different parent\n");
+    commit(&repo, "unrelated");
+    repo.git(&["cherry-pick", &original]);
+    let picked = repo.git(&["rev-parse", "HEAD"]);
+    let mut observer = repo.observe();
+    let independent = observer.rescan().unwrap();
+    assert_ne!(original, picked);
+    assert_eq!(independent.origins[FILE], picked);
+
+    repo.git(&["switch", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "inherited"]);
+    let inherited = observer.rescan().unwrap();
+    assert_eq!(inherited.files[FILE], independent.files[FILE]);
+    assert_eq!(inherited.origins[FILE], original);
+    repo.write(FILE, "independent edit\n");
+    assert!(!observer.rescan().unwrap().origins.contains_key(FILE));
+    repo.write(FILE, "shared bytes\n");
+    assert_eq!(observer.rescan().unwrap().origins[FILE], original);
+}
+
+#[cfg(unix)]
+#[test]
+fn untracked_replacements_do_not_prove_a_committed_file_directory_swap() {
+    let repo = Repo::new();
+    repo.git(&["rm", "old", FILE]);
+    repo.write("older", "similar name\n");
+    repo.git(&["add", "older"]);
+    let deleted = commit(&repo, "remove files");
+    let mut observer = GitObserver::new(&repo.linked, "main").unwrap();
+    assert_eq!(observer.rescan().unwrap().origins[FILE], deleted);
+
+    fs::create_dir(repo.linked.join("old")).unwrap();
+    repo.write("old/untracked", "new module\n");
+    std::os::unix::fs::symlink("missing", repo.linked.join("src")).unwrap();
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.origins, [("older".into(), deleted)].into());
+    assert!(work.files.contains_key(FILE));
+    assert!(work.files.contains_key("old"));
+}
+
+#[test]
 fn a_real_merge_inherits_both_sides_and_their_shared_ancestor() {
     let repo = Repo::new();
     repo.write("data", "\0common");

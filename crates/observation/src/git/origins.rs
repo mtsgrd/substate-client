@@ -91,18 +91,6 @@ fn clean_paths(root: &Path, mut paths: BTreeMap<&str, &Change>) -> Option<Origin
     if paths.is_empty() {
         return Some(origins);
     }
-    // A committed deletion can be shadowed by an untracked or ignored
-    // file. Require absence on disk as well as absence from the index.
-    for (&path, change) in &paths {
-        if change.mode == "000000"
-            && root
-                .join(path)
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            origins.insert(path.to_owned(), change.commit.clone());
-        }
-    }
     let output = git(root)
         .args([
             "--literal-pathspecs",
@@ -140,5 +128,35 @@ fn clean_paths(root: &Path, mut paths: BTreeMap<&str, &Change>) -> Option<Origin
             origins.remove(path);
         }
     }
+    // A staged replacement has already disqualified the deletion. Check
+    // the disk against proven live entries before adding any deletions.
+    let removed: Vec<_> = paths
+        .into_iter()
+        .filter(|(path, change)| change.mode == "000000" && deleted(root, path, &origins))
+        .map(|(path, change)| (path.to_owned(), change.commit.clone()))
+        .collect();
+    origins.extend(removed);
     Some(origins)
+}
+
+fn deleted(root: &Path, path: &str, clean: &Origins) -> bool {
+    // Walk only as far as the first missing component or leaf. Never
+    // follow a replacement symlink. A clean file can replace a directory
+    // containing this path, but an untracked or dirty one proves nothing.
+    let parents = path.match_indices('/').map(|(end, _)| &path[..end]);
+    for part in parents.chain(std::iter::once(path)) {
+        match root.join(part).symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return part != path && clean.contains_key(part),
+            Err(error) => return error.kind() == io::ErrorKind::NotFound,
+        }
+    }
+
+    // A directory replaced a file. Require a proven descendant so an
+    // unrelated untracked directory cannot stand in for committed work.
+    let prefix = format!("{path}/");
+    clean
+        .range(prefix.clone()..)
+        .next()
+        .is_some_and(|(child, _)| child.starts_with(&prefix))
 }

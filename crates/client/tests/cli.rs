@@ -767,7 +767,9 @@ fn login_validates_the_worktree_and_fresh_home_before_contacting_a_service() {
     let local = ["--local", "8443", "--cert", "missing.pem"];
     assert!(run.cli(&["--help"]).contains("substate login"));
     assert!(login(&["--local", "8443"]).contains("usage"));
-    assert!(login(&local).contains("Git worktree"));
+    let error = login(&local);
+    assert!(error.contains("Git worktree") && error.contains("git status"));
+    assert!(!error.contains(dir.to_str().unwrap()));
     init_repo(&dir);
     assert!(login(&local).contains("certificate"));
     let token = run.home.join("token");

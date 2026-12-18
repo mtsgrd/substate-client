@@ -1,13 +1,13 @@
 //! A local name identifies a registration in one worktree. Only its random
 //! session ID crosses the service boundary. The owner-only checkpoint keeps
 //! enough information to verify and reopen the same checkout after a crash.
-use crate::{Action, args::Labels, state::State, trace::Trace};
+use crate::{Action, args::Labels, git_setup, state::State, trace::Trace};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use substate_client::behavior::{Link, Tracker};
-use substate_observation::{HunkFingerprint, LiveObserver, discover, new_report_id};
+use substate_observation::{HunkFingerprint, LiveObserver, new_report_id};
 use substate_protocol::{
     Advice, Audience, MachineId, PersonId, Registration, ReportId, Scope, Service, SessionId,
     WorkingSet, diagnostics::Event, keys,
@@ -42,6 +42,9 @@ pub struct Binding {
 #[derive(Default)]
 struct Activity {
     tracker: Tracker<HunkFingerprint>,
+    // Only a new registration can be discarded on a failed first scan.
+    // Restored sessions and later gaps must retain their identity and cursor.
+    starting: bool,
     recovering: bool,
     published: Option<ReportId>,
     retry: Duration,
@@ -209,11 +212,7 @@ impl Binding {
             // End atomically retires the working set, subscriptions and
             // leases. Any subsequent report would reactivate this actor.
             match service.keys(&self.actor, keys::Operation::End) {
-                Ok(_) => {
-                    trace.event(Event::WatchStop, now, Some(id), 0);
-                    trace.event(Event::End, now, Some(id), 0);
-                    return true;
-                }
+                Ok(_) => return true,
                 Err(_) => self.connection(false, now, trace, id),
             }
         }
@@ -241,7 +240,7 @@ struct Tree {
     observer: LiveObserver,
     default_name: Option<String>,
     last: Option<WorkingSet>,
-    retry: Option<Duration>,
+    failure: Option<(Duration, &'static str)>,
     changed: bool,
     gap: bool,
 }
@@ -250,9 +249,11 @@ impl Tree {
     fn poll(&mut self, now: Duration) {
         self.changed = false;
         self.gap = false;
-        if self.retry.is_some_and(|at| now >= at) {
+        if let Some((at, _)) = &mut self.failure
+            && now >= *at
+        {
             let _ = self.observer.request_rescan();
-            self.retry = Some(now + RETRY);
+            *at = now + RETRY;
         }
         match self.observer.poll() {
             Ok(Some(work)) => {
@@ -270,12 +271,12 @@ impl Tree {
                     self.default_name = substate_observation::repository_name(self.observer.root());
                 }
                 self.last = Some(work);
-                self.retry = None;
+                self.failure = None;
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
                 self.gap = true;
-                self.retry = Some(now + RETRY);
+                self.failure = Some((now + RETRY, git_setup::watch_error(&error)));
             }
         }
     }
@@ -284,11 +285,22 @@ impl Tree {
 #[derive(Default)]
 pub struct Live {
     trees: BTreeMap<PathBuf, Tree>,
+    // A failed first scan must not opt the whole repository into later reads.
+    opting_in: bool,
+    // All clients waiting for this tick's failed starts receive the same error.
+    rejected: BTreeMap<SessionId, &'static str>,
 }
 
 impl Live {
+    pub fn rejection(&self, id: &SessionId) -> Option<&'static str> {
+        self.rejected.get(id).copied()
+    }
+
     pub fn deadline(&self, state: &State, now: Duration) -> Option<Duration> {
-        let retries = self.trees.values().filter_map(|t| t.retry);
+        let retries = self
+            .trees
+            .values()
+            .filter_map(|t| t.failure.map(|(at, _)| at));
         let timers = state.sessions.values().flat_map(|s| {
             let b = s.binding.as_ref().unwrap();
             let next = (b.run.retry > now).then_some(b.run.retry);
@@ -323,10 +335,12 @@ impl Live {
 
     fn open(&mut self, root: &Path, scope: &Scope) -> Result<(), &'static str> {
         if !self.trees.contains_key(root) {
-            let observer =
-                LiveObserver::new(root, None, false).map_err(|_| "cannot watch Git worktree")?;
+            let observer = LiveObserver::new(root, None, false)
+                .map_err(|error| git_setup::watch_error(&error))?;
             if observer.repository() != &scope.repository || observer.root() != root {
-                return Err("worktree identity changed");
+                return Err(
+                    "worktree identity changed. Check `git worktree list` and retry in the intended checkout.",
+                );
             }
             self.trees.insert(
                 root.to_owned(),
@@ -334,7 +348,7 @@ impl Live {
                     observer,
                     default_name: None,
                     last: None,
-                    retry: None,
+                    failure: None,
                     changed: false,
                     gap: false,
                 },
@@ -356,7 +370,7 @@ impl Live {
         if state.scope.is_none() && !action.starts() {
             return Err("run substate start --session NAME to opt in this repository");
         }
-        let (root, repository) = discover(dir).map_err(|_| "expected a Git worktree")?;
+        let (root, repository) = git_setup::discover(dir)?;
         state.check_repository(&repository)?;
         if let Some(binding) = state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
             if binding.root != root {
@@ -400,9 +414,13 @@ impl Live {
             labels: Labels::default(),
             revision: None,
             terms: BTreeMap::new(),
-            run: Activity::default(),
+            run: Activity {
+                starting: true,
+                ..Activity::default()
+            },
         };
         binding.update_labels(action, &self.trees[&binding.root])?;
+        self.opting_in |= state.scope.is_none();
         state.scope = Some(scope);
         state.register(id).binding = Some(binding);
         Ok(())
@@ -447,6 +465,28 @@ impl Live {
         events
     }
 
+    fn close_sessions(
+        &mut self,
+        state: &mut State,
+        closed: &[SessionId],
+        trace: &mut Trace,
+        now: Duration,
+    ) -> bool {
+        if closed.is_empty() && self.rejected.is_empty() {
+            return false;
+        }
+        for id in closed.iter().chain(self.rejected.keys()) {
+            trace.event(Event::WatchStop, now, Some(id), 0);
+            trace.event(Event::End, now, Some(id), 0);
+            state.end(id, now);
+        }
+        if self.opting_in && state.sessions.is_empty() {
+            state.scope = None;
+            self.opting_in = false;
+        }
+        true
+    }
+
     /// Observe only active registrations. Neither server polling nor one
     /// session's wait is evidence for any other session.
     pub fn tick(
@@ -487,12 +527,8 @@ impl Live {
                 trace.event(Event::WatchStart, now, Some(id), 0);
             }
         }
-        for id in closed {
-            state.end(&id, now);
-            dirty = true;
-        }
         self.trees.retain(|root, _| roots.contains_key(root));
-
+        self.rejected.clear();
         for tree in self.trees.values_mut() {
             tree.poll(now);
         }
@@ -509,7 +545,15 @@ impl Live {
                     trace.linked(event, now, Some(id), link);
                 }
             }
+            if let Some((_, error)) = tree.failure {
+                if b.run.starting {
+                    self.rejected.insert(id.clone(), error);
+                }
+                continue;
+            }
             let Some(work) = &tree.last else { continue };
+            b.run.starting = false;
+            self.opting_in = false;
             // Initial reads, shared checkout changes and reconciliation
             // after a gap cannot be attributed to an individual agent.
             if tree.changed && b.ready() && roots[&b.root] == 1 && !tree.gap && !b.offline() {
@@ -523,7 +567,7 @@ impl Live {
                     trace.linked(event, now, Some(id), link);
                 }
             }
-            if now < b.run.retry || tree.retry.is_some() {
+            if now < b.run.retry {
                 continue;
             }
             let reconnect = b.offline();
@@ -543,7 +587,7 @@ impl Live {
                 let _ = tree.observer.request_rescan();
             }
         }
-        dirty
+        self.close_sessions(state, &closed, trace, now) || dirty
     }
 }
 

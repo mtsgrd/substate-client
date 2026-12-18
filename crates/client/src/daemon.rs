@@ -72,6 +72,14 @@ impl Peer {
 }
 
 impl Subscription {
+    fn closed(&self, live: &Live, stream: &UnixStream) {
+        if let Some(error) = live.rejection(&self.id) {
+            let _ = send(stream, &Reply::Error(error.into()));
+        } else if matches!(self.action, Action::End | Action::Peek | Action::Codex) {
+            let _ = send(stream, &Reply::Done);
+        }
+    }
+
     // Some completes this poll and says whether to keep the peer connected.
     fn defer(&mut self, binding: &crate::live::Binding, stream: &UnixStream) -> Option<bool> {
         if binding.ending() && self.action != Action::End {
@@ -452,9 +460,7 @@ impl<S: Service> Daemon<'_, S> {
             return Ok(true);
         };
         let Some(session) = self.state.sessions.get_mut(&sub.id) else {
-            if matches!(sub.action, Action::End | Action::Peek | Action::Codex) {
-                let _ = send(&peer.stream, &Reply::Done);
-            }
+            sub.closed(&self.live, &peer.stream);
             return Ok(false);
         };
         // Keep the same waiter and live stream while Desktop finishes a turn.
