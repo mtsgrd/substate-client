@@ -236,8 +236,13 @@ that runs Substate, including any shell that starts an agent. The setting
 applies to each invocation without restarting the daemon. The CLI also
 honours `DO_NOT_TRACK`.
 
-- Hosted `login`, `start`, `read`, `wait` and `end` report only the command
-  and whether it succeeded. Each event gets a new random ID. Local services,
+- Hosted `login`, `start` and `end` report the command, whether it
+  succeeded and a random install ID. `read` and `wait` are not reported.
+  The CLI makes the ID once and keeps it in the private home as
+  `analytics-id`, so counts from one install can be told from another's.
+  It names no account, machine or repository, and the service forwards
+  only a digest of it. Delete the file to start a new one. Clients
+  before this change sent a new random ID with each event. Local services,
   offline commands, fixtures and diagnostic reports never send analytics.
 - On substate.dev, use the **Website analytics** switch under **Questions**
   or **Personal → Setup**. Turning it off saves the preference for this
@@ -308,7 +313,7 @@ that session. To remove a paired client's access, open **Personal → Setup** in
 dashboard, find it under **Devices**, choose **Revoke** and confirm.
 
 The service receives generated session IDs, repository labels, optional task titles, tracked paths and ranges, Git metadata
-including commit IDs for clean paths, and shared state you write. Keep
+including commit IDs for clean paths and for the base of edited ones, and shared state you write. Keep
 secrets out of those fields. Source contents, diffs, prompts and local
 diagnostics stay on your machine. Workspace history can remain on the
 service until deletion.

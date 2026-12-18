@@ -1169,38 +1169,53 @@ fn reply_to_start(socket: &UnixListener, success: bool) {
     writeln!(stream, "{reply}").unwrap();
 }
 
-#[test]
-fn command_counts_are_anonymous_and_the_invoking_shell_can_disable_them() {
-    use serde_json::{Value, json};
-    use std::os::unix::net::UnixDatagram;
-
-    // A fake daemon with no pairing or network. Inspect the separate
-    // completion frame even when the real command contains private labels.
+/// A fake daemon with no pairing or network, and the socket its counts
+/// arrive on: the separate completion frame can be inspected even when
+/// the real command contains private labels.
+fn counting_daemon() -> (
+    tempfile::TempDir,
+    UnixListener,
+    std::os::unix::net::UnixDatagram,
+) {
     let home = tempfile::tempdir().unwrap();
     fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let socket = UnixListener::bind(home.path().join("daemon.sock")).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let usage = UnixDatagram::bind(home.path().join("usage.sock")).unwrap();
+    let usage = std::os::unix::net::UnixDatagram::bind(home.path().join("usage.sock")).unwrap();
     usage.set_nonblocking(true).unwrap();
+    (home, socket, usage)
+}
+
+fn session_command(home: &std::path::Path, verb: &str) -> Command {
+    let mut cmd = Command::new(cli_path());
+    cmd.env_clear()
+        .env("SUBSTATE_HOME", home)
+        .args([verb, "--session", "private"])
+        .stderr(Stdio::piped());
+    cmd
+}
+
+#[test]
+fn command_counts_carry_one_install_value_and_the_invoking_shell_can_disable_them() {
+    use serde_json::{Value, json};
+
+    let (home, socket, usage) = counting_daemon();
+    let mut installs = Vec::new();
     for (enabled, success) in [(true, true), (true, false), (false, true)] {
-        let mut cmd = Command::new(cli_path());
-        cmd.env_clear()
-            .env("SUBSTATE_HOME", home.path())
-            .args(["start", "--session", "private", "--title", "secret"])
-            .stderr(Stdio::piped());
+        let mut cmd = session_command(home.path(), "start");
+        cmd.args(["--title", "secret"]);
         if !enabled {
             cmd.env("SUBSTATE_ANALYTICS", "0");
         }
         let child = cmd.spawn().unwrap();
         reply_to_start(&socket, success);
         assert_eq!(finish(child).status.success(), success);
-        let mut buf = [0; 128];
+        let mut buf = [0; 256];
         if enabled {
             let n = usage.recv(&mut buf).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<Value>(&buf[..n]).unwrap(),
-                json!({"command":"start","success":success})
-            );
+            let mut sent = serde_json::from_slice::<Value>(&buf[..n]).unwrap();
+            installs.push(sent.as_object_mut().unwrap().remove("install").unwrap());
+            assert_eq!(sent, json!({"command":"start","success":success}));
         }
         assert_eq!(
             usage.recv(&mut buf).unwrap_err().kind(),
@@ -1211,6 +1226,24 @@ fn command_counts_are_anonymous_and_the_invoking_shell_can_disable_them() {
             std::io::ErrorKind::WouldBlock
         );
     }
+    // The same home sends the same value each time, kept for its owner alone.
+    assert_eq!(installs[0].as_array().unwrap().len(), 16);
+    assert_eq!(installs[0], installs[1]);
+    let kept = fs::metadata(home.path().join("analytics-id")).unwrap();
+    assert_eq!((kept.len(), kept.permissions().mode() & 0o777), (16, 0o600));
+}
+
+#[test]
+fn a_read_is_not_counted() {
+    let (home, socket, usage) = counting_daemon();
+    let child = session_command(home.path(), "read").spawn().unwrap();
+    reply_to_start(&socket, true);
+    finish(child);
+    assert_eq!(
+        usage.recv(&mut [0; 256]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!home.path().join("analytics-id").exists());
 }
 
 #[path = "../../../tests/fixtures/worktrees.rs"]

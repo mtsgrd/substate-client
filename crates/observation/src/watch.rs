@@ -145,8 +145,10 @@ impl Scan {
             && !edited
             && let Some(last) = &self.last
             && work.base == last.base
+            && work.insertions == last.insertions
             && work.git == last.git
             && work.origins == last.origins
+            && work.bases == last.bases
             && work.files == last.files
         {
             return Ok(false);

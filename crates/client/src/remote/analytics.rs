@@ -1,7 +1,13 @@
-//! Anonymous hosted command completions, completely separate from Trace.
+//! Hosted command completions under a random install value, completely
+//! separate from Trace.
 use super::{HOSTED, Remote, Transport};
 use std::ffi::OsString;
-use std::os::unix::{fs::FileTypeExt, net::UnixDatagram};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::os::unix::{
+    fs::{FileTypeExt, OpenOptionsExt},
+    net::UnixDatagram,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use substate_protocol::analytics::{Completion, PATH};
@@ -39,14 +45,43 @@ impl Transport {
 }
 
 const SOCKET: &str = "usage.sock";
+pub(super) const INSTALL: &str = "analytics-id";
+
+/// The private home's random value, made the first time a count is sent
+/// and read back after that. It names no account, machine or repository.
+/// Removing the file starts a new one. None when it cannot be kept, so the
+/// count goes without one.
+pub(super) fn install(home: &Path) -> Option<[u8; 16]> {
+    let path = home.join(INSTALL);
+    let read = || fs::read(&path).ok()?.try_into().ok();
+    if let Some(kept) = read() {
+        return Some(kept);
+    }
+    let mut made = [0; 16];
+    getrandom04::fill(&mut made).ok()?;
+    // Another invocation may make it first: whichever file exists wins.
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(&made).ok().map(|()| made),
+        Err(_) => read(),
+    }
+}
 
 /// The invoking shell owns the opt-out. Never connect to the command
 /// socket, wait for a reply or start a daemon just for a count.
-pub fn record_usage(home: &Path, event: Completion) {
+pub fn record_usage(home: &Path, mut event: Completion) {
     if analytics_enabled()
+        && event.command.counted()
         && let Ok(socket) = UnixDatagram::unbound()
         && socket.set_nonblocking(true).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&event)
+        && let Ok(bytes) = {
+            event.install = install(home);
+            serde_json::to_vec(&event)
+        }
     {
         let _ = socket.send_to(&bytes, home.join(SOCKET));
     }
@@ -73,7 +108,7 @@ impl UsageListener {
         let transport = remote.transport.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let mut bytes = [0; 128];
+                let mut bytes = [0; 256];
                 while let Ok(n) = socket.recv(&mut bytes) {
                     if n < bytes.len()
                         && let Ok(event) = serde_json::from_slice(&bytes[..n])
@@ -116,14 +151,34 @@ mod tests {
     }
 
     #[test]
+    fn a_home_keeps_one_private_install_value() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let first = install(home.path()).unwrap();
+        assert_eq!(install(home.path()), Some(first));
+        let file = home.path().join(INSTALL);
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Removing the file is how a person resets it.
+        fs::remove_file(&file).unwrap();
+        assert_ne!(install(home.path()), Some(first));
+        // A file that is not such a value is never sent or replaced.
+        fs::write(&file, b"short").unwrap();
+        assert_eq!(install(home.path()), None);
+    }
+
+    #[test]
     fn no_requests_to_a_local_service() {
         let local = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         local.set_nonblocking(true).unwrap();
         let mut transport = super::super::Endpoint::Hosted.connect();
         transport.origin = format!("http://{}", local.local_addr().unwrap());
         transport.usage(Completion {
-            command: Command::Read,
+            command: Command::Start,
             success: true,
+            install: None,
         });
         assert_eq!(
             local.accept().unwrap_err().kind(),

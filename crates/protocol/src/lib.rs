@@ -67,6 +67,10 @@ pub struct WorkingSet {
     pub repository_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_title: Option<String>,
+    /// Display only. Pure insertions in worktree coordinates have no base
+    /// lines to compare. Never use these ranges for overlap decisions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub insertions: BTreeMap<String, Vec<Lines>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<github::GitContext>,
     /// Clean paths only. A shared commit establishes common history,
@@ -77,6 +81,12 @@ pub struct WorkingSet {
     /// include author, subject, patch, blob ID or content fingerprint.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cherry_picks: BTreeMap<String, String>,
+    /// Edited paths to the last commit that changed them as of `base`.
+    /// Sessions naming the same commit hold the same base contents, so
+    /// their ranges compare even when their bases differ. Never include
+    /// a blob ID or content fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, String>,
     pub report: ReportId,
     pub base: String,
     /// Repository-relative paths. Null means the ranges are unavailable.
@@ -105,6 +115,14 @@ impl WorkingSet {
                 return Err("invalid path origin");
             }
         }
+        for (path, commit) in &self.bases {
+            if !matches!(self.files.get(path), Some(Some(_)))
+                || !matches!(commit.len(), 40 | 64)
+                || !is_lower_hex(commit)
+            {
+                return Err("invalid path base");
+            }
+        }
         if !self.cherry_picks.is_empty() {
             let origins: std::collections::BTreeSet<_> = self.origins.values().collect();
             for (picked, source) in &self.cherry_picks {
@@ -117,10 +135,17 @@ impl WorkingSet {
                 }
             }
         }
+        for path in self.insertions.keys() {
+            if !self.files.contains_key(path) {
+                return Err("unreported insertion path");
+            }
+        }
         for (path, ranges) in &self.files {
             validate_path(path)?;
-            if let Some(lines) = ranges
-                && (lines.is_empty() || lines.iter().any(|r| r.start > r.end))
+            if ranges
+                .iter()
+                .chain(self.insertions.get(path))
+                .any(|lines| lines.is_empty() || lines.iter().any(|r| r.start > r.end))
             {
                 return Err("invalid line range");
             }
@@ -252,11 +277,13 @@ fn is_lower_hex(value: &str) -> bool {
 fn provenance_is_optional_and_bounded_by_reported_paths() {
     let mut work = WorkingSet {
         task_title: None,
+        insertions: Default::default(),
         repository_name: None,
         git: None,
         report: ReportId("one".into()),
         base: "base".into(),
         cherry_picks: Default::default(),
+        bases: BTreeMap::new(),
         origins: BTreeMap::new(),
         files: BTreeMap::from([("a".into(), None)]),
     };
@@ -279,5 +306,18 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
     assert!(work.validate().is_err());
     work.origins.clear();
     work.origins.insert("b".into(), "a".repeat(40));
+    assert!(work.validate().is_err());
+    work.origins.clear();
+
+    // A base commit names the contents that a path's ranges count from.
+    work.bases.insert("a".into(), "a".repeat(40));
+    assert!(work.validate().is_err());
+    let range = Lines {
+        start: 1.try_into().unwrap(),
+        end: 2.try_into().unwrap(),
+    };
+    work.files.insert("a".into(), Some(vec![range]));
+    assert!(work.validate().is_ok());
+    work.bases.insert("a".into(), "branch".into());
     assert!(work.validate().is_err());
 }

@@ -1,3 +1,4 @@
+mod bases;
 mod context;
 mod origins;
 pub(crate) use context::Comparison;
@@ -20,6 +21,7 @@ pub(crate) struct Checkout {
     #[cfg(unix)]
     git_dir_handle: std::fs::File,
     history: origins::History,
+    bases: bases::Bases,
 }
 
 #[derive(PartialEq, Eq)]
@@ -91,6 +93,7 @@ impl Checkout {
             #[cfg(unix)]
             git_dir_handle: std::fs::File::open(git_dir)?,
             history: origins::History::default(),
+            bases: bases::Bases::default(),
         })
     }
 
@@ -159,8 +162,14 @@ impl Checkout {
         let base = utf8(&base)?.trim_end();
         // A staged edit remains live even when the file on disk has been
         // restored to its base contents. Both views use base coordinates.
-        let mut files = self.tracked(base, false, fingerprints.as_deref_mut())?;
-        for (path, staged) in self.tracked(base, true, None)? {
+        let mut insertions = BTreeMap::new();
+        let mut files = self.tracked(
+            base,
+            false,
+            fingerprints.as_deref_mut(),
+            Some(&mut insertions),
+        )?;
+        for (path, staged) in self.tracked(base, true, None, None)? {
             let current = files.entry(path).or_default();
             if let Some(staged) = staged {
                 merge_lines(current.get_or_insert_default(), staged);
@@ -168,6 +177,7 @@ impl Checkout {
         }
         // Never consider paths contributed only by the untracked scan.
         let evidence = self.history.clean(&self.root, base, &state.head, &files);
+        let bases = self.bases.of(&self.root, base, &files);
         if let Some(fingerprints) = fingerprints {
             fingerprints.mark_dirty(&evidence.dirty);
         }
@@ -193,8 +203,10 @@ impl Checkout {
             git,
             cherry_picks: evidence.cherry_picks,
             origins: evidence.origins,
+            bases,
             report: crate::new_report_id()?,
             base: base.to_owned(),
+            insertions,
             files,
         };
         work.validate()
@@ -207,6 +219,7 @@ impl Checkout {
         base: &str,
         cached: bool,
         fingerprints: Option<&mut Fingerprints>,
+        insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
     ) -> io::Result<Files> {
         let mut cmd = git(&self.root);
         // Even with --no-optional-locks Git can refresh its stat cache
@@ -237,6 +250,7 @@ impl Checkout {
             BufReader::new(child.stdout.take().unwrap()),
             base,
             fingerprints,
+            insertions,
         );
         let status = child.wait()?;
         if !status.success() {
@@ -315,6 +329,7 @@ fn parse_diff(
     mut input: impl BufRead,
     base: &str,
     mut fingerprints: Option<&mut Fingerprints>,
+    mut insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
 ) -> io::Result<Files> {
     let mut files = Files::new();
     let mut modes = BTreeMap::new();
@@ -327,7 +342,8 @@ fn parse_diff(
         }
         if buf.starts_with(b":") {
             let status = buf[buf.len() - 2];
-            let regular = buf.starts_with(b":100") && matches!(status, b'M' | b'D');
+            let regular = (buf.starts_with(b":100") && matches!(status, b'M' | b'D'))
+                || (status == b'A' && buf.starts_with(b":000000 100"));
             buf.clear();
             input.read_until(0, &mut buf)?;
             let path = buf.strip_suffix(&[0]).ok_or_else(invalid_git_output)?;
@@ -363,8 +379,21 @@ fn parse_diff(
             current = records.next().ok_or_else(invalid_git_output)?;
         } else if let Some(header) = buf.strip_prefix(b"@@ -")
             && let Some(path) = &current
-            && let Some(lines) = base_lines(header)
         {
+            let mut sides = header.split(|&b| b == b' ');
+            let old = sides.next().unwrap_or_default();
+            if old.ends_with(b",0") {
+                if let Some(added) = &mut insertions
+                    && let Some(new) = sides.next().and_then(|side| side.strip_prefix(b"+"))
+                    && let Some(lines) = hunk_lines(new)
+                {
+                    added.entry(path.clone()).or_default().push(lines);
+                }
+                continue;
+            }
+            let Some(lines) = hunk_lines(old) else {
+                continue;
+            };
             let ranges = files.get_mut(path).ok_or_else(invalid_git_output)?;
             ranges.get_or_insert_with(Vec::new).push(lines);
             if let Some(evidence) = &mut fingerprints {
@@ -378,11 +407,9 @@ fn parse_diff(
     Ok(files)
 }
 
-// Only the old side of a zero-context hunk names lines in the base.
-// Pure insertions have no such lines, even in the middle of a file.
-fn base_lines(header: &[u8]) -> Option<Lines> {
-    let old = str::from_utf8(header.split(|&b| b == b' ').next()?).ok()?;
-    let (start, count) = old.split_once(',').unwrap_or((old, "1"));
+fn hunk_lines(side: &[u8]) -> Option<Lines> {
+    let spec = str::from_utf8(side).ok()?;
+    let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
     let start = start.parse::<u32>().ok()?;
     let count = count.parse::<u32>().ok()?;
     Some(Lines {

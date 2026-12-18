@@ -301,8 +301,10 @@ mod tests {
         WorkingSet {
             repository_name: None,
             task_title: None,
+            insertions: Default::default(),
             git: None,
             cherry_picks: Default::default(),
+            bases: Default::default(),
             origins: Default::default(),
             report: ReportId("private-report".into()),
             base: "private-base".into(),

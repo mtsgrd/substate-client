@@ -18,7 +18,8 @@ const EXPIRED: &str = "login expired. Run substate login again";
 fn fresh(home: &Path) -> Result<(), &'static str> {
     for entry in fs::read_dir(home).map_err(|_| HOME)? {
         let name = entry.map_err(|_| HOME)?.file_name();
-        if name != "daemon.lock" && name != "startup.lock" {
+        // The install value outlives a failed or repeated login: it is no credential.
+        if name != "daemon.lock" && name != "startup.lock" && name != super::analytics::INSTALL {
             return Err(HOME);
         }
     }
@@ -119,6 +120,7 @@ pub fn pair(
         transport.usage(substate_protocol::analytics::Completion {
             command: substate_protocol::analytics::Command::Login,
             success: result.is_ok(),
+            install: super::analytics::install(home),
         });
     }
     result

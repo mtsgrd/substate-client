@@ -105,8 +105,9 @@ worktree. End a session only when explicitly retiring it.
 At login, confirm the repository in the browser or create one. A short
 name from the remote may be suggested. Linked worktrees share a pairing.
 
-Hosted login, start, read, wait and end send the command name and success
-or failure to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0 to opt out.
+Hosted login, start and end send the command name, success or failure and
+a random install ID to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0
+to opt out.
 Local diagnostics stay on this computer.
 
 For a scripted run, set SUBSTATE_FIXTURE=login and point SUBSTATE_HOME
@@ -368,8 +369,6 @@ fn run(args: &[&str]) -> io::Result<()> {
             ..
         } => match action {
             Action::Start | Action::StartWith(_) => Some(Command::Start),
-            Action::Read => Some(Command::Read),
-            Action::Wait | Action::Keys(keys::Operation::Subscribe { .. }) => Some(Command::Wait),
             Action::End => Some(Command::End),
             _ => None,
         },
@@ -384,6 +383,7 @@ fn run(args: &[&str]) -> io::Result<()> {
                     Completion {
                         command,
                         success: result.is_ok(),
+                        install: None,
                     },
                 );
             }

@@ -10,6 +10,7 @@ use substate_protocol::{Lines, WorkingSet};
 mod worktrees;
 use worktrees::{FILE, ORIGINAL, Repo, git};
 
+mod bases;
 mod labels;
 mod origins;
 #[cfg(unix)]
@@ -110,11 +111,40 @@ fn renames_binary_and_pure_insertions_do_not_invent_lines() {
     repo.write("empty", "");
     repo.git(&["add", "empty"]);
     let (_, work) = next(repo.observe());
+    assert_eq!(work.insertions[FILE], vec![lines(1, 1)]);
+    assert_eq!(work.insertions[renamed], vec![lines(1, 1)]);
+    assert_eq!(work.insertions.len(), 2);
     assert_eq!(work.files.len(), 5);
     assert_eq!(work.files["old"], Some(vec![lines(1, 1)]));
     for path in [renamed, FILE, "empty", "data"] {
         assert_eq!(work.files[path], None);
     }
+}
+
+#[test]
+fn inserted_lines_follow_the_worktree_without_changing_base_ranges() {
+    let repo = Repo::new();
+    repo.write(FILE, &format!("{ORIGINAL}staged only\n"));
+    repo.git(&["add", FILE]);
+    repo.write(FILE, ORIGINAL);
+    let (observer, staged) = next(repo.observe());
+    assert!(staged.insertions.is_empty());
+    assert_eq!(staged.files[FILE], None);
+
+    repo.write(FILE, &ORIGINAL.replace("two", "two\nnew\nmore"));
+    let (observer, added) = next(observer);
+    assert_eq!(added.insertions[FILE], vec![lines(3, 4)]);
+    assert_eq!(added.files[FILE], None);
+
+    repo.write(
+        FILE,
+        &ORIGINAL
+            .replace("two", "two\nnew")
+            .replace("six", "changed"),
+    );
+    let (_, mixed) = next(observer);
+    assert_eq!(mixed.insertions[FILE], vec![lines(3, 3)]);
+    assert_eq!(mixed.files[FILE], Some(vec![lines(6, 6)]));
 }
 
 #[test]
