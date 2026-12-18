@@ -134,7 +134,12 @@ fn hostile_data_and_replay_stay_within_the_wake_budget() {
     let mut batch = Batch {
         keys: vec![],
         notices: vec![landed.clone()],
-        signals: vec![warning; 7],
+        signals: (0..7)
+            .map(|i| Signal {
+                path: format!("{i}{}", warning.path),
+                ..warning.clone()
+            })
+            .collect(),
         position: 50,
     };
     let (text, shown) = wake(batch.clone(), false).unwrap();
@@ -375,4 +380,31 @@ fn public_matches_render_quoted_data_without_terminal_commands_or_ticket_replay(
     assert!(text.ends_with("expires_in=12s  with=\"name���\"  path=\"path\\\"�next\" lines 1–2\n"));
     view.matches[0].handle = "bad\nhandle".into();
     assert!(substate_client::output::public::describe(&mut vec![], &view).is_err());
+}
+
+#[test]
+fn one_instruction_per_file_keeps_exact_ranges_and_distinct_actions() {
+    let signals = vec![
+        signal(Advice::Yield),
+        Signal {
+            lines: lines(9, 12),
+            ..signal(Advice::Yield)
+        },
+        signal(Advice::Yield),
+        Signal {
+            lines: lines(20, 21),
+            ..signal(Advice::Continue)
+        },
+    ];
+    let batch = Batch {
+        position: 11,
+        keys: vec![],
+        notices: vec![],
+        signals,
+    };
+    let (text, shown) = wake(batch.clone(), true).unwrap();
+    assert_eq!(text.lines().count(), 3);
+    assert!(text.contains("src/lib.rs lines 3–5, 9–12."));
+    assert!(text.contains("lines 20–21 first"));
+    assert_eq!(shown, batch);
 }

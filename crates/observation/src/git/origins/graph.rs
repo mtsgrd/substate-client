@@ -15,7 +15,9 @@ struct Parent<'a> {
     changed: BTreeMap<&'a str, Entry<'a>>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Entry<'a> {
+    raw: &'a str,
     mode: &'a str,
     object: &'a str,
 }
@@ -62,25 +64,65 @@ pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
     })
 }
 
+/// Verify both sides of every changed entry, including mode and deletion.
+/// A matching subject, patch-id or final file alone cannot prove a copy.
+pub(super) fn equivalent(root: &Path, pairs: &BTreeMap<&str, &str>) -> Option<super::Origins> {
+    let ids: BTreeSet<_> = pairs.iter().flat_map(|(&a, &b)| [a, b]).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut cmd = git(root);
+    cmd.args(["--no-replace-objects", "rev-list", "--no-walk", "--parents"])
+        .args(ids)
+        .arg("--");
+    let rows = bounded(&mut cmd, "")?;
+    let edges: String = utf8(&rows)
+        .ok()?
+        .lines()
+        .filter(|row| row.split_ascii_whitespace().count() == 2)
+        .map(|row| format!("{row}\n"))
+        .collect();
+    let raw = compare(root, &edges)?;
+    let graph = parse(utf8(&raw).ok()?, &edges)?;
+    let mut verified = super::Origins::new();
+    for (&picked, &source) in pairs {
+        if let (Some([copy]), Some([original])) = (
+            graph.get(picked).map(Vec::as_slice),
+            graph.get(source).map(Vec::as_slice),
+        ) && !copy.changed.is_empty()
+            && copy.changed == original.changed
+            && !pairs.contains_key(source)
+        {
+            verified.insert(picked.into(), source.into());
+        }
+    }
+    Some(verified)
+}
+
 fn compare(root: &Path, edges: &str) -> Option<Vec<u8>> {
+    let mut cmd = git(root);
+    cmd.args([
+        "--no-replace-objects",
+        "diff-tree",
+        "--stdin",
+        "--always",
+        "--format=%x00%H %P",
+        "-r",
+        "-z",
+        "--raw",
+        "--no-abbrev",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+    ]);
+    bounded(&mut cmd, edges)
+}
+
+pub(super) fn bounded(cmd: &mut std::process::Command, edges: &str) -> Option<Vec<u8>> {
     const LIMIT: u64 = 4 * 1024 * 1024;
-    let mut child = git(root)
-        .args([
-            "--no-replace-objects",
-            "diff-tree",
-            "--stdin",
-            "--always",
-            "--format=%x00%H %P",
-            "-r",
-            "-z",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-        ])
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -124,7 +166,14 @@ fn parse<'a>(raw: &'a str, edges: &str) -> Option<Graph<'a>> {
                 .split_ascii_whitespace();
             let mode = attrs.nth(1)?;
             let object = attrs.nth(1)?;
-            changed.insert(fields.next()?, Entry { mode, object });
+            changed.insert(
+                fields.next()?,
+                Entry {
+                    raw: record.trim_start(),
+                    mode,
+                    object,
+                },
+            );
         }
         graph.entry(id).or_default().push(Parent {
             id: parent,

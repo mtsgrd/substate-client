@@ -302,6 +302,7 @@ mod tests {
             repository_name: None,
             task_title: None,
             git: None,
+            cherry_picks: Default::default(),
             origins: Default::default(),
             report: ReportId("private-report".into()),
             base: "private-base".into(),

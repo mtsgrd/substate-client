@@ -1,6 +1,7 @@
 //! Attribute clean paths only when their history identifies a unique commit.
 //! Index object IDs check local cleanliness. Only commit IDs enter a report.
 mod graph;
+mod picks;
 
 use super::{Files, git, utf8};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,7 @@ pub(super) struct History {
     head: String,
     base: String,
     scan: Scan,
+    picks: Origins,
 }
 
 #[derive(Default)]
@@ -31,6 +33,7 @@ struct Scan {
 #[derive(Default)]
 pub(super) struct Evidence {
     pub origins: Origins,
+    pub cherry_picks: Origins,
     /// Local only. Edits that no commit holds yet.
     pub dirty: BTreeSet<String>,
 }
@@ -45,8 +48,8 @@ impl History {
     pub(super) fn clean(&mut self, root: &Path, base: &str, head: &str, files: &Files) -> Evidence {
         if files.is_empty() || head == base {
             return Evidence {
-                origins: Origins::new(),
                 dirty: files.keys().cloned().collect(),
+                ..Evidence::default()
             };
         }
         // Reuse immutable history across editor events. Always check both
@@ -58,6 +61,7 @@ impl History {
             *self = Self {
                 head: head.into(),
                 base: base.into(),
+                picks: picks::verified(root, head, &scan).unwrap_or_default(),
                 scan,
             };
         }
@@ -82,7 +86,15 @@ impl History {
             })
             .cloned()
             .collect();
-        Evidence { origins, dirty }
+        let cherry_picks = origins
+            .values()
+            .filter_map(|id| Some((id.clone(), self.picks.get(id)?.clone())))
+            .collect();
+        Evidence {
+            origins,
+            dirty,
+            cherry_picks,
+        }
     }
 }
 

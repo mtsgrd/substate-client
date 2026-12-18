@@ -222,10 +222,14 @@ fn location(path: &str, lines: Option<Lines>) -> String {
 
 pub fn render(signal: &Signal) -> String {
     let path = location(&signal.path, signal.lines);
-    match signal.advice {
+    instruction(signal.advice, &path)
+}
+
+fn instruction(advice: Advice, path: &str) -> String {
+    match advice {
         Advice::Continue => format!("You reported {path} first. Continue there."),
         Advice::Yield => format!(
-            "Another session has precedence on {path}. Keep your edits and work elsewhere for now. I’ll tell you when it clears."
+            "Another session has precedence on {path}. Keep your edits and work elsewhere until it clears."
         ),
         Advice::Possible => format!("Possible overlap in {path}. No one has precedence."),
         Advice::Note => format!("Another session changed {path}. Carry on."),
@@ -261,10 +265,55 @@ fn notice(n: &Notice) -> String {
     }
 }
 
+// Group by the original path before clipping. Different instructions on
+// different parts of a file must never be combined into a single action.
+fn groups_for_display(signals: Vec<Signal>) -> Vec<Item> {
+    let mut index = std::collections::BTreeMap::new();
+    let mut groups = Vec::<Vec<(usize, Signal)>>::new();
+    for (order, signal) in signals.into_iter().enumerate() {
+        let key = (
+            signal.path.clone(),
+            signal.advice as u8,
+            signal.lines.is_some(),
+        );
+        let i = *index.entry(key).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[i].push((order, signal));
+    }
+    groups.into_iter().map(Item::Signals).collect()
+}
+
+fn grouped(signals: &[(usize, Signal)]) -> String {
+    let first = &signals[0].1;
+    if signals.len() == 1 || first.lines.is_none() {
+        return render(first);
+    }
+    let ranges: std::collections::BTreeSet<_> = signals
+        .iter()
+        .filter_map(|(_, s)| s.lines.map(|r| (r.start, r.end)))
+        .collect();
+    let mut location = field(&first.path, 96);
+    location.push_str(" lines ");
+    for (i, (start, end)) in ranges.iter().enumerate() {
+        let span = format!("{start}–{end}");
+        if location.chars().count() + span.len() > 137 {
+            location.push_str(&format!(" (+{} more)", ranges.len() - i));
+            break;
+        }
+        if i > 0 {
+            location.push_str(", ");
+        }
+        location.push_str(&span);
+    }
+    instruction(first.advice, &location)
+}
+
 enum Item {
     Key(keys::Notice),
     Notice(Notice),
-    Signal(Signal),
+    Signals(Vec<(usize, Signal)>),
 }
 
 impl Item {
@@ -272,7 +321,7 @@ impl Item {
         match self {
             Self::Key(_) => true,
             Self::Notice(n) => n.wake,
-            Self::Signal(s) => s.advice != Advice::Note,
+            Self::Signals(s) => s[0].1.advice != Advice::Note,
         }
     }
 
@@ -280,7 +329,7 @@ impl Item {
         match self {
             Self::Key(n) => key_notice(n),
             Self::Notice(n) => notice(n),
-            Self::Signal(s) => render(s),
+            Self::Signals(s) => grouped(s),
         }
     }
 }
@@ -308,7 +357,7 @@ pub fn wake(mut batch: Batch, replay: bool) -> Option<(String, Batch)> {
         .drain(..)
         .map(Item::Key)
         .chain(batch.notices.drain(..).map(Item::Notice))
-        .chain(batch.signals.drain(..).map(Item::Signal))
+        .chain(groups_for_display(std::mem::take(&mut batch.signals)))
         .collect();
     items.sort_by_key(|item| !item.wakes());
     if !items.first()?.wakes() {
@@ -320,12 +369,17 @@ pub fn wake(mut batch: Batch, replay: bool) -> Option<(String, Batch)> {
         "Use substate state --session NAME for details.",
         Item::line,
     );
+    let mut displayed = Vec::new();
     for item in items.into_iter().take(shown) {
         match item {
             Item::Key(n) => batch.keys.push(n),
             Item::Notice(n) => batch.notices.push(n),
-            Item::Signal(s) => batch.signals.push(s),
+            Item::Signals(s) => displayed.extend(s),
         }
     }
+    displayed.sort_unstable_by_key(|(order, _)| *order);
+    batch
+        .signals
+        .extend(displayed.into_iter().map(|(_, signal)| signal));
     Some((text, batch))
 }

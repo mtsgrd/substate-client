@@ -125,7 +125,7 @@ fn shared_file_directory_swaps_keep_the_deleted_paths_through_a_merge() {
 }
 
 #[test]
-fn a_cherry_pick_and_an_inherited_change_have_different_origins() {
+fn ordinary_cherry_pick_keeps_its_id_and_verifies_its_source() {
     let repo = Repo::new();
     repo.write(FILE, "shared bytes\n");
     let original = commit(&repo, "change the file");
@@ -138,6 +138,7 @@ fn a_cherry_pick_and_an_inherited_change_have_different_origins() {
     let independent = observer.rescan().unwrap();
     assert_ne!(original, picked);
     assert_eq!(independent.origins[FILE], picked);
+    assert_eq!(independent.cherry_picks[&picked], original);
 
     repo.git(&["switch", "topic"]);
     repo.git(&["commit", "--allow-empty", "-m", "inherited"]);
@@ -315,4 +316,39 @@ fn dirty_paths_are_told_from_an_unresolved_history() {
     commit(&repo, "same bytes");
     repo.git(&["merge", "--no-edit", "-"]);
     assert_eq!(scan(&repo), (false, false));
+}
+
+#[test]
+fn trailer_requires_an_exact_change_and_clean_worktree() {
+    let repo = Repo::new();
+    repo.write(FILE, "shared bytes\n");
+    let original = commit(&repo, "change the file");
+    repo.git(&["switch", "-c", "copy", "main"]);
+    repo.git(&["cherry-pick", "-x", &original]);
+    let picked = repo.git(&["rev-parse", "HEAD"]);
+    let mut observer = repo.observe();
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.cherry_picks[&picked], original);
+    repo.write(FILE, "edited again\n");
+    assert!(observer.rescan().unwrap().cherry_picks.is_empty());
+    commit(
+        &repo,
+        &format!("fake\n\n(cherry picked from commit {original})"),
+    );
+    assert!(observer.rescan().unwrap().cherry_picks.is_empty());
+}
+
+#[test]
+fn an_expired_reflog_does_not_turn_matching_commits_into_proof() {
+    let repo = Repo::new();
+    repo.write(FILE, "same\n");
+    let source = commit(&repo, "same message");
+    repo.git(&["switch", "-c", "copy", "main"]);
+    repo.write("old", "different parent\n");
+    commit(&repo, "unrelated");
+    repo.git(&["cherry-pick", &source]);
+    repo.git(&["reflog", "delete", "HEAD@{0}"]);
+    let work = repo.observe().rescan().unwrap();
+    assert_ne!(work.origins[FILE], source);
+    assert!(work.cherry_picks.is_empty());
 }

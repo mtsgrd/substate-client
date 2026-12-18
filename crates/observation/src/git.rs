@@ -191,6 +191,7 @@ impl Checkout {
             repository_name: None,
             task_title: None,
             git,
+            cherry_picks: evidence.cherry_picks,
             origins: evidence.origins,
             report: crate::new_report_id()?,
             base: base.to_owned(),

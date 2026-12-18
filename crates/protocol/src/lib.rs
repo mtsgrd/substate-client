@@ -73,6 +73,10 @@ pub struct WorkingSet {
     /// whereas matching bytes or matching ranges alone never do.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origins: BTreeMap<String, String>,
+    /// Clean origin commit to locally verified cherry-pick source. Never
+    /// include author, subject, patch, blob ID or content fingerprint.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cherry_picks: BTreeMap<String, String>,
     pub report: ReportId,
     pub base: String,
     /// Repository-relative paths. Null means the ranges are unavailable.
@@ -99,6 +103,18 @@ impl WorkingSet {
                 || !is_lower_hex(commit)
             {
                 return Err("invalid path origin");
+            }
+        }
+        if !self.cherry_picks.is_empty() {
+            let origins: std::collections::BTreeSet<_> = self.origins.values().collect();
+            for (picked, source) in &self.cherry_picks {
+                if !origins.contains(picked)
+                    || source.len() != picked.len()
+                    || !is_lower_hex(source)
+                    || self.cherry_picks.contains_key(source)
+                {
+                    return Err("invalid cherry-pick source");
+                }
             }
         }
         for (path, ranges) in &self.files {
@@ -240,6 +256,7 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         git: None,
         report: ReportId("one".into()),
         base: "base".into(),
+        cherry_picks: Default::default(),
         origins: BTreeMap::new(),
         files: BTreeMap::from([("a".into(), None)]),
     };
@@ -248,6 +265,16 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         work.origins.insert("a".into(), oid);
         assert!(work.validate().is_ok());
     }
+    let id = "b".repeat(64);
+    for source in ["branch".into(), "a".repeat(40), id.clone()] {
+        work.cherry_picks.insert(id.clone(), source);
+        assert!(work.validate().is_err());
+    }
+    work.cherry_picks.insert(id, "a".repeat(64));
+    assert!(work.validate().is_ok());
+    work.origins.clear();
+    assert!(work.validate().is_err());
+    work.cherry_picks.clear();
     work.origins.insert("a".into(), "branch".into());
     assert!(work.validate().is_err());
     work.origins.clear();

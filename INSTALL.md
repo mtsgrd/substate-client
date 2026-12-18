@@ -322,7 +322,13 @@ and holds the connection open. Run `substate end --session NAME` only to
 explicitly retire the session.
 
 Personal coordination needs no GitHub App. An exact shared commit can explain
-a clean path. Independent edits remain eligible even when their bytes match.
+a clean path. Substate recognises ordinary cherry-picks in the last
+128 local HEAD reflog entries. It looks for a unique match by author, author
+date and message among up to 256 recent commits on other local branches.
+With `git cherry-pick -x`, Git records the source ID directly.
+In both cases Substate verifies both commits locally. Every path, mode and before-and-after
+object must match. Only commit IDs leave the checkout as evidence. Missing
+history, fresh edits and independent commits with identical bytes can still warn.
 
 ## Supported tools
 

@@ -15,6 +15,20 @@ const OUTCOMES: [Event; 4] = [
     Event::Superseded,
 ];
 
+const OVERLAP_EVIDENCE: &[(&str, Counter)] = &[
+    ("... suppressed: one shared commit", Counter::SharedHistory),
+    (
+        "... suppressed: verified cherry-pick",
+        Counter::SharedCherryPick,
+    ),
+    (
+        "... warned: two different commits",
+        Counter::IndependentCommits,
+    ),
+    ("... warned: dirty or unattributed", Counter::Unattributed),
+    ("... warned: no common line evidence", Counter::Incomparable),
+];
+
 type Agent = (Run, u64);
 
 #[derive(Clone, Copy)]
@@ -473,19 +487,7 @@ impl Section {
             Ok(())
         };
         line(f, "service runs", self.services.len())?;
-        share(
-            f,
-            "overlapping pairs, by evidence",
-            &[
-                ("... suppressed: one shared commit", Counter::SharedHistory),
-                (
-                    "... warned: two different commits",
-                    Counter::IndependentCommits,
-                ),
-                ("... warned: dirty or unattributed", Counter::Unattributed),
-                ("... warned: no common line evidence", Counter::Incomparable),
-            ],
-        )?;
+        share(f, "overlapping pairs, by evidence", OVERLAP_EVIDENCE)?;
         line(
             f,
             "decisions to act on, per recipient",

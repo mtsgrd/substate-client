@@ -126,6 +126,7 @@ fixed!(
     Counter {
         /// A pair of sessions met on a path. Why it did or did not warn.
         SharedHistory,
+        SharedCherryPick,
         IndependentCommits,
         Unattributed,
         Incomparable,
