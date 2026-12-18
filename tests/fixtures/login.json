@@ -1,0 +1,12 @@
+{
+  "scope": {"repository": "example", "audience": {"personal": "developer"}},
+  "sessions": ["login", "expiry", "billing"],
+  "steps": [
+    {"session":"login", "work":{"report":"r1","base":"base-a","files":{"src/auth/session.ts":[{"start":40,"end":58}]}}},
+    {"session":"billing", "work":{"report":"r2","base":"base-a","files":{"src/billing.ts":[{"start":1,"end":9}]}}},
+    {"session":"expiry", "work":{"report":"r3","base":"base-a","files":{"src/auth/session.ts":[{"start":40,"end":58}]}},
+     "expected":{"login":"continue","expiry":"yield"}},
+    {"session":"login", "work":{"report":"r4","base":"base-a","files":{}},
+     "expected":{"expiry":"resume"}}
+  ]
+}

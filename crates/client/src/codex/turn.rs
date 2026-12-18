@@ -1,0 +1,218 @@
+//! Query only the newest turn's lifecycle, never its items. A separate local
+//! app-server sees even an active Desktop thread as unloaded. In its persisted
+//! turn list an unfinished turn can look interrupted with no completion time.
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde_json::{Value, json};
+use std::io::{self, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+// Keep one metadata client for the lifetime of an outstanding wake. An
+// idle watch with no advice has neither a child nor a filesystem watch.
+pub(super) struct Pending {
+    pub position: u64,
+    changes: Changes,
+    server: Child,
+}
+
+impl Pending {
+    pub(super) fn subscribe(thread: &str, stream: &UnixStream, position: u64) -> io::Result<Self> {
+        let changes = Changes::subscribe(thread, stream)?;
+        let server = Command::new("codex")
+            .args(["app-server", "--listen", "stdio://"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut pending = Self {
+            position,
+            changes,
+            server,
+        };
+        let input = pending.server.stdin.as_mut().expect("piped stdin");
+        let output = pending.server.stdout.as_mut().expect("piped stdout");
+        let info = json!({"name":"substate","version":env!("CARGO_PKG_VERSION")});
+        writeln!(
+            input,
+            "{}",
+            json!({"id":1,"method":"initialize","params":{"clientInfo":info}})
+        )?;
+        reply(output, 1)?;
+        writeln!(input, "{}", json!({"method":"initialized","params":{}}))?;
+        Ok(pending)
+    }
+
+    pub(super) fn changed(&self, stream: &UnixStream) -> io::Result<bool> {
+        self.changes.changed(stream)
+    }
+
+    pub(super) fn idle(&mut self, thread: &str) -> io::Result<bool> {
+        let input = self.server.stdin.as_mut().expect("piped stdin");
+        let output = self.server.stdout.as_mut().expect("piped stdout");
+        let params =
+            json!({"threadId":thread,"itemsView":"notLoaded","limit":1,"sortDirection":"desc"});
+        writeln!(
+            input,
+            "{}",
+            json!({"id":2,"method":"thread/turns/list","params":params})
+        )?;
+        let result = reply(output, 2)?;
+        let turn = &result["data"][0];
+        Ok(turn["itemsView"] == "notLoaded"
+            && turn["completedAt"].is_number()
+            && matches!(
+                turn["status"].as_str(),
+                Some("completed" | "interrupted" | "failed")
+            ))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+    }
+}
+
+fn reply(output: &mut std::process::ChildStdout, id: u64) -> io::Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::new();
+    let mut chunk = [0; 4096];
+    while buf.len() < 65536 && Instant::now() < deadline {
+        let mut fds = [PollFd::new(&*output, PollFlags::IN)];
+        let timeout =
+            Timespec::try_from(deadline.saturating_duration_since(Instant::now())).unwrap();
+        if poll(&mut fds, Some(&timeout))? == 0 {
+            break;
+        }
+        let n = output.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+            let mut message: Value = serde_json::from_slice(&buf[..end])?;
+            if message["id"] == id {
+                return message
+                    .get_mut("result")
+                    .map(Value::take)
+                    .ok_or_else(|| io::Error::other("Codex did not return turn metadata"));
+            }
+            buf.drain(..=end);
+        }
+    }
+    Err(io::Error::other("Codex turn status unavailable"))
+}
+
+// Desktop owns its app server. A second CLI cannot subscribe to that server's
+// turn/completed events. Use writes as invalidations only. Never read or parse
+// the transcript. Only thread/turns/list can establish completion.
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+fn rollout(thread: &str) -> io::Result<PathBuf> {
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".codex")))
+        .ok_or_else(|| io::Error::other("missing Codex home"))?;
+    find(&root.join("sessions"), 3, &format!("-{thread}.jsonl"))?
+        .ok_or_else(|| io::Error::other("no local Codex turn events available; use substate read"))
+}
+
+fn find(dir: &Path, depth: usize, suffix: &str) -> io::Result<Option<PathBuf>> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if depth == 0 {
+            if name.starts_with("rollout-")
+                && name.ends_with(suffix)
+                && entry.file_type()?.is_file()
+            {
+                return Ok(Some(entry.path()));
+            }
+        } else if name.bytes().all(|b| b.is_ascii_digit())
+            && entry.file_type()?.is_dir()
+            && let Some(file) = find(&entry.path(), depth - 1, suffix)?
+        {
+            return Ok(Some(file));
+        }
+    }
+    Ok(None)
+}
+
+// Directory-level FSEvents can defer notification until Desktop closes its
+// writer. Watch the file itself for writes, alongside the daemon socket.
+#[cfg(target_os = "macos")]
+struct Changes(kqueue::Watcher);
+
+#[cfg(target_os = "macos")]
+impl Changes {
+    pub(super) fn subscribe(thread: &str, stream: &UnixStream) -> io::Result<Self> {
+        use kqueue::{EventFilter, FilterFlag, Watcher};
+        use std::os::fd::AsRawFd;
+        let mut events = Watcher::new()?;
+        events.add_fd(
+            stream.as_raw_fd(),
+            EventFilter::EVFILT_READ,
+            FilterFlag::empty(),
+        )?;
+        events.add_filename(
+            rollout(thread)?,
+            EventFilter::EVFILT_VNODE,
+            FilterFlag::NOTE_WRITE | FilterFlag::NOTE_DELETE | FilterFlag::NOTE_RENAME,
+        )?;
+        events.watch()?;
+        Ok(Self(events))
+    }
+
+    pub(super) fn changed(&self, _stream: &UnixStream) -> io::Result<bool> {
+        use kqueue::{EventData, Vnode};
+        match self.0.poll_forever(None).map(|event| event.data) {
+            Some(EventData::Vnode(Vnode::Write)) => Ok(true),
+            Some(EventData::ReadReady(_)) => Ok(false),
+            Some(EventData::Error(e)) => Err(e),
+            _ => Err(io::Error::other("lost Codex turn event source")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Changes(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Changes {
+    pub(super) fn subscribe(thread: &str, _stream: &UnixStream) -> io::Result<Self> {
+        use rustix::fs::inotify::{self, WatchFlags};
+        let events = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+        inotify::add_watch(
+            &events,
+            rollout(thread)?,
+            WatchFlags::MODIFY | WatchFlags::DELETE_SELF | WatchFlags::MOVE_SELF,
+        )?;
+        Ok(Self(events))
+    }
+
+    pub(super) fn changed(&self, stream: &UnixStream) -> io::Result<bool> {
+        use rustix::fs::inotify::{ReadFlags, Reader};
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&self.0, PollFlags::IN),
+        ];
+        poll(&mut fds, None)?;
+        if !fds[0].revents().is_empty() {
+            return Ok(false);
+        }
+        let mut buf = [std::mem::MaybeUninit::uninit(); 4096];
+        let mut reader = Reader::new(&self.0, &mut buf);
+        let event = reader.next()?;
+        if event
+            .events()
+            .intersects(ReadFlags::MODIFY | ReadFlags::QUEUE_OVERFLOW)
+        {
+            Ok(true)
+        } else {
+            Err(io::Error::other("lost Codex turn event source"))
+        }
+    }
+}

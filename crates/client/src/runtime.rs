@@ -1,0 +1,168 @@
+//! One local daemon per user. Only a lock holder may replace a stale socket.
+use std::env;
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub struct Home(PathBuf);
+
+impl Home {
+    pub fn private() -> io::Result<Self> {
+        let path = env::var_os("SUBSTATE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::home_dir().map(|dir| dir.join(".substate")))
+            .filter(|dir| dir.is_absolute())
+            .ok_or_else(|| io::Error::other("expected an absolute Substate home"))?;
+        Self::open(path)
+    }
+
+    pub fn open(path: PathBuf) -> io::Result<Self> {
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir()
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(io::Error::other(
+                "Substate home must be a private directory owned by you (0700)",
+            ));
+        }
+        Ok(Self(path))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    pub fn lock_file(&self, name: &str) -> io::Result<File> {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .write(true)
+            .open(self.0.join(name))
+    }
+
+    pub fn checkpoint(&self, fixture: bool) -> PathBuf {
+        self.0
+            .join(if fixture { "login.json" } else { "live.json" })
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.0.join("daemon.sock")
+    }
+
+    pub(super) fn connect(&self) -> io::Result<Option<UnixStream>> {
+        match UnixStream::connect(self.socket()) {
+            Ok(stream) => Ok(Some(stream)),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    // Serialize the cold start across CLI processes. This lock is never held
+    // while waiting for delivery. The separate owner lock survives the CLI.
+    pub fn client(&self, start: bool) -> io::Result<Option<UnixStream>> {
+        let startup = self.lock_file("startup.lock")?;
+        startup.lock()?;
+        let existing = self.connect()?;
+        if existing.is_some() || !start {
+            return Ok(existing);
+        }
+        if !crate::fixture_mode()? {
+            substate_client::remote::require_machine(self.path())?;
+        }
+        let mut child = Command::new(env::current_exe()?)
+            .arg("--serve")
+            .env_clear()
+            .envs(
+                ["SUBSTATE_FIXTURE", "SUBSTATE_MODE", "PATH", "HOME"]
+                    .into_iter()
+                    .filter_map(|name| env::var_os(name).map(|value| (name, value))),
+            )
+            .env("SUBSTATE_HOME", &self.0)
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(stream) = self.connect()? {
+                return Ok(Some(stream));
+            }
+            if child.try_wait()?.is_some() {
+                return Err(io::Error::other(
+                    "daemon failed to start, check the socket and checkpoint",
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "daemon startup timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn bind(&self) -> io::Result<Bound> {
+        let owner = self.lock_file("daemon.lock")?;
+        owner.try_lock()?;
+        let path = self.socket();
+        match path.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_socket() && self.connect()?.is_none() => {
+                fs::remove_file(&path)?
+            }
+            Ok(_) => return Err(io::Error::other("socket path in use")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let bound = Bound {
+            listener: UnixListener::bind(&path)?,
+            path,
+            owner,
+        };
+        fs::set_permissions(&bound.path, Permissions::from_mode(0o600))?;
+        bound.listener.set_nonblocking(true)?;
+        Ok(bound)
+    }
+}
+
+pub struct Bound {
+    pub listener: UnixListener,
+    path: PathBuf,
+    owner: File,
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+        // A concurrent fork can retain the descriptor until exec. Release
+        // ownership now so an immediate restart can bind the new socket.
+        let _ = self.owner.unlock();
+    }
+}
+
+#[test]
+fn restart_while_a_child_still_has_the_owner_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let bound = home.bind().unwrap();
+    let inherited = bound.owner.try_clone().unwrap();
+    assert!(matches!(home.bind(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(bound);
+    let restarted = home.bind().unwrap();
+    drop(inherited);
+    assert!(matches!(home.bind(), Err(e) if e.kind() == ErrorKind::WouldBlock));
+    drop(restarted);
+}

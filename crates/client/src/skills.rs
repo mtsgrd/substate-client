@@ -1,0 +1,297 @@
+//! Explicit, local setup. Neither command needs a login or a running daemon.
+use std::env;
+use std::fs::{self, DirBuilder, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const GUIDE: &[u8] = include_bytes!("../SKILL.md");
+
+// Size and SHA-256 of each earlier bundled SKILL.md, newest first. Add
+// the outgoing guide here when shipping a new one. Never trust a heading,
+// a version string or a marker alongside a potentially edited guide.
+const PREVIOUS: &[(u64, &str)] = &[
+    (
+        3372,
+        "9a24e51af0e6c31398be1f77da4340a0a372453df0506611d727ff52c59e367e",
+    ),
+    (
+        2165,
+        "662d76ecf55304d6597e4bf13f0788cc47e93afcbf673db3b3c3cfd2e5b163f8",
+    ),
+    (
+        1898,
+        "36033c686176c24fc3a9ae27ce7c5e6687e65d812f6f7bc0354de164aaffeef7",
+    ),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Install,
+    Uninstall,
+}
+
+// A trailing slash on Unix makes even symlink_metadata follow the final link.
+fn location(var: &str, fallback: Option<PathBuf>) -> io::Result<PathBuf> {
+    let path = env::var_os(var)
+        .map(PathBuf::from)
+        .or(fallback)
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| io::Error::other(format!("expected an absolute {var}")))?;
+    Ok(path.components().collect())
+}
+
+pub(super) fn run(words: &[&str]) -> io::Result<()> {
+    let action = match words {
+        ["install"] => Action::Install,
+        ["uninstall"] => Action::Uninstall,
+        _ => return Err(io::Error::other("usage: substate skills install|uninstall")),
+    };
+    let home = location("HOME", None)?;
+    if !directory(&home, false)? {
+        return Err(io::Error::other("HOME does not exist"));
+    }
+    let codex = location("CODEX_HOME", Some(home.join(".codex")))?;
+    let claude = location("CLAUDE_CONFIG_DIR", Some(home.join(".claude")))?;
+    // Codex reads the shared user skill directory even with a custom CODEX_HOME.
+    // Uninstall can still find the guide after the tool itself was removed.
+    let agents = home.join(".agents");
+    let mut out = io::stdout().lock();
+    let mut errors = Vec::new();
+    for (name, config, root) in [
+        ("Codex", &codex, &agents),
+        ("Claude Code", &claude, &claude),
+    ] {
+        match manage(config, root, action) {
+            Ok(status) => writeln!(out, "{name} skill: {status}")?,
+            Err(why) => errors.push(format!("{name} skill: {why}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(errors.join("\n")))
+    }
+}
+
+fn trusted(meta: &fs::Metadata) -> bool {
+    meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+}
+
+// Check each component before descending. Never follow a symlink, take over
+// a shared directory or adjust permissions on the user's existing files.
+fn directory(path: &Path, create: bool) -> io::Result<bool> {
+    if create {
+        match DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() && trusted(&meta) => Ok(true),
+        Ok(_) => Err(io::Error::other(
+            "expected an owned, non-symlink skill directory without shared write access",
+        )),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn manage(config: &Path, root: &Path, action: Action) -> io::Result<&'static str> {
+    let install = action == Action::Install;
+    if install && !directory(config, false)? {
+        return Ok("tool not detected. Open it first, then retry.");
+    }
+    // Only the shared Codex root may need creating. Never create an agent config.
+    if (!install || root != config) && !directory(root, install)? {
+        return Ok("not installed");
+    }
+    let skills = root.join("skills");
+    let folder = skills.join("substate");
+    for dir in [&skills, &folder] {
+        if !directory(dir, install)? {
+            return Ok("not installed");
+        }
+    }
+    update(&folder, action, PREVIOUS)
+}
+
+// Only a candidate for an older release needs the platform checksum tool.
+// Pass an open file, never a path or a command from the working directory.
+fn previous(file: &Path, len: u64, releases: &[(u64, &str)]) -> io::Result<bool> {
+    if !releases.iter().any(|&(size, _)| size == len) {
+        return Ok(false);
+    }
+    let mut checksum = if cfg!(target_os = "macos") {
+        let mut cmd = Command::new("/usr/bin/shasum");
+        cmd.args(["-a", "256"]);
+        cmd
+    } else {
+        Command::new("/usr/bin/sha256sum")
+    };
+    let output = checksum.env_clear().stdin(fs::File::open(file)?).output()?;
+    let digest = output
+        .stdout
+        .split(|&b| b == b' ')
+        .next()
+        .unwrap_or_default();
+    Ok(output.status.success()
+        && releases
+            .iter()
+            .any(|&(size, sha)| size == len && sha.as_bytes() == digest))
+}
+
+fn update(folder: &Path, action: Action, releases: &[(u64, &str)]) -> io::Result<&'static str> {
+    let file = folder.join("SKILL.md");
+    let meta = match file.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if action == Action::Uninstall {
+                return Ok("not installed");
+            }
+            publish(&file, None)?;
+            return Ok("installed");
+        }
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.nlink() != 1 || !trusted(&meta) {
+        return Err(io::Error::other("unsafe SKILL.md. Left it unchanged"));
+    }
+    let current = meta.len() == GUIDE.len() as u64 && fs::read(&file)? == GUIDE;
+    if !current && !previous(&file, meta.len(), releases)? {
+        return Err(io::Error::other(
+            "unrecognised or edited SKILL.md. Left it unchanged. Review it before retrying",
+        ));
+    }
+    if action == Action::Install {
+        if current {
+            return Ok("already installed");
+        }
+        publish(&file, Some(&meta))?;
+        return Ok("updated");
+    }
+    recheck(&file, &meta)?;
+    fs::remove_file(file)?;
+    // Preserve other files, even in the Substate skill's own directory.
+    match fs::remove_dir(folder) {
+        Err(e) if e.kind() != ErrorKind::DirectoryNotEmpty => Err(e),
+        _ => Ok("uninstalled"),
+    }
+}
+
+// A concurrent edit or replacement during verification must not be lost.
+fn recheck(file: &Path, before: &fs::Metadata) -> io::Result<()> {
+    let after = file.symlink_metadata()?;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec());
+    if stamp(&after) != stamp(before) {
+        return Err(io::Error::other("SKILL.md changed. Left it unchanged"));
+    }
+    Ok(())
+}
+
+// Stage beside the destination so a short write leaves the old guide intact.
+// A first install must also fail if another file appeared in the meantime.
+fn publish(file: &Path, before: Option<&fs::Metadata>) -> io::Result<()> {
+    let id = crate::live::unique_id().map_err(io::Error::other)?;
+    let tmp = file.with_file_name(format!(".substate-{id}.tmp"));
+    let mut out = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| {
+        out.write_all(GUIDE)?;
+        out.sync_all()?;
+        if let Some(meta) = before {
+            recheck(file, meta)?;
+            fs::rename(&tmp, file)
+        } else {
+            fs::hard_link(&tmp, file)
+        }
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Action::{Install, Uninstall};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn apply(home: &Path, action: Action) -> io::Result<()> {
+        manage(home, &home.join(".tool"), action).map(|_| ())
+    }
+
+    #[test]
+    fn upgrades_or_removes_only_an_exact_previous_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("SKILL.md");
+        let old = b"bundled v1\n";
+        let sha = "27c2b45c9eccb85da2568339dd4931a330320928f0ebfc966f98e548031320ee";
+        let run = |action| update(temp.path(), action, &[(old.len() as u64, sha)]);
+        fs::write(&path, old).unwrap();
+        assert_eq!(run(Install).unwrap(), "updated");
+        assert_eq!(fs::read(&path).unwrap(), GUIDE);
+        assert_eq!(run(Install).unwrap(), "already installed");
+        fs::write(&path, b"bundled v2\n").unwrap();
+        for action in [Install, Uninstall] {
+            assert!(run(action).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"bundled v2\n");
+        }
+        fs::write(&path, old).unwrap();
+        assert_eq!(run(Uninstall).unwrap(), "uninstalled");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_personal_guide_that_appears_during_setup_wins() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("SKILL.md");
+        fs::write(&path, GUIDE).unwrap();
+        let before = path.symlink_metadata().unwrap();
+        fs::write(&path, "mine").unwrap();
+        for expected in [None, Some(&before)] {
+            assert!(publish(&path, expected).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+            assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn refuses_redirects_at_every_level_even_to_a_matching_skill() {
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        apply(&other, Install).unwrap();
+        let relative = ".tool/skills/substate/SKILL.md";
+        let mut path = temp.path().to_owned();
+        for part in Path::new(relative) {
+            path.push(part);
+            symlink(other.join(path.strip_prefix(temp.path()).unwrap()), &path).unwrap();
+            assert!(apply(temp.path(), Install).is_err());
+            assert!(apply(temp.path(), Uninstall).is_err());
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        assert_eq!(fs::read(other.join(relative)).unwrap(), GUIDE);
+    }
+
+    #[test]
+    fn refuses_a_shared_writable_skill_directory_or_a_hard_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        apply(home, Install).unwrap();
+        let folder = home.join(".tool/skills");
+        let skill = folder.join("substate/SKILL.md");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(apply(home, Uninstall).is_err());
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::hard_link(&skill, home.join("linked")).unwrap();
+        assert!(apply(home, Install).is_err());
+        assert!(apply(home, Uninstall).is_err());
+        assert!(skill.exists());
+    }
+}

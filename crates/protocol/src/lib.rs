@@ -1,0 +1,256 @@
+//! Shared wire types. Authorisation comes from the authenticated connection,
+//! never from the working-set body. IDs are opaque and distinct on purpose.
+pub mod analytics;
+pub mod delivery;
+pub mod diagnostics;
+pub mod github;
+pub mod groups;
+pub mod keys;
+pub mod pairing;
+pub mod public;
+pub mod wire;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
+
+macro_rules! id {
+    ($($name:ident),+) => {$(
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub String);
+    )+};
+}
+id!(
+    PersonId,
+    OrganisationId,
+    RepositoryId,
+    MachineId,
+    SessionId,
+    ReportId
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    Personal(PersonId),
+    Organisation(OrganisationId),
+    PublicUpstream,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Scope {
+    pub repository: RepositoryId,
+    pub audience: Audience,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    pub scope: Scope,
+    pub person: PersonId,
+    pub machine: MachineId,
+    pub session: SessionId,
+}
+
+/// Inclusive, one-based lines in the comparison base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lines {
+    pub start: NonZeroU32,
+    pub end: NonZeroU32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkingSet {
+    /// Personal presentation only. Never used for identity or coordination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<github::GitContext>,
+    /// Clean paths only. A shared commit establishes common history,
+    /// whereas matching bytes or matching ranges alone never do.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, String>,
+    pub report: ReportId,
+    pub base: String,
+    /// Repository-relative paths. Null means the ranges are unavailable.
+    pub files: BTreeMap<String, Option<Vec<Lines>>>,
+}
+
+impl WorkingSet {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(name) = &self.repository_name {
+            validate_repository_name(name)?;
+        }
+        if let Some(title) = &self.task_title {
+            validate_task_title(title)?;
+        }
+        if self.report.0.trim().is_empty() || self.base.trim().is_empty() {
+            return Err("missing report ID or comparison base");
+        }
+        if let Some(context) = &self.git {
+            context.validate()?;
+        }
+        for (path, commit) in &self.origins {
+            if !self.files.contains_key(path)
+                || !matches!(commit.len(), 40 | 64)
+                || !is_lower_hex(commit)
+            {
+                return Err("invalid path origin");
+            }
+        }
+        for (path, ranges) in &self.files {
+            validate_path(path)?;
+            if let Some(lines) = ranges
+                && (lines.is_empty() || lines.iter().any(|r| r.start > r.end))
+            {
+                return Err("invalid line range");
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Advice {
+    Continue,
+    Yield,
+    Possible,
+    Note,
+    Resume,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signal {
+    pub position: u64,
+    pub report: ReportId,
+    pub advice: Advice,
+    pub path: String,
+    pub lines: Option<Lines>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<keys::Notice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<github::Notice>,
+    pub position: u64,
+    pub signals: Vec<Signal>,
+}
+
+/// Synchronous contract for local adapters. The transport authenticates the actor.
+pub trait Service {
+    fn keys(
+        &mut self,
+        _actor: &Registration,
+        _operation: keys::Operation,
+    ) -> Result<Vec<keys::Record>, &'static str> {
+        Err("key service unavailable")
+    }
+    fn repository(
+        &mut self,
+        _actor: &Registration,
+        _operation: github::Operation,
+    ) -> Result<Vec<github::Record>, &'static str> {
+        Err("repository service unavailable")
+    }
+    fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str>;
+    /// One nonblocking read of the stream. None means keep waiting.
+    fn wait(&self, actor: &Registration, after: u64) -> Result<Option<Batch>, &'static str>;
+}
+
+/// Accept a short alias or owner/repository, never a remote URL.
+pub fn validate_repository_name(name: &str) -> Result<(), &'static str> {
+    if name.len() > 160
+        || name.matches('/').count() > 1
+        || name.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    {
+        return Err("expected a repository alias or owner/repository");
+    }
+    Ok(())
+}
+
+pub fn validate_task_title(title: &str) -> Result<(), &'static str> {
+    if title.is_empty()
+        || title.trim() != title
+        || title.chars().count() > 120
+        || title.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err("expected a single-line task title of up to 120 characters");
+    }
+    Ok(())
+}
+
+#[test]
+fn personal_labels_are_bounded() {
+    for name in ["repo", "owner/my_repo-1.0"] {
+        assert!(validate_repository_name(name).is_ok());
+    }
+    for name in [
+        "",
+        ".",
+        "../repo",
+        "/repo",
+        "ssh://host/a",
+        "a@b/c",
+        "a/b/c",
+        "a/b?token",
+        &"x".repeat(161),
+    ] {
+        assert!(validate_repository_name(name).is_err());
+    }
+    assert!(validate_task_title("Fix sign-in 🔑").is_ok());
+    for name in ["", " ", "a\nb", "a\u{202e}b", &"x".repeat(121)] {
+        assert!(validate_task_title(name).is_err());
+    }
+}
+
+fn validate_path(path: &str) -> Result<(), &'static str> {
+    if path.contains(char::is_control)
+        || path.contains('\\')
+        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Err("invalid relative path");
+    }
+    Ok(())
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+#[test]
+fn provenance_is_optional_and_bounded_by_reported_paths() {
+    let mut work = WorkingSet {
+        task_title: None,
+        repository_name: None,
+        git: None,
+        report: ReportId("one".into()),
+        base: "base".into(),
+        origins: BTreeMap::new(),
+        files: BTreeMap::from([("a".into(), None)]),
+    };
+    assert!(work.validate().is_ok());
+    for oid in ["a".repeat(40), "b".repeat(64)] {
+        work.origins.insert("a".into(), oid);
+        assert!(work.validate().is_ok());
+    }
+    work.origins.insert("a".into(), "branch".into());
+    assert!(work.validate().is_err());
+    work.origins.clear();
+    work.origins.insert("b".into(), "a".repeat(40));
+    assert!(work.validate().is_err());
+}

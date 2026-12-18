@@ -1,0 +1,335 @@
+//! Each stream has a dedicated agent so its owner can interrupt
+//! an in-flight TLS read without closing any ordinary service exchanges.
+use super::{Remote, pairing, wire};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::Ordering;
+use substate_protocol::SessionId;
+
+pub(super) const STALE: &str = "stream requires fresh reports";
+
+pub struct EventStream(ureq::Agent);
+
+impl EventStream {
+    pub const CHANGED: u8 = 1;
+    pub const RESCAN: u8 = 2;
+}
+
+impl Drop for EventStream {
+    fn drop(&mut self) {
+        self.0.clone().shutdown();
+    }
+}
+
+impl Remote {
+    pub(super) fn spawn_stream(
+        &self,
+        listen: impl FnOnce(Self) + Send + 'static,
+    ) -> io::Result<EventStream> {
+        let mut remote = self.clone();
+        let agent = ureq::Agent::new_with_config(self.transport.agent.config().clone());
+        remote.transport.agent = agent.clone();
+        std::thread::Builder::new()
+            .name("substate-events".into())
+            .spawn(move || listen(remote))?;
+        Ok(EventStream(agent))
+    }
+
+    pub(super) fn event_source(
+        &self,
+        endpoint: &str,
+        request: &impl serde::Serialize,
+    ) -> Result<impl BufRead, &'static str> {
+        let response = self
+            .transport
+            .send(endpoint, request, Some(&self.token), true)?;
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next());
+        if response.status() != 200 || mime != Some("text/event-stream") {
+            return Err("expected an event stream");
+        }
+        Ok(BufReader::new(response.into_body().into_reader()))
+    }
+
+    pub fn subscribe(&self, sessions: Vec<SessionId>, sink: UnixStream) -> io::Result<EventStream> {
+        sink.set_nonblocking(true)?;
+        self.spawn_stream(move |remote| {
+            // Closing the writer wakes the daemon on every exit path.
+            let _ = remote.listen(wire::Subscribe { sessions }, sink);
+        })
+    }
+
+    fn listen(&self, subscription: wire::Subscribe, mut sink: UnixStream) -> io::Result<()> {
+        let paired = self.repository.is_some();
+        let endpoint = if paired {
+            pairing::STREAM
+        } else {
+            wire::STREAM
+        };
+        let input = match self.event_source(endpoint, &subscription) {
+            Ok(input) => input,
+            Err(STALE) => return sink.write_all(&[EventStream::RESCAN]),
+            Err(message) => return Err(io::Error::other(message)),
+        };
+        if revoked(input, &mut sink)? && paired {
+            self.transport.denied.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+// Both protocols use a single data line and a blank terminator. Never
+// interpret a partial or multiline message as permission to launch work.
+pub(super) fn next_event(input: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut buffer = String::new();
+    let mut data = None;
+    loop {
+        buffer.clear();
+        let n = input.by_ref().take(8192).read_line(&mut buffer)?;
+        if n == 0 || !buffer.ends_with('\n') {
+            return Ok(None);
+        }
+        let line = buffer.trim_end_matches(['\r', '\n']);
+        if let Some(value) = line.strip_prefix("data:") {
+            if data.is_some() {
+                return Err(io::Error::other("expected one event data line"));
+            }
+            data = Some(value.strip_prefix(' ').unwrap_or(value).to_owned());
+        } else if line.is_empty() && data.is_some() {
+            return Ok(data);
+        }
+    }
+}
+
+// One byte means "read from your own cursor". A full pipe already has a
+// pending invalidation. Comments keep the transport alive without waking IPC.
+fn revoked(mut input: impl BufRead, mut sink: impl Write) -> io::Result<bool> {
+    while let Some(event) = next_event(&mut input)? {
+        match event.as_str() {
+            wire::READY | wire::CHANGED => match sink.write_all(&[EventStream::CHANGED]) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                result => result?,
+            },
+            wire::REVOKED => return Ok(true),
+            _ => (),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Cursor,
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+    use substate_protocol::groups::{self, Request};
+    const TIMEOUT: Option<Duration> = Some(Duration::from_secs(3));
+
+    #[test]
+    fn only_complete_invalidation_events_wake_the_daemon() {
+        let mut bytes = vec![];
+        let input = b": heartbeat\n\ndata: ready\r\n\r\n: ping\n\ndata:changed\n\ndata: secret\n\ndata: revoked\n\n";
+        assert!(revoked(Cursor::new(input), &mut bytes).unwrap());
+        assert_eq!(bytes, [1, 1]);
+        assert!(!revoked(Cursor::new(b"data: changed\n"), &mut bytes).unwrap());
+        assert_eq!(bytes.len(), 2);
+    }
+
+    fn fixture(paired: bool) -> (Remote, TcpListener) {
+        use crate::remote::Endpoint;
+        use substate_protocol::RepositoryId;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut transport = Endpoint::Hosted.connect();
+        transport.origin = format!("http://{}", server.local_addr().unwrap());
+        let client = Remote {
+            transport,
+            token: "fixture".into(),
+            repository: paired.then(|| RepositoryId("local".into())),
+        };
+        (client, server)
+    }
+
+    fn receive(
+        server: &TcpListener,
+        route: &str,
+        paired: bool,
+        stream: bool,
+        body: &impl serde::Serialize,
+    ) -> TcpStream {
+        let (connection, _) = server.accept().unwrap();
+        connection.set_read_timeout(TIMEOUT).unwrap();
+        let mut request = BufReader::new(&connection);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert!(request.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push(line.trim().to_ascii_lowercase());
+        }
+        assert_eq!(headers[0], format!("post {route} http/1.1"));
+        assert!(headers.contains(&"authorization: bearer fixture".into()));
+        assert_eq!(
+            headers.contains(&"accept: text/event-stream".into()),
+            stream
+        );
+        assert_eq!(headers.contains(&"x-substate: 1".into()), paired);
+        let body = serde_json::to_vec(body).unwrap();
+        assert!(headers.contains(&format!("content-length: {}", body.len())));
+        let mut bytes = vec![0; body.len()];
+        request.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, body);
+        connection
+    }
+
+    fn local_stream(paired: bool) -> (Remote, EventStream, UnixStream, TcpStream) {
+        let (client, server) = fixture(paired);
+        let sessions = vec![SessionId("one".into()), SessionId("two".into())];
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader.set_read_timeout(TIMEOUT).unwrap();
+        let handle = client.subscribe(sessions.clone(), writer).unwrap();
+        let route = if paired {
+            pairing::STREAM
+        } else {
+            wire::STREAM
+        };
+        let connection = receive(&server, route, paired, true, &wire::Subscribe { sessions });
+        (client, handle, reader, connection)
+    }
+
+    const HEADERS: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n";
+
+    #[test]
+    fn group_admission_keeps_its_stream_open_through_finish_on_both_routes() {
+        let name = "org/123/staging".to_owned();
+        let job = "ab".repeat(16);
+        let run = Request::Run {
+            name: name.clone(),
+            job: job.clone(),
+        };
+        let finish = Request::Finish {
+            name: name.clone(),
+            job: job.clone(),
+        };
+        for paired in [false, true] {
+            let (client, server) = fixture(paired);
+            let route = if paired {
+                groups::PAIRED
+            } else {
+                groups::OPERATOR
+            };
+            std::thread::scope(|scope| {
+                let admission = scope.spawn(|| client.admit(&name, &job));
+                let mut stream = receive(&server, route, paired, true, &run);
+                stream.write_all(HEADERS).unwrap();
+                if paired {
+                    stream
+                        .write_all(b"data: waiting\n\n: keepalive\n\n")
+                        .unwrap();
+                    assert!(!admission.is_finished());
+                }
+                stream.write_all(b"data: granted\r\n\r\n").unwrap();
+                let guard = admission.join().unwrap().unwrap();
+                let completion = scope.spawn(|| client.groups(&finish));
+                let mut post = receive(&server, route, paired, false, &finish);
+                stream.set_nonblocking(true).unwrap();
+                assert_eq!(
+                    stream.peek(&mut [0]).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                stream.set_nonblocking(false).unwrap();
+                post.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]")
+                    .unwrap();
+                assert_eq!(completion.join().unwrap().unwrap(), vec![]);
+                drop(guard);
+                assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+            });
+        }
+    }
+
+    #[test]
+    fn group_admission_reports_a_missing_group_and_never_grants_on_disconnect() {
+        let request = Request::Run {
+            name: "test".into(),
+            job: "11".repeat(16),
+        };
+        for missing in [true, false] {
+            let (client, server) = fixture(true);
+            let entry = std::thread::spawn(move || client.admit("test", &"11".repeat(16)));
+            let mut stream = receive(&server, groups::PAIRED, true, true, &request);
+            if missing {
+                stream
+                    .write_all(b"HTTP/1.1 404 Error\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            } else {
+                stream.write_all(HEADERS).unwrap();
+                stream
+                    .write_all(b"data: waiting\n\ndata: granted\n")
+                    .unwrap();
+            }
+            drop(stream);
+            let Err(error) = entry.join().unwrap() else {
+                panic!("unexpected admission")
+            };
+            assert_eq!(error.to_string().contains("create-group"), missing);
+        }
+    }
+
+    #[test]
+    fn dropping_a_stream_interrupts_an_idle_reader_immediately() {
+        let (client, handle, mut reader, mut connection) = local_stream(false);
+        connection.write_all(HEADERS).unwrap();
+        connection.write_all(b"data: ready\n\n: ping\n\n").unwrap();
+        reader.read_exact(&mut [0]).unwrap();
+        drop(handle);
+        assert_eq!(connection.read(&mut [0]).unwrap(), 0);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(!client.pairing_denied());
+    }
+
+    #[test]
+    fn paired_revocation_stops_future_requests_without_another_read() {
+        for unauthorized in [false, true] {
+            let (client, _handle, mut reader, mut connection) = local_stream(true);
+            if unauthorized {
+                connection
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            } else {
+                connection.write_all(HEADERS).unwrap();
+                connection.write_all(b"data: revoked\n\n").unwrap();
+            }
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+            assert!(client.pairing_denied());
+        }
+    }
+
+    #[test]
+    fn only_a_stale_subscription_requests_a_fresh_report() {
+        for paired in [false, true] {
+            for status in [403, 409] {
+                let (client, _handle, mut reader, mut connection) = local_stream(paired);
+                write!(
+                    connection,
+                    "HTTP/1.1 {status} Error\r\nContent-Length: 0\r\n\r\n"
+                )
+                .unwrap();
+                let mut bytes = vec![];
+                reader.read_to_end(&mut bytes).unwrap();
+                assert!(!client.pairing_denied());
+                if status == 409 {
+                    assert_eq!(bytes, [EventStream::RESCAN]);
+                } else {
+                    assert!(bytes.is_empty());
+                }
+            }
+        }
+    }
+}

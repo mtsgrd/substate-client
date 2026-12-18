@@ -1,0 +1,18 @@
+[package]
+license.workspace = true
+name = "substate-observation"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom04.workspace = true
+notify.workspace = true
+substate-protocol.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,394 @@
+mod context;
+mod origins;
+pub(crate) use context::Comparison;
+pub use context::repository_name;
+
+use crate::Fingerprints;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use substate_protocol::{Lines, WorkingSet};
+
+pub(crate) struct Checkout {
+    pub root: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+    // Keep the original directory alive. Git can reuse a removed
+    // worktree's path, and the filesystem could reuse its inode too.
+    #[cfg(unix)]
+    git_dir_handle: std::fs::File,
+    history: origins::History,
+}
+
+#[derive(PartialEq, Eq)]
+struct CheckoutState {
+    head: String,
+    // Local-only checkouts need not have UTF-8 branch names.
+    reference: Vec<u8>,
+    index: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+impl Checkout {
+    #[cfg(unix)]
+    pub fn local_repository(&self) -> io::Result<substate_protocol::RepositoryId> {
+        use std::io::Write;
+        use substate_protocol::RepositoryId;
+
+        // The local service must group linked worktrees, never independent
+        // clones. No remote URLs, credentials or paths in the identifier.
+        // hash-object without -w computes a digest without writing to Git.
+        let common = self.common_dir.canonicalize()?;
+        let (device, inode) = file_id(&common.metadata()?);
+        let mut child = git(&self.root)
+            .args(["hash-object", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut input = child.stdin.take().unwrap();
+        let written = write!(input, "substate-local-v1\0{device}\0{inode}\0")
+            .and_then(|_| input.write_all(common.as_os_str().as_encoded_bytes()));
+        drop(input);
+        let result = child.wait_with_output()?;
+        written?;
+        if !result.status.success() {
+            return Err(io::Error::other("cannot identify local repository"));
+        }
+        Ok(RepositoryId(format!(
+            "local-{}",
+            utf8(&result.stdout)?.trim_end()
+        )))
+    }
+
+    pub fn discover(dir: &Path) -> io::Result<Self> {
+        let paths = output(
+            dir,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ],
+        )?;
+        let mut paths = utf8(&paths)?.lines();
+        let [Some(root), Some(git_dir), Some(common_dir), None] =
+            std::array::from_fn(|_| paths.next())
+        else {
+            return Err(invalid_git_output());
+        };
+        Ok(Self {
+            root: Path::new(root).canonicalize()?,
+            git_dir: git_dir.into(),
+            common_dir: common_dir.into(),
+            #[cfg(unix)]
+            git_dir_handle: std::fs::File::open(git_dir)?,
+            history: origins::History::default(),
+        })
+    }
+
+    fn same_checkout(&self, dir: &Path) -> io::Result<bool> {
+        if dir != self.git_dir {
+            return Ok(false);
+        }
+        #[cfg(unix)]
+        if file_id(&self.git_dir_handle.metadata()?) != file_id(&dir.metadata()?) {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    // Git replaces this worktree's index by atomic rename. A restore
+    // can do so without changing either HEAD or the checked-out branch.
+    fn index_id(&self) -> io::Result<Option<(u64, u64)>> {
+        #[cfg(unix)]
+        match self.git_dir.join("index").metadata() {
+            Ok(metadata) => Ok(Some(file_id(&metadata))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+        #[cfg(not(unix))]
+        Ok(None)
+    }
+
+    // Check where Git actually resolved this checkout. A linked worktree
+    // can move away and leave a different one at the watched path.
+    fn state(&self) -> io::Result<CheckoutState> {
+        let refs = output(
+            &self.root,
+            &[
+                "rev-parse",
+                "--absolute-git-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+                "--",
+            ],
+        )?;
+        let mut fields = refs.split(|&b| b == b'\n');
+        let [Some(dir), Some(id), Some(reference)] = std::array::from_fn(|_| fields.next()) else {
+            return Err(invalid_git_output());
+        };
+        if !self.same_checkout(Path::new(utf8(dir)?))? {
+            return Err(io::Error::other("watched Git checkout changed"));
+        }
+        Ok(CheckoutState {
+            head: utf8(id)?.to_owned(),
+            reference: reference.to_owned(),
+            index: self.index_id()?,
+        })
+    }
+
+    pub fn snapshot(
+        &mut self,
+        comparison: &Comparison,
+        include_untracked: bool,
+        mut fingerprints: Option<&mut Fingerprints>,
+    ) -> io::Result<WorkingSet> {
+        let state = self.state()?;
+        let selected = comparison.resolve(&self.root)?;
+        let git = selected.context(&self.root, &state)?;
+        let base = output(
+            &self.root,
+            &["merge-base", &state.head, "--", &selected.base],
+        )?;
+        let base = utf8(&base)?.trim_end();
+        // A staged edit remains live even when the file on disk has been
+        // restored to its base contents. Both views use base coordinates.
+        let mut files = self.tracked(base, false, fingerprints.as_deref_mut())?;
+        for (path, staged) in self.tracked(base, true, None)? {
+            let current = files.entry(path).or_default();
+            if let Some(staged) = staged {
+                merge_lines(current.get_or_insert_default(), staged);
+            }
+        }
+        // Never consider paths contributed only by the untracked scan.
+        let evidence = self.history.clean(&self.root, base, &state.head, &files);
+        if let Some(fingerprints) = fingerprints {
+            fingerprints.mark_dirty(&evidence.dirty);
+        }
+        if include_untracked {
+            let paths = output(
+                &self.root,
+                &["ls-files", "-z", "--others", "--exclude-standard"],
+            )?;
+            for path in paths.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+                files.entry(utf8(path)?.to_owned()).or_default();
+            }
+        }
+
+        // A checkout or rebase may have crossed the two diffs. Discard
+        // the whole scan, including fingerprints, and let the existing
+        // event-driven recovery path retry on the new branch.
+        if self.state()? != state {
+            return Err(io::Error::other("Git checkout changed during observation"));
+        }
+        let work = WorkingSet {
+            repository_name: None,
+            task_title: None,
+            git,
+            origins: evidence.origins,
+            report: crate::new_report_id()?,
+            base: base.to_owned(),
+            files,
+        };
+        work.validate()
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+        Ok(work)
+    }
+
+    fn tracked(
+        &self,
+        base: &str,
+        cached: bool,
+        fingerprints: Option<&mut Fingerprints>,
+    ) -> io::Result<Files> {
+        let mut cmd = git(&self.root);
+        // Even with --no-optional-locks Git can refresh its stat cache
+        // on every diff of a staged edit restored to base on disk.
+        cmd.args(["-c", "diff.autoRefreshIndex=false", "diff"]);
+        if cached {
+            cmd.arg("--cached");
+        }
+        // A rename touches both the old and new paths.
+        let mut child = cmd
+            .args([
+                "--raw",
+                "--numstat",
+                "-z",
+                "--unified=0",
+                "--inter-hunk-context=0",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--submodule=short",
+                base,
+                "--",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let files = parse_diff(
+            BufReader::new(child.stdout.take().unwrap()),
+            base,
+            fingerprints,
+        );
+        let status = child.wait()?;
+        if !status.success() {
+            return Err(git_error("diff"));
+        }
+        files
+    }
+}
+
+fn git(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    // Don't inherit a hook's checkout, fetch missing objects, write back
+    // index stat data (which would wake us again) or log raw Git errors.
+    cmd.current_dir(dir)
+        .arg("--no-optional-locks")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+fn output(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
+    optional_output(dir, args)?.ok_or_else(|| git_error(args[0]))
+}
+
+fn git_error(command: &str) -> io::Error {
+    io::Error::other(format!("git {command} failed"))
+}
+
+// For queries such as config --get-all and rev-parse --verify --quiet,
+// status 1 means that the requested value is absent.
+fn optional_output(dir: &Path, args: &[&str]) -> io::Result<Option<Vec<u8>>> {
+    let result = git(dir).args(args).output()?;
+    match result.status.code() {
+        Some(0) => Ok(Some(result.stdout)),
+        Some(1) => Ok(None),
+        _ => Err(git_error(args[0])),
+    }
+}
+
+fn invalid_git_output() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid Git output")
+}
+
+fn utf8(bytes: &[u8]) -> io::Result<&str> {
+    str::from_utf8(bytes).map_err(|_| invalid_git_output())
+}
+
+type Files = BTreeMap<String, Option<Vec<Lines>>>;
+
+fn merge_lines(current: &mut Vec<Lines>, staged: Vec<Lines>) {
+    if *current == staged {
+        return;
+    }
+    current.extend(staged);
+    current.sort_unstable_by_key(|r| r.start);
+    current.dedup_by(|next, prior| {
+        if next.start > prior.end {
+            return false;
+        }
+        prior.end = prior.end.max(next.end);
+        true
+    });
+}
+
+// With index refresh off, raw records can include paths whose timestamps
+// changed but contents did not. Use raw for modes and numstat for the
+// actual patch order. Both name paths verbatim with NUL delimiters.
+fn parse_diff(
+    mut input: impl BufRead,
+    base: &str,
+    mut fingerprints: Option<&mut Fingerprints>,
+) -> io::Result<Files> {
+    let mut files = Files::new();
+    let mut modes = BTreeMap::new();
+    let mut records = Vec::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if input.read_until(0, &mut buf)? <= 1 {
+            break;
+        }
+        if buf.starts_with(b":") {
+            let status = buf[buf.len() - 2];
+            let regular = buf.starts_with(b":100") && matches!(status, b'M' | b'D');
+            buf.clear();
+            input.read_until(0, &mut buf)?;
+            let path = buf.strip_suffix(&[0]).ok_or_else(invalid_git_output)?;
+            modes.insert(path.to_owned(), (regular, status == b'T'));
+            continue;
+        }
+        let entry = buf.strip_suffix(&[0]).ok_or_else(invalid_git_output)?;
+        let path = entry
+            .splitn(3, |&b| b == b'\t')
+            .nth(2)
+            .ok_or_else(invalid_git_output)?;
+        let (regular, type_change) = modes.remove(path).ok_or_else(invalid_git_output)?;
+        let path = utf8(path)?.to_owned();
+        files.insert(path.clone(), None);
+        records.push(regular.then_some(path));
+        // Git prints a type change as separate deletion and addition patches.
+        if type_change {
+            records.push(None);
+        }
+    }
+
+    let mut records = records.into_iter();
+    let mut current = None;
+    while let Some(&first) = input.fill_buf()?.first() {
+        // Skip source lines directly, including very long ones.
+        if !matches!(first, b'd' | b'@' | b'*') {
+            input.skip_until(b'\n')?;
+            continue;
+        }
+        buf.clear();
+        input.read_until(b'\n', &mut buf)?;
+        if buf.starts_with(b"diff --git ") || buf.starts_with(b"* Unmerged path ") {
+            current = records.next().ok_or_else(invalid_git_output)?;
+        } else if let Some(header) = buf.strip_prefix(b"@@ -")
+            && let Some(path) = &current
+            && let Some(lines) = base_lines(header)
+        {
+            let ranges = files.get_mut(path).ok_or_else(invalid_git_output)?;
+            ranges.get_or_insert_with(Vec::new).push(lines);
+            if let Some(evidence) = &mut fingerprints {
+                evidence.record(base, path, lines, &mut input)?;
+            }
+        }
+    }
+    if records.next().is_some() {
+        return Err(invalid_git_output());
+    }
+    Ok(files)
+}
+
+// Only the old side of a zero-context hunk names lines in the base.
+// Pure insertions have no such lines, even in the middle of a file.
+fn base_lines(header: &[u8]) -> Option<Lines> {
+    let old = str::from_utf8(header.split(|&b| b == b' ').next()?).ok()?;
+    let (start, count) = old.split_once(',').unwrap_or((old, "1"));
+    let start = start.parse::<u32>().ok()?;
+    let count = count.parse::<u32>().ok()?;
+    Some(Lines {
+        start: start.try_into().ok()?,
+        end: start.checked_add(count.checked_sub(1)?)?.try_into().ok()?,
+    })
+}

@@ -1,0 +1,30 @@
+[package]
+license.workspace = true
+name = "substate-client"
+default-run = "substate"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+substate-protocol.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+substate-observation.workspace = true
+rustix = { workspace = true, features = ["event", "fs"] }
+ureq.workspace = true
+getrandom04.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kqueue.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "substate"
+path = "src/main.rs"

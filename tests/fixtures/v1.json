@@ -1,0 +1,18 @@
+[
+  {
+    "request": {"version":"v1","body":{"op":"report","work":{"report":"first","base":"a","files":{"test.rs":[{"start":2,"end":6}]}}}},
+    "response": {"version":"v1","body":{"op":"report","position":1}}
+  },
+  {
+    "request": {"version":"v1","body":{"op":"wait","after":0}},
+    "response": {"version":"v1","body":{"op":"wait","batch":null}}
+  },
+  {
+    "request": {"version":"v1","body":{"op":"report","work":{"report":"second","base":"a","files":{"test.rs":[{"start":4,"end":9}]}}}},
+    "response": {"version":"v1","body":{"op":"report","position":2}}
+  },
+  {
+    "request": {"version":"v1","body":{"op":"wait","after":0}},
+    "response": {"version":"v1","body":{"op":"wait","batch":{"position":2,"signals":[{"position":2,"report":"second","advice":"yield","path":"test.rs","lines":{"start":4,"end":6}}]}}}
+  }
+]
