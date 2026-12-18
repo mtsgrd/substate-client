@@ -11,6 +11,7 @@ mod runtime;
 mod skills;
 mod state;
 mod trace;
+mod update;
 
 use runtime::Home;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -31,6 +32,8 @@ Substate
   substate login                   Pair this Git worktree with your personal workspace
   substate login --local PORT --cert FILE
       Pair with a local HTTPS test service using its pinned certificate.
+  substate update                  Verify the latest release and keep a rollback copy
+      Listeners stay connected. Active jobs or incompatibility stage substate.next.
   substate skills install          Install or update the bundled Codex and Claude Code guides
   substate skills uninstall        Remove unchanged bundled guides, including earlier versions
       Both commands preserve personal edits and need no login.
@@ -149,6 +152,7 @@ enum Request {
     Active,
     Printed,
     Advance,
+    Compatibility,
     Status,
     Stop,
     Diagnostics,
@@ -315,6 +319,8 @@ fn run(args: &[&str]) -> io::Result<()> {
     let request = match args {
         [] | ["-h" | "--help"] => return writeln!(io::stdout(), "{HELP}"),
         ["--version"] => return writeln!(io::stdout(), "substate {}", env!("CARGO_PKG_VERSION")),
+        ["update"] => return update::run(),
+        ["--update-protocol"] => return writeln!(io::stdout(), "{}", update::PROTOCOL),
         ["skills", words @ ..] => return skills::run(words),
         ["login", words @ ..] => return login(words),
         ["groups" | "create-group" | "resolve-group", ..] => return groups::manage(args),
@@ -398,6 +404,7 @@ fn dispatch() -> io::Result<i32> {
         let job = job
             .to_str()
             .ok_or_else(|| io::Error::other("invalid local job"))?;
+        let _job = update::job()?;
         return local_groups::execute(job, command).map_err(io::Error::other);
     }
     let (options, command) = if args.first().is_some_and(|arg| arg == "run") {
@@ -417,6 +424,7 @@ fn dispatch() -> io::Result<i32> {
         })
         .collect::<io::Result<Vec<_>>>()?;
     if let ["run", flags @ ..] = words.as_slice() {
+        let _job = update::job()?;
         return groups::run(flags, command);
     }
     run(&words).map(|()| 0)

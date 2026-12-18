@@ -12,6 +12,13 @@ use substate_protocol::RepositoryId;
 
 pub struct Home(PathBuf);
 
+const ROUTE: &str = "r-";
+const PREFIX_LEN: usize = 12;
+
+fn valid_prefix(s: &str) -> bool {
+    s.len() == PREFIX_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl Home {
     pub fn private() -> io::Result<Self> {
         let home = Self::base()?;
@@ -40,10 +47,10 @@ impl Home {
         let prefix = current
             .0
             .strip_prefix("local-")
-            .and_then(|id| id.get(..12))
-            .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|id| id.get(..PREFIX_LEN))
+            .filter(|id| valid_prefix(id))
             .ok_or_else(|| io::Error::other("invalid local repository ID"))?;
-        let path = self.0.join(format!("r-{prefix}"));
+        let path = self.0.join(format!("{ROUTE}{prefix}"));
         if !login && !path.try_exists()? {
             return Err(io::Error::other("run substate login in this Git worktree"));
         }
@@ -59,12 +66,36 @@ impl Home {
     }
 
     pub fn base() -> io::Result<Self> {
-        let path = env::var_os("SUBSTATE_HOME")
+        Self::open(Self::base_path()?)
+    }
+
+    pub fn base_path() -> io::Result<PathBuf> {
+        env::var_os("SUBSTATE_HOME")
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|dir| dir.join(".substate")))
             .filter(|dir| dir.is_absolute())
-            .ok_or_else(|| io::Error::other("expected an absolute Substate home"))?;
-        Self::open(path)
+            .ok_or_else(|| io::Error::other("expected an absolute Substate home"))
+    }
+
+    // A client install is shared by the original pairing and every routed
+    // repository in this home. An offline update must not create a pairing.
+    pub fn installed(base: &std::path::Path) -> io::Result<Vec<Self>> {
+        if !base.try_exists()? {
+            return Ok(vec![]);
+        }
+        let mut homes = vec![Self::open(base.to_owned())?];
+        for entry in fs::read_dir(base)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix(ROUTE))
+                .is_some_and(valid_prefix)
+            {
+                homes.push(Self::open(path)?);
+            }
+        }
+        Ok(homes)
     }
 
     pub fn open(path: PathBuf) -> io::Result<Self> {

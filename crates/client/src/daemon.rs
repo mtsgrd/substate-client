@@ -442,6 +442,13 @@ impl<S: Service> Daemon<'_, S> {
                 self.trace
                     .event(Event::Changed, now, Some(&actor.session), position);
             }
+            Request::Compatibility => {
+                return Ok(Some(Reply::Text(format!(
+                    "{} {}",
+                    crate::update::PROTOCOL,
+                    env!("CARGO_PKG_VERSION")
+                ))));
+            }
             Request::Status => return Ok(Some(self.status(now))),
             Request::Diagnostics => {
                 let mut bytes = vec![];

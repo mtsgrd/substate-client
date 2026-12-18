@@ -4,8 +4,9 @@ mod turn;
 use crate::{Action, Request, exchange, fixture_mode, runtime::Home};
 use crate::{Reply, read_reply, send};
 use serde::{Deserialize, Serialize};
-use std::io::BufReader;
-use std::{env, fs, io, process::Command};
+use std::io::{BufReader, Write};
+use std::process::{Command, Stdio};
+use std::{env, fs, io};
 use substate_protocol::{SessionId, delivery::WakeQueue, diagnostics::Event};
 
 #[derive(Serialize, Deserialize)]
@@ -56,11 +57,33 @@ fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result
     })
 }
 
-fn success(status: std::process::ExitStatus) -> io::Result<()> {
-    status
-        .success()
-        .then_some(())
-        .ok_or_else(|| io::Error::other("delivery failed, unread work remains available"))
+enum QueueFailure {
+    Unloaded,
+    Unknown,
+}
+
+fn enqueue(thread: &str, session: &str) -> Result<(), QueueFailure> {
+    let message = format!(
+        "Substate update for {session}. Use the registered worktree and Substate home. Run substate codex receive --session {session}, act on current advice, and rearm substate codex watch --session {session} in the background even when idle or the read is empty. Never restart an explicitly retired session."
+    );
+    let output = Command::new("codex")
+        .args(["queue", "--thread", thread, "--message", &message])
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|_| QueueFailure::Unknown)?;
+    // Retry only an explicit refusal. A lost response could hide a successful
+    // enqueue. Never relay Desktop's raw error or log its contents.
+    if output.status.success() {
+        Ok(())
+    } else if output.status.code().is_some()
+        && String::from_utf8_lossy(&output.stderr).contains(
+            "thread/queue/add failed: direct app-server input is not allowed for unloaded spawned sub-agents",
+        )
+    {
+        Err(QueueFailure::Unloaded)
+    } else {
+        Err(QueueFailure::Unknown)
+    }
 }
 
 pub fn run(home: &Home, action: &str, session: &str) -> io::Result<()> {
@@ -115,26 +138,18 @@ pub fn run(home: &Home, action: &str, session: &str) -> io::Result<()> {
                 Err(e) => return Err(e.into()),
             }
             state.unlock()?;
-            let Some(pos) = wait_for_idle(home, session, &thread, &initial.registration, &state)?
+            let Some(pos) = wait_and_queue(
+                home,
+                session,
+                &thread,
+                &initial.registration,
+                &state,
+                &mut pending.queue,
+            )?
             else {
                 return Ok(());
             };
             pending.registration = Some(initial.registration);
-            drop(watcher);
-            let message = format!(
-                "Substate update for {session}. Use the registered worktree and Substate home. Run substate codex receive --session {session}, act on current advice, and rearm substate codex watch --session {session} in the background even when idle or the read is empty. Never restart an explicitly retired session."
-            );
-            let sent = pending.queue.offer(pos, || {
-                success(
-                    Command::new("codex")
-                        .args(["queue", "--thread", &thread, "--message", &message])
-                        .status()?,
-                )
-            });
-            if sent.is_err() {
-                let _ = crate::reminder(session, pos, Event::QueueFailed);
-            }
-            sent?;
             let temp = file.with_extension("tmp");
             fs::write(&temp, serde_json::to_vec(&(session, pending))?)?;
             fs::rename(temp, file)?;
@@ -166,14 +181,15 @@ pub fn run(home: &Home, action: &str, session: &str) -> io::Result<()> {
     }
 }
 
-// Keep the single watcher armed when a direct read overtakes its peek.
-// Return holding the publication lock only when there is still unread work.
-fn wait_for_idle(
+// Keep the single watcher armed across direct reads and explicit rejections.
+// On success return holding the publication lock until the reminder is saved.
+fn wait_and_queue(
     home: &Home,
     session: &str,
     thread: &str,
     registration: &SessionId,
     state: &fs::File,
+    queue: &mut WakeQueue,
 ) -> io::Result<Option<u64>> {
     let Some(stream) = home.client(false)? else {
         return Ok(None);
@@ -184,6 +200,7 @@ fn wait_for_idle(
     )?;
     let mut reader = BufReader::new(&stream);
     let mut pending: Option<turn::Pending> = None;
+    let mut rejected_turn = None;
     loop {
         if !reader.buffer().is_empty()
             || match &pending {
@@ -211,7 +228,7 @@ fn wait_for_idle(
         }
         let wake = pending.as_mut().expect("pending turn");
         let pos = wake.position;
-        if wake.idle(thread)? {
+        if let Some(turn) = wake.completed_turn(thread, rejected_turn.as_ref())? {
             state.lock()?;
             let Some(current) = status(home, session)? else {
                 return Ok(None);
@@ -219,10 +236,26 @@ fn wait_for_idle(
             if current.registration != *registration {
                 return Ok(None);
             }
-            if !current.printing && current.cursor < pos {
-                return Ok(Some(pos));
+            if current.printing || current.cursor >= pos {
+                state.unlock()?;
+                continue;
             }
+            let failure = match queue.offer(pos, || enqueue(thread, session)) {
+                Ok(sent) => return Ok(sent.map(|_| pos)),
+                Err(failure) => failure,
+            };
             state.unlock()?;
+            let _ = crate::reminder(session, pos, Event::QueueFailed);
+            if matches!(failure, QueueFailure::Unknown) {
+                return Err(io::Error::other(format!(
+                    "Could not confirm the Codex reminder. Run substate read --session {session} and rearm substate codex watch --session {session} in the open thread."
+                )));
+            }
+            rejected_turn = Some(turn);
+            let _ = writeln!(
+                io::stderr(),
+                "Codex thread unloaded. Waiting for the next completed turn. To check now, run substate read --session {session}."
+            );
         }
     }
 }

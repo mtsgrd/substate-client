@@ -155,9 +155,22 @@ fn seconds(ms: u64) -> String {
 struct Followed {
     advice: Vec<Event>,
     after: Vec<Event>,
+    cleared: bool,
+    resumed: bool,
 }
 
 impl Followed {
+    // The tracker also links the first edit *after* a clearance back to
+    // the yield. Keep it out of the evidence for work during the yield.
+    fn record(&mut self, event: Event) {
+        match event {
+            Event::YieldCleared => self.cleared = true,
+            Event::Resumed if self.cleared => self.resumed = true,
+            _ if !self.cleared && OUTCOMES.contains(&event) => self.after.push(event),
+            _ => {}
+        }
+    }
+
     fn saw(&self, event: Event) -> bool {
         self.after.contains(&event)
     }
@@ -178,10 +191,11 @@ impl Section {
 
     /// Older daemons did not write these events. Silence is not a zero.
     fn recorded(&self, event: Event) -> String {
-        if self.handled.is_empty() {
+        let count = self.count(event);
+        if self.handled.is_empty() && count == 0 {
             return "not recorded".into();
         }
-        self.count(event).to_string()
+        count.to_string()
     }
 
     /// From each start to the next end of the same agent that `ends` it.
@@ -207,17 +221,11 @@ impl Section {
                 Event::Yield | Event::Precedence | Event::Possible | Event::Cleared => {
                     signals.entry(key).or_default().advice.push(row.d.event);
                 }
-                Event::Moved
-                | Event::EditedAgain
-                | Event::Resumed
-                | Event::Unknown
-                | Event::Superseded
-                | Event::YieldCleared => {
+                event => {
                     if let Some(signal) = signals.get_mut(&key) {
-                        signal.after.push(row.d.event);
+                        signal.record(event);
                     }
                 }
-                _ => {}
             }
         }
         signals
@@ -229,14 +237,71 @@ impl Section {
         writeln!(
             f,
             "  Client rows {}. Daemon runs {} (with extended events {}, start rotated away {}).\n  \
-             Registrations started {}, ended {}.",
+             Local watch starts {}, registrations ended {}.",
             self.rows.len(),
             runs.len(),
             self.handled.len(),
             runs.difference(&began).count(),
-            self.count(Event::Start).max(self.count(Event::WatchStart)),
+            self.count(Event::WatchStart),
             self.count(Event::End),
         )
+    }
+
+    fn sessions(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        writeln!(f, "\n  Did sessions start reporting?")?;
+        // A session coming back from Away can start more than once.
+        // Each run-local handle gets one attempt and at most one result.
+        let mut starts = BTreeMap::new();
+        let mut watched = BTreeSet::new();
+        let mut complete = false;
+        let last = self.rows.last().map(|row| row.run);
+        for row in &self.rows {
+            match row.d.event {
+                Event::Start => {
+                    starts
+                        .entry(row.agent())
+                        .or_insert((row.d.elapsed_ms, None));
+                }
+                Event::Changed | Event::Rescan => {
+                    if let Some((_, accepted)) = starts.get_mut(&row.agent()) {
+                        accepted.get_or_insert(row.d.elapsed_ms);
+                    }
+                }
+                _ => {}
+            }
+            if Some(row.run) != last {
+                continue;
+            }
+            match row.d.event {
+                Event::DaemonStart | Event::IdleExit | Event::Crash => {
+                    watched.clear();
+                    complete = true;
+                }
+                Event::WatchStart => {
+                    watched.insert(row.d.session);
+                }
+                Event::WatchStop | Event::Away | Event::End => {
+                    watched.remove(&row.d.session);
+                }
+                _ => {}
+            }
+        }
+        let mut times = Spread::default();
+        for &(from, to) in starts.values() {
+            times.add(from, to);
+        }
+        line(
+            f,
+            "first starts with a report accepted",
+            of(times.ms.len(), starts.len()),
+        )?;
+        line(f, "time: start to first accepted report", times)?;
+        let active = if complete {
+            watched.len().to_string()
+        } else {
+            "not recorded".into()
+        };
+        line(f, "sessions watched at last client event", active)
     }
 
     fn reach(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -309,7 +374,46 @@ impl Section {
         line(f, "... dismissed by hand", self.recorded(Event::Dismissed))?;
         line(f, "time: change to first seen", seen)?;
         line(f, "time: first seen to printed", covered)?;
-        line(f, "time: reminder to printed", queued)
+        line(f, "time: reminder to printed", queued)?;
+        self.failures(f)
+    }
+
+    fn failures(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        // A queue retry and a failed print can both concern one batch.
+        // A direct read may also overtake the adapter reporting a failure.
+        let mut failed = BTreeSet::new();
+        let mut printed = BTreeMap::<Agent, u64>::new();
+        for row in &self.rows {
+            match row.d.event {
+                Event::OutputFailed | Event::QueueFailed => {
+                    failed.insert((row.agent(), row.d.position));
+                }
+                Event::Acknowledged => {
+                    let cursor = printed.entry(row.agent()).or_default();
+                    *cursor = (*cursor).max(row.d.position);
+                }
+                _ => {}
+            }
+        }
+        let label = "batches with queue or output failures";
+        if self.handled.is_empty() && failed.is_empty() {
+            return line(f, label, "not recorded");
+        }
+        let covered = failed
+            .iter()
+            .filter(|(agent, position)| printed.get(agent).is_some_and(|cursor| cursor >= position))
+            .count();
+        line(f, label, failed.len())?;
+        line(
+            f,
+            "... covered by confirmed output",
+            of(covered, failed.len()),
+        )?;
+        line(
+            f,
+            "... still unconfirmed",
+            of(failed.len() - covered, failed.len()),
+        )
     }
 
     fn overlap(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -348,7 +452,7 @@ impl Section {
         line(
             f,
             "... worked elsewhere, left the lines",
-            tally(&|s| s.saw(moved) && !s.saw(edited)),
+            tally(&|s| s.saw(moved) && !s.saw(edited) && !s.saw(Event::Unknown)),
         )?;
         line(
             f,
@@ -363,7 +467,7 @@ impl Section {
         line(
             f,
             "... unknown: evidence lost",
-            tally(&|s| !s.saw(moved) && !s.saw(edited) && s.saw(Event::Unknown)),
+            tally(&|s| !s.saw(edited) && s.saw(Event::Unknown)),
         )?;
         line(
             f,
@@ -378,7 +482,7 @@ impl Section {
         line(
             f,
             "... unknown: nothing observed",
-            tally(&|s| !s.after.iter().any(|e| OUTCOMES.contains(e))),
+            tally(&|s| s.after.is_empty()),
         )?;
         // Older rows only. Their outcome may belong to the other advice.
         line(
@@ -388,26 +492,33 @@ impl Section {
         )?;
 
         // Only a handle ties a clearance to the yield it ended.
-        let handled: Vec<_> = clear
-            .iter()
+        let handled = clear
+            .into_iter()
             .filter(|((_, correlation), _)| *correlation >= Diagnostic::HANDLES)
-            .map(|(_, s)| s)
-            .collect();
-        if handled.is_empty() {
+            .map(|(_, s)| s);
+        Self::clearances(f, handled)
+    }
+
+    fn clearances<'a>(
+        f: &mut Formatter<'_>,
+        handled: impl Iterator<Item = &'a Followed>,
+    ) -> fmt::Result {
+        let (mut yields, mut cleared, mut resumed, mut moved) = (0, 0, 0, 0);
+        for signal in handled {
+            yields += 1;
+            cleared += usize::from(signal.cleared);
+            resumed += usize::from(signal.resumed);
+            moved += usize::from(signal.resumed && signal.after == [Event::Moved]);
+        }
+        let label = "moved, cleared, then resumed per yield";
+        if yields == 0 {
+            line(f, label, "not recorded")?;
             return line(f, "yields later cleared", "not recorded");
         }
-        let cleared: Vec<_> = handled
-            .iter()
-            .filter(|s| s.saw(Event::YieldCleared))
-            .collect();
-        let resumed = cleared.iter().filter(|s| s.saw(Event::Resumed)).count();
-        line(f, "yields later cleared", of(cleared.len(), handled.len()))?;
-        line(f, "... then resumed the lines", of(resumed, cleared.len()))?;
-        line(
-            f,
-            "... resumption not seen",
-            of(cleared.len() - resumed, cleared.len()),
-        )
+        line(f, label, of(moved, yields))?;
+        line(f, "yields later cleared", of(cleared, yields))?;
+        line(f, "... then resumed the lines", of(resumed, cleared))?;
+        line(f, "... resumption not seen", of(cleared - resumed, cleared))
     }
 
     fn connection(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -525,9 +636,7 @@ impl Section {
                 ("... failed", Counter::WebhookFailed),
             ],
         )?;
-        for &(label, counter) in ACCOUNT_COUNTERS {
-            line(f, label, sum(counter))?;
-        }
+        self.accounts(f)?;
         line(f, "dashboard streams opened", sum(Counter::DashboardOpened))?;
         line(f, "... ended by the service", sum(Counter::DashboardLost))?;
         share(
@@ -555,6 +664,29 @@ impl Section {
             line(f, label, self.handling(timing))?;
         }
         Ok(())
+    }
+
+    fn accounts(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        for &(label, counter) in ACCOUNT_COUNTERS {
+            let values = self
+                .services
+                .iter()
+                .filter_map(|t| t.counters.get(&counter));
+            let (total, runs) = values.fold((0, 0), |(sum, runs), n| (sum + n, runs + 1));
+            let all = self.services.len();
+            match runs {
+                0 => line(f, label, "not recorded")?,
+                n if n == all => line(f, label, total)?,
+                _ => line(f, label, format!("{total} ({runs} of {all} runs recorded)"))?,
+            }
+        }
+        let active = self
+            .services
+            .iter()
+            .max_by_key(|t| (t.started_ms, t.elapsed_ms))
+            .and_then(|t| t.counters.get(&Counter::ConnectedSessions))
+            .map_or_else(|| "not recorded".into(), u64::to_string);
+        line(f, "connected sessions at latest snapshot", active)
     }
 
     /// Buckets give only a bound: "<=50ms" is the edge the rank falls under.
@@ -593,6 +725,10 @@ const ACCOUNT_COUNTERS: &[(&str, Counter)] = &[
     ("pairing codes issued", Counter::PairStarted),
     ("pairing codes approved", Counter::PairApproved),
     ("device grants issued", Counter::PairGranted),
+    (
+        "paired sessions first connected",
+        Counter::PairedSessionConnected,
+    ),
     ("device grants revoked", Counter::DeviceRevoked),
     ("personal workspaces deleted", Counter::WorkspaceDeleted),
     ("account requests refused (4xx)", Counter::AccountRejected),
@@ -621,6 +757,7 @@ impl Display for Report {
                 writeln!(f, "  No client rows.")?;
             } else {
                 section.summary(f)?;
+                section.sessions(f)?;
                 section.reach(f)?;
                 section.overlap(f)?;
                 section.connection(f)?;

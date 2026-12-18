@@ -46,7 +46,11 @@ impl Pending {
         self.changes.changed(stream)
     }
 
-    pub(super) fn idle(&mut self, thread: &str) -> io::Result<bool> {
+    pub(super) fn completed_turn(
+        &mut self,
+        thread: &str,
+        rejected: Option<&Value>,
+    ) -> io::Result<Option<Value>> {
         let input = self.server.stdin.as_mut().expect("piped stdin");
         let output = self.server.stdout.as_mut().expect("piped stdout");
         let params =
@@ -56,15 +60,28 @@ impl Pending {
             "{}",
             json!({"id":2,"method":"thread/turns/list","params":params})
         )?;
-        let result = reply(output, 2)?;
-        let turn = &result["data"][0];
-        Ok(turn["itemsView"] == "notLoaded"
-            && turn["completedAt"].is_number()
-            && matches!(
-                turn["status"].as_str(),
-                Some("completed" | "interrupted" | "failed")
-            ))
+        Ok(completion(&reply(output, 2)?["data"][0], rejected))
     }
+}
+
+// Writes can repeat for a single completion. Prefer the turn ID since
+// distinct turns may finish in the same second. Keep no turn contents.
+fn completion(turn: &Value, rejected: Option<&Value>) -> Option<Value> {
+    if turn["itemsView"] != "notLoaded"
+        || !turn["completedAt"].is_number()
+        || !matches!(
+            turn["status"].as_str(),
+            Some("completed" | "interrupted" | "failed")
+        )
+    {
+        return None;
+    }
+    let key = if turn["id"].as_str().is_some_and(|id| !id.is_empty()) {
+        &turn["id"]
+    } else {
+        &turn["completedAt"]
+    };
+    (Some(key) != rejected).then(|| key.clone())
 }
 
 impl Drop for Pending {
@@ -215,4 +232,23 @@ impl Changes {
             Err(io::Error::other("lost Codex turn event source"))
         }
     }
+}
+
+#[test]
+fn only_a_new_completion_can_retry_a_rejected_reminder() {
+    let mut turn = json!({
+        "id":"a", "itemsView":"notLoaded", "status":"completed", "completedAt":123,
+    });
+    let rejected = completion(&turn, None).unwrap();
+    assert_eq!(completion(&turn, Some(&rejected)), None);
+    turn["completedAt"] = json!(124);
+    assert_eq!(completion(&turn, Some(&rejected)), None);
+    turn["id"] = json!("b");
+    turn["completedAt"] = Value::Null;
+    assert_eq!(completion(&turn, Some(&rejected)), None);
+    turn["completedAt"] = json!(123);
+    assert_eq!(completion(&turn, Some(&rejected)), Some(json!("b")));
+    turn["id"] = Value::Null;
+    let fallback = completion(&turn, None).unwrap();
+    assert_eq!(completion(&turn, Some(&fallback)), None);
 }

@@ -152,6 +152,11 @@ fixed!(
         PairStarted,
         PairApproved,
         PairGranted,
+        /// A paired registration's first stream after an accepted report.
+        PairedSessionConnected,
+        /// Distinct registrations on open machine streams at snapshot time.
+        /// This is a gauge. Never add it across snapshots.
+        ConnectedSessions,
         DeviceRevoked,
         WorkspaceDeleted,
         AccountRejected,

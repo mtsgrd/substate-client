@@ -17,10 +17,12 @@ checksum() {
 main() {
     skills=no
     login=no
+    version_only=no
     for option in "$@"; do
         case "$option" in
             --skills) skills=yes ;;
             --login) login=yes ;;
+            --print-version) version_only=yes ;;
             --help) echo 'Usage: sh install.sh [--skills] [--login]'; return ;;
             *) fail "Unknown option $option" ;;
         esac
@@ -48,6 +50,10 @@ main() {
     fi
     case "$version" in ''|*[!0-9.]*) fail 'Invalid release version.' ;; esac
     printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail 'Use a version such as 0.1.0.'
+    if [ "$version_only" = yes ]; then
+        printf '%s\n' "$version"
+        return
+    fi
     name=substate-client-$version-$platform.tar.gz
     url=$releases/download/v$version/$name
     fetch "$url.sha256" "$tmp/expected"

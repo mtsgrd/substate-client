@@ -33,6 +33,23 @@ struct TestService {
 }
 
 impl TestService {
+    fn publish(&self, id: &SessionId, position: u64) {
+        *self.pending.lock().unwrap() = Some((
+            id.clone(),
+            Batch {
+                position,
+                keys: vec![keys::Notice {
+                    position,
+                    kind: keys::Kind::Changed,
+                    key: "test/stream".into(),
+                    status: "updated".into(),
+                }],
+                signals: vec![],
+                notices: vec![],
+            },
+        ));
+    }
+
     fn expire(&self) {
         use substate_client::remote::EventStream;
         self.sender
@@ -1153,23 +1170,7 @@ fn a_reconnected_wait_reads_from_its_confirmed_position_on_ready() {
     server.session(Action::Start, "a", &repo.main).unwrap();
     let (id, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
     connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
-    let publish = |position| {
-        *service.pending.lock().unwrap() = Some((
-            id.clone(),
-            Batch {
-                position,
-                keys: vec![keys::Notice {
-                    position,
-                    kind: keys::Kind::Changed,
-                    key: "test/stream".into(),
-                    status: "updated".into(),
-                }],
-                signals: vec![],
-                notices: vec![],
-            },
-        ));
-    };
-    publish(4);
+    service.publish(&id, 4);
     server.session(Action::Read, "a", &repo.main).unwrap();
     assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
     thread::scope(|scope| {
@@ -1181,7 +1182,7 @@ fn a_reconnected_wait_reads_from_its_confirmed_position_on_ready() {
         connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
         server.send(Request::Status).unwrap();
         assert!(cursors.try_recv().is_err());
-        publish(9);
+        service.publish(&id, 9);
         service.invalidate();
         assert!(waiter.join().unwrap().unwrap().contains("test/stream"));
         assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 4);
@@ -1500,4 +1501,84 @@ fn labels_are_local_to_a_binding_and_survive_restart_and_new_snapshots() {
     check();
     fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "updated")).unwrap();
     check();
+}
+
+#[test]
+fn a_compatible_update_keeps_both_kinds_of_listener_pairing_and_cursor() {
+    for action in [Action::Wait, Action::Codex] {
+        switch_with_listener(action);
+    }
+}
+
+fn switch_with_listener(action: Action) {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let install = crate::update::tests::Install::new(dir.path());
+    let pairing = home.path().join("paired.json");
+    fs::write(&pairing, "fixture only").unwrap();
+    let (mut service, reports) = TestService::new();
+    let (reads, cursors) = mpsc::channel();
+    let (opened, connected) = mpsc::channel();
+    service.reads = Some(reads);
+    service.opened = Some(opened);
+    let server = Server::start(home.path(), &home, service.clone());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    let (id, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    let codex = action == Action::Codex;
+    let stream = home.connect().unwrap().unwrap();
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    send(
+        &stream,
+        &Request::Session {
+            guard: Some(id.clone()),
+            fixture: false,
+            action,
+            id: SessionId("a".into()),
+            dir: repo.main.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
+    let status = server.send(Request::Status).unwrap();
+    let checkpoint = home.checkpoint(false);
+    let saved = fs::read(&checkpoint).unwrap();
+    install.apply(home.path()).unwrap();
+    assert!(install.path.with_extension("previous").is_file());
+    assert_eq!(server.send(Request::Status).unwrap(), status);
+    assert_eq!(fs::read(&pairing).unwrap(), b"fixture only");
+    assert_eq!(fs::read(&checkpoint).unwrap(), saved);
+    service.publish(&id, 7);
+    service.invalidate();
+    let mut reader = std::io::BufReader::new(&stream);
+    if codex {
+        assert!(matches!(
+            crate::read_reply(&mut reader).unwrap(),
+            Reply::Advice(Some(7))
+        ));
+        drop(stream);
+        assert!(
+            server
+                .session(Action::Read, "a", &repo.main)
+                .unwrap()
+                .contains("test/stream")
+        );
+    } else {
+        assert!(
+            matches!(crate::read_reply(&mut reader).unwrap(), Reply::Wake(text) if text.contains("test/stream"))
+        );
+        send(&stream, &Request::Printed).unwrap();
+        assert!(matches!(
+            crate::read_reply(&mut reader).unwrap(),
+            Reply::Done
+        ));
+    }
+    assert!(
+        server
+            .session(Action::Read, "a", &repo.main)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(cursors.try_iter().last(), Some(7));
 }

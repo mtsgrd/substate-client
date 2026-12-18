@@ -118,7 +118,30 @@ It needs neither a service nor an account.
 
 ## Upgrade or roll back
 
-Run [Verify and install](#verify-and-install) with the new archive first.
+For a direct installation, run `substate update` from your usual shell.
+If you chose a custom directory, set `SUBSTATE_INSTALL_DIR` to that same
+absolute path. Keep your existing `SUBSTATE_HOME`. Use the original package
+manager for a managed installation.
+
+- **Already up to date** leaves the executable alone.
+- **Installed** switches new CLI invocations to the verified release and
+  prints the rollback path. A compatible daemon keeps its current version
+  and listeners until its next launch. Existing watch processes pick up
+  client changes when rearmed.
+- **Staged** leaves the current executable in place. If a job is running,
+  retry after it finishes. If compatibility cannot be confirmed, use the
+  manual steps below.
+
+The updater checks the selected home and its repository pairings. If
+you run several separate homes with one installation, use the manual
+procedure. Updating does not install skills or ask you to sign in again.
+
+### Manual switch
+
+Clients without the update command can rerun the installer to stage a
+new release, or use the archive instructions below.
+
+For a downloaded archive, run [Verify and install](#verify-and-install) first.
 Confirm that the existing `~/.local/bin/substate` is the client you intend
 to replace. Leave package manager installs and symlinks to their owner.
 Finish running jobs and pause agent listeners. Keep the same `SUBSTATE_HOME`
@@ -148,8 +171,9 @@ backup already exists, move it somewhere safe before repeating the upgrade.
 ```
 
 Check the offline example before resuming live work. To roll back, stop
-the new daemon, move the new binary aside and rename `substate.previous`
-to `substate`. This restores the executable only. Keep the original home
+the new daemon, move the new binary aside and rename the rollback copy
+to `substate`. Use the path the updater printed or `substate.previous` for
+the manual switch. This restores the executable only. Keep the original home
 intact if an older client cannot read a newer checkpoint.
 
 With the chosen version, run `substate read --session NAME` in each
@@ -353,6 +377,12 @@ current advice and rearm the watch even after an empty read or when idle.
 If you removed the queued reminder by hand, run
 `substate codex dismiss --session login` before rearming. Leave an
 explicitly retired session closed.
+
+If Desktop reports an unloaded thread, leave the watcher running. It retries
+on a later completed turn if there is still advice. Check immediately with
+`substate read --session login`. If the watcher exits because delivery
+could not be confirmed, read directly and rearm it once. A direct read
+can leave a previously queued reminder empty.
 
 ## Try the client offline
 

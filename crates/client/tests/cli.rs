@@ -338,8 +338,13 @@ fn turn_file(run: &Run) -> PathBuf {
 }
 
 fn finish_turn(run: &Run) -> fs::File {
-    use std::io::Write;
     fs::remove_file(run.home.join("busy")).unwrap();
+    next_turn(run)
+}
+
+fn next_turn(run: &Run) -> fs::File {
+    use std::io::Write;
+    fs::write(run.home.join("next-turn"), "").unwrap();
     let mut writer = fs::OpenOptions::new()
         .append(true)
         .open(turn_file(run))
@@ -369,12 +374,22 @@ if test "$1" = app-server; then
         echo 'busy' >> "$SUBSTATE_HOME/probes"
         echo '{"id":2,"result":{"data":[{"itemsView":"notLoaded","status":"interrupted","completedAt":null}]}}'
     else
-        echo '{"id":2,"result":{"data":[{"itemsView":"notLoaded","status":"completed","completedAt":123}]}}'
+        turn=first
+        if test -f "$SUBSTATE_HOME/next-turn"; then turn=next; fi
+        printf '{"id":2,"result":{"data":[{"id":"%s","itemsView":"notLoaded","status":"completed","completedAt":123}]}}\n' "$turn"
     fi
     done
     exit 0
 fi
 test "$1" = queue || exit 2
+if test -f "$SUBSTATE_HOME/unloaded"; then
+    echo 'Error: failed to queue session message: thread/queue/add failed: direct app-server input is not allowed for unloaded spawned sub-agents (code -32600)' >&2
+    exit 1
+fi
+if test -f "$SUBSTATE_HOME/unknown"; then
+    echo 'Error: lost response (private details)' >&2
+    exit 1
+fi
 echo "$@" >> "$SUBSTATE_HOME/queue"
 "#,
     )
@@ -540,6 +555,117 @@ fn busy_turn_that_catches_up_stays_armed_for_new_advice() {
     run.cli(&ADVANCE);
     success(finish(watch));
     assert!(success(finish(codex(&run)("receive").spawn().unwrap())).contains("resume"));
+}
+
+#[test]
+fn rejected_queue_retries_on_a_new_completed_turn_and_delivers_once() {
+    let run = Run::new();
+    run.collision();
+    let tool = codex(&run);
+    let watch = unloaded_watch(&run, &tool);
+    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+    success(finish(tool("watch").spawn().unwrap()));
+    run.cli(&ADVANCE);
+    fs::remove_file(run.home.join("unloaded")).unwrap();
+    let _writer = next_turn(&run);
+    success(finish(watch));
+    success(finish(tool("watch").spawn().unwrap()));
+    assert_eq!(
+        fs::read_to_string(run.home.join("queue"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let receive = || success(finish(tool("receive").spawn().unwrap()));
+    assert!(receive().contains("resume"));
+    assert!(receive().is_empty());
+    let events = run.diagnostics();
+    for event in [Event::QueueFailed, Event::Queued, Event::Consumed] {
+        assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
+    }
+}
+
+fn unloaded_watch(run: &Run, tool: &impl Fn(&str) -> Command) -> Child {
+    fs::write(run.home.join("unloaded"), "").unwrap();
+    let mut watch = tool("watch").spawn().unwrap();
+    expect_rejection(run, &mut watch);
+    watch
+}
+
+fn expect_rejection(run: &Run, watch: &mut Child) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::{BufRead, BufReader};
+    let err = watch.stderr.as_mut().unwrap();
+    let mut fds = [PollFd::new(err, PollFlags::IN)];
+    let timeout = Timespec::try_from(Duration::from_secs(5)).unwrap();
+    assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+    let mut message = String::new();
+    BufReader::new(err).read_line(&mut message).unwrap();
+    assert!(
+        message.contains("substate read --session expiry") && !message.contains("thread/queue")
+    );
+    assert!(!run.home.join("codex-test-thread").exists());
+    assert!(!run.diagnostics().contains(&Event::Acknowledged));
+    assert!(watch.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn repeated_queue_rejections_keep_one_watcher_until_retirement() {
+    let run = Run::new();
+    run.collision();
+    let mut watch = unloaded_watch(&run, &codex(&run));
+    let _writer = next_turn(&run);
+    expect_rejection(&run, &mut watch);
+    run.cli(&["end", "--session", "expiry"]);
+    success(finish(watch));
+    assert_eq!(
+        fs::read_to_string(run.home.join("servers")).unwrap(),
+        "init\n"
+    );
+    assert!(!run.home.join("queue").exists());
+    let failures = run
+        .diagnostics()
+        .into_iter()
+        .filter(|&e| e == Event::QueueFailed)
+        .count();
+    assert_eq!(failures, 2);
+}
+
+#[test]
+fn direct_read_after_queue_rejection_cancels_the_retry() {
+    let run = Run::new();
+    run.collision();
+    let tool = codex(&run);
+    let watch = unloaded_watch(&run, &tool);
+    assert!(
+        run.cli(&["read", "--session", "expiry"])
+            .contains("precedence")
+    );
+    fs::remove_file(run.home.join("unloaded")).unwrap();
+    let _writer = next_turn(&run);
+    run.cli(&["end", "--session", "expiry"]);
+    success(finish(watch));
+    assert!(!run.home.join("queue").exists());
+    assert!(!run.diagnostics().contains(&Event::Queued));
+}
+
+#[test]
+fn uncertain_queue_failure_leaves_advice_for_an_explicit_read() {
+    let run = Run::new();
+    run.collision();
+    let tool = codex(&run);
+    fs::write(run.home.join("unknown"), "").unwrap();
+    let result = finish(tool("watch").spawn().unwrap());
+    assert!(!result.status.success());
+    let error = String::from_utf8(result.stderr).unwrap();
+    assert!(error.contains("substate read --session expiry") && !error.contains("private"));
+    assert!(run.diagnostics().contains(&Event::QueueFailed));
+    assert!(!run.home.join("codex-test-thread").exists());
+    assert!(
+        run.cli(&["read", "--session", "expiry"])
+            .contains("precedence")
+    );
 }
 
 #[test]
