@@ -88,13 +88,15 @@ Substate
   substate report [FILE ...]
       Summarise local diagnostics, or the named timelines and totals
 
-Run substate login in your first Git worktree. The client creates ~/.substate
+Run substate login in each repository. The client creates ~/.substate
 privately. Set SUBSTATE_HOME to use a different absolute directory. If your
 operator supplied a configured home, skip login.
 
 Run substate start --session login to begin reporting tracked paths, ranges
 and Git metadata. Use the same home and a different name in each linked
-worktree. End a session only when explicitly retiring it. One repository per account.
+worktree. End a session only when explicitly retiring it.
+At login, confirm the repository in the browser or create one. A short
+name from the remote may be suggested. Linked worktrees share a pairing.
 
 Hosted login, start, read, wait and end send the command name and success
 or failure to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0 to opt out.
@@ -286,17 +288,18 @@ fn login(words: &[&str]) -> io::Result<()> {
     }
     let (root, repository) = substate_observation::discover(std::env::current_dir()?)
         .map_err(|_| io::Error::other("login requires a Git worktree"))?;
-    let home = Home::private()?;
-    if home.path().canonicalize()?.starts_with(root) {
+    let home = Home::base()?;
+    if home.path().canonicalize()?.starts_with(&root) {
         return Err(io::Error::other(
             "choose a private SUBSTATE_HOME outside the worktree",
         ));
     }
+    let home = home.for_repository(&repository)?;
     let lock = home.lock_file("daemon.lock")?;
     lock.try_lock()
         .map_err(|_| io::Error::other("another login or daemon is using this home"))?;
     let mut out = io::stdout().lock();
-    substate_client::remote::pair(home.path(), repository, local, &mut out)
+    substate_client::remote::pair(home.path(), repository, &root, local, &mut out)
         .map_err(io::Error::other)?;
     writeln!(
         out,
@@ -316,7 +319,7 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["public", words @ .., "--session", name] => return public::run(words, name),
         ["--serve"] => {
             rustix::process::setsid()?;
-            return daemon::run(Home::private()?);
+            return daemon::run(Home::base()?);
         }
         ["start", ..] | [.., "--session", _] => {
             let (action, id) = args::session(args)?;

@@ -1,4 +1,4 @@
-//! One local daemon per user. Only a lock holder may replace a stale socket.
+//! One local daemon per pairing. Only a lock holder may replace a stale socket.
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind};
@@ -7,11 +7,58 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+use substate_client::remote::paired_repository;
+use substate_protocol::RepositoryId;
 
 pub struct Home(PathBuf);
 
 impl Home {
     pub fn private() -> io::Result<Self> {
+        let home = Self::base()?;
+        if !crate::fixture_mode()?
+            && let Some(first) = paired_repository(home.path())?
+            && let Ok((_, current)) = substate_observation::discover(env::current_dir()?)
+        {
+            return home.route(&first, &current, false);
+        }
+        Ok(home)
+    }
+
+    pub fn for_repository(self, current: &RepositoryId) -> io::Result<Self> {
+        if let Some(first) = paired_repository(self.path())? {
+            return self.route(&first, current, true);
+        }
+        Ok(self)
+    }
+
+    // Leave the original credentials, checkpoint and running daemon in place.
+    // Keep socket paths short and check the full Git identity before reuse.
+    fn route(self, first: &RepositoryId, current: &RepositoryId, login: bool) -> io::Result<Self> {
+        if first == current {
+            return Ok(self);
+        }
+        let prefix = current
+            .0
+            .strip_prefix("local-")
+            .and_then(|id| id.get(..12))
+            .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| io::Error::other("invalid local repository ID"))?;
+        let path = self.0.join(format!("r-{prefix}"));
+        if !login && !path.try_exists()? {
+            return Err(io::Error::other("run substate login in this Git worktree"));
+        }
+        let home = Self::open(path)?;
+        if let Some(bound) = paired_repository(home.path())?
+            && bound != *current
+        {
+            return Err(io::Error::other(
+                "another repository uses this directory, choose a separate SUBSTATE_HOME",
+            ));
+        }
+        Ok(home)
+    }
+
+    pub fn base() -> io::Result<Self> {
         let path = env::var_os("SUBSTATE_HOME")
             .map(PathBuf::from)
             .or_else(|| env::home_dir().map(|dir| dir.join(".substate")))

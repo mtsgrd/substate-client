@@ -35,7 +35,7 @@ const OPERATOR_TOKEN: &str = "token";
 pub fn require_machine(home: &Path) -> std::io::Result<()> {
     if !home.join(PAIRED).try_exists()? && !home.join(OPERATOR_TOKEN).try_exists()? {
         return Err(std::io::Error::other(
-            "run substate login in your first Git worktree or select a configured SUBSTATE_HOME",
+            "run substate login in this Git worktree or select a configured SUBSTATE_HOME",
         ));
     }
     Ok(())
@@ -229,6 +229,34 @@ fn validate_token(token: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn private_file(home: &Path, name: &str) -> Result<String, &'static str> {
+    let path = home.join(name);
+    let meta = fs::symlink_metadata(&path).map_err(|_| "missing service configuration")?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err("expected private service configuration files");
+    }
+    fs::read_to_string(path).map_err(|_| "cannot read service configuration")
+}
+
+fn paired(home: &Path) -> Result<Option<Machine>, &'static str> {
+    match home.join(PAIRED).symlink_metadata() {
+        Ok(_) => serde_json::from_str(&private_file(home, PAIRED)?)
+            .map(Some)
+            .map_err(|_| "invalid paired machine"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("cannot read service configuration"),
+    }
+}
+
+pub fn paired_repository(home: &Path) -> std::io::Result<Option<RepositoryId>> {
+    Ok(paired(home)
+        .map_err(std::io::Error::other)?
+        .map(|machine| machine.repository))
+}
+
 impl Remote {
     pub fn new() -> Result<Self, &'static str> {
         let home = std::env::var_os("SUBSTATE_HOME").ok_or("missing SUBSTATE_HOME")?;
@@ -236,32 +264,19 @@ impl Remote {
     }
 
     pub fn open(home: &Path) -> Result<Self, &'static str> {
-        let read = |name| {
-            let path = home.join(name);
-            let meta = fs::symlink_metadata(&path).map_err(|_| "missing service configuration")?;
-            if !meta.is_file()
-                || meta.uid() != rustix::process::geteuid().as_raw()
-                || meta.mode() & 0o077 != 0
-            {
-                return Err("expected private service configuration files");
-            }
-            fs::read_to_string(path).map_err(|_| "cannot read service configuration")
-        };
-        let (endpoint, token, repository) = match home.join(PAIRED).symlink_metadata() {
-            Ok(_) => {
-                let machine: Machine =
-                    serde_json::from_str(&read(PAIRED)?).map_err(|_| "invalid paired machine")?;
-                (machine.endpoint, machine.token, Some(machine.repository))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let port = read("port")?.trim().parse().map_err(|_| "invalid port")?;
+        let (endpoint, token, repository) = match paired(home)? {
+            Some(machine) => (machine.endpoint, machine.token, Some(machine.repository)),
+            None => {
+                let port = private_file(home, "port")?
+                    .trim()
+                    .parse()
+                    .map_err(|_| "invalid port")?;
                 (
-                    Endpoint::local(port, read("cert.pem")?.as_bytes())?,
-                    read(OPERATOR_TOKEN)?.trim().to_owned(),
+                    Endpoint::local(port, private_file(home, "cert.pem")?.as_bytes())?,
+                    private_file(home, OPERATOR_TOKEN)?.trim().to_owned(),
                     None,
                 )
             }
-            Err(_) => return Err("cannot read service configuration"),
         };
         validate_token(&token)?;
         Ok(Self {

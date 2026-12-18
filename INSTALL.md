@@ -229,8 +229,7 @@ prompts and diagnostics. There is no session replay.
 
 ## Pair a worktree with a personal workspace
 
-Use **one repository per account** in this alpha. Choose its first Git
-worktree. If an operator already supplied a configured home, skip pairing
+Run these steps once per clone. Linked Git worktrees share a pairing. If an operator already supplied a configured home, skip pairing
 and use that home in each linked worktree.
 
 1. Run `substate login` in the worktree. The client creates `~/.substate`
@@ -239,7 +238,10 @@ and use that home in each linked worktree.
 2. Open [the dashboard](https://substate.dev/app), sign in with GitHub and
    check the account. In **Personal → Setup**, select **Enter code**. Type the
    `XXXX-XXXX` code from your terminal into **Matching code**.
-3. Select **Approve login** and wait for confirmation in the terminal.
+3. Check the suggested repository. Select an existing repository only when
+   this checkout should coordinate with it. Otherwise create a new one.
+   A local-only repository can use a short alias such as `my-project`.
+4. Select **Approve login** and wait for confirmation in the terminal.
    Approve only a request you started. Never share the code. If it expires,
    start a fresh login.
 
@@ -248,11 +250,15 @@ overwrite existing credentials. To use a different home, set
 `SUBSTATE_HOME` to a new absolute directory before login and use that same
 setting in each terminal.
 
-A separate clone has a different Git common directory and cannot use this
-pairing. Pairing unrelated repositories under different homes on the same
-account could mix their coordination data. Login sends no remote URL,
-local path or repository contents. Signing in grants no organisation
-access and leaves public sharing off.
+Run commands from the relevant worktree, including `daemon status` and
+`daemon stop`. The client keeps the original pairing in place and routes
+additional clones to private subdirectories automatically. Login can send a
+short name such as `owner/repo` derived from Git. It never sends the remote
+URL, local path or repository contents. The suggestion does not grant access.
+The dashboard opens on an overview when you have multiple repositories.
+Sessions, statuses and overlap advice stay in their repository. Personal
+workspace concurrency groups span repositories. Signing in grants no
+organisation access and leaves public sharing off.
 
 ## Name a task
 

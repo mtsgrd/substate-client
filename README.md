@@ -20,8 +20,8 @@ Approve the matching code at [Substate](https://substate.dev/app).
 Then run `substate start --session login` and `substate wait --session login`.
 Keep the terminal open and repeat the wait after each alert.
 Try a [second worktree](INSTALL.md#first-two-worktrees) to see an overlap.
-The alpha supports one repository
-per personal account. [Review the installer](install.sh) or choose a
+To add another repository, run `substate login` there and confirm a match
+or create a new repository in the browser. Linked worktrees share one pairing. [Review the installer](install.sh) or choose a
 [release archive](https://github.com/mtsgrd/substate-client/releases/latest).
 See [the installation guide](INSTALL.md) for private defaults, optional
 skills, updates and removal.

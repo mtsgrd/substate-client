@@ -1084,3 +1084,66 @@ fn command_counts_are_anonymous_and_the_invoking_shell_can_disable_them() {
         );
     }
 }
+
+#[path = "../../../tests/fixtures/worktrees.rs"]
+mod worktrees;
+fn grant(base: &std::path::Path, repo: &worktrees::Repo) {
+    let path = base.join("paired.json");
+    let (_, repository) = substate_observation::discover(&repo.main).unwrap();
+    let data = serde_json::json!({"repository":repository,"token":"fake","endpoint":"Hosted"});
+    fs::write(&path, data.to_string()).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn login_routes_linked_worktrees_without_replacing_the_first_pairing() {
+    let run = Run::new();
+    let first = worktrees::Repo::new();
+    let second = worktrees::Repo::new();
+    worktrees::git(
+        &second.linked,
+        &["checkout", "-q", "--detach", &second.base],
+    );
+    let home = run.parent.path().join(".substate");
+    let login = |dir: &std::path::Path| {
+        let result = run
+            .command(&["login", "--local", "8443", "--cert", "missing.pem"])
+            .env_remove("SUBSTATE_FIXTURE")
+            .env_remove("SUBSTATE_HOME")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        String::from_utf8(result.stderr).unwrap()
+    };
+    assert!(login(&first.main).contains("certificate"));
+    grant(&home, &first);
+    let primary = fs::read(home.join("paired.json")).unwrap();
+    assert!(login(&first.linked).contains("fresh private"));
+    let unpaired = run
+        .command(&["report"])
+        .env_remove("SUBSTATE_FIXTURE")
+        .env_remove("SUBSTATE_HOME")
+        .current_dir(&second.main)
+        .output()
+        .unwrap();
+    assert!(!unpaired.status.success());
+    assert!(String::from_utf8_lossy(&unpaired.stderr).contains("substate login"));
+
+    assert!(login(&second.main).contains("certificate"));
+    let other = fs::read_dir(&home)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap();
+    assert_eq!(
+        other.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // A misplaced credential must never select the wrong workspace.
+    grant(&other, &first);
+    assert!(login(&second.linked).contains("another repository"));
+    grant(&other, &second);
+    assert!(login(&second.linked).contains("fresh private"));
+    assert_eq!(fs::read(home.join("paired.json")).unwrap(), primary);
+}

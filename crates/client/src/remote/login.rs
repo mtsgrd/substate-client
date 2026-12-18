@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use substate_protocol::{
     RepositoryId,
-    pairing::{Challenge, Grant, POLL, Poll, START, Start},
+    pairing::{Challenge, Grant, POLL, Poll, RepositoryStart, START},
 };
 
 const HOME: &str = "login requires a fresh private SUBSTATE_HOME without existing credentials";
@@ -97,6 +97,7 @@ fn approve(
 pub fn pair(
     home: &Path,
     repository: RepositoryId,
+    root: &Path,
     local: Option<(u16, &Path)>,
     out: &mut impl Write,
 ) -> Result<(), &'static str> {
@@ -109,7 +110,11 @@ pub fn pair(
         )?,
     };
     let transport = endpoint.connect();
-    let result = finish(home, repository, endpoint, &transport, out);
+    let request = RepositoryStart {
+        choose_repository: true,
+        repository_name: substate_observation::repository_name(root),
+    };
+    let result = finish(home, repository, endpoint, &transport, &request, out);
     if super::analytics::analytics_enabled() {
         transport.usage(substate_protocol::analytics::Completion {
             command: substate_protocol::analytics::Command::Login,
@@ -124,9 +129,10 @@ fn finish(
     repository: RepositoryId,
     endpoint: Endpoint,
     transport: &super::Transport,
+    request: &RepositoryStart,
     out: &mut impl Write,
 ) -> Result<(), &'static str> {
-    let challenge = transport.post(START, &Start {}, None)?.ok_or(INVALID)?;
+    let challenge = transport.post(START, request, None)?.ok_or(INVALID)?;
     let started = Instant::now();
     let grant = approve(
         challenge,
