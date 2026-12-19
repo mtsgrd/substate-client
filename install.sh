@@ -14,6 +14,33 @@ checksum() {
     else sha256sum "$1"; fi
 }
 
+confirm_start() {
+    echo 'Sessions run locally unless the CLI is paired with a workspace.'
+    printf 'Start watching this checkout and discover workflows? [y/N] '
+    if ! read -r answer; then printf '\n'; return 1; fi
+    case "$answer" in [Yy]|[Yy][Ee][Ss]) return 0 ;; *) return 1 ;; esac
+}
+
+offer_start() {
+    if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then
+        if ! command -v git >/dev/null 2>&1; then
+            echo 'Install Git first. No Substate session was started.'
+        else
+            echo 'No Git checkout found here. No Substate session was started.'
+        fi
+        echo 'To continue, replace the example path with your Git checkout.'
+        echo '  cd /path/to/your/repo'
+    # In curl | sh, stdin carries the script. Read the answer from the terminal.
+    elif [ -t 1 ] && [ -z "${CI:-}" ] && confirm_start 2>/dev/null </dev/tty; then
+        "$1" start </dev/null
+        "$1" discover </dev/null
+        return
+    else
+        echo 'To start later, run'
+    fi
+    echo '  substate start && substate discover'
+}
+
 main() {
     skills=no
     login=no
@@ -81,9 +108,19 @@ main() {
         ln "$file" "$dest"
     fi
     printf 'Substate %s is installed at %s\n' "$version" "$dest"
-    case ":${PATH:-}:" in *:"$dir":*) ;; *) printf 'Add %s to PATH before running substate.\n' "$dir" ;; esac
+    case ":${PATH:-}:" in
+        *:"$dir":*) ;;
+        *)
+            if [ "$dir" = "${HOME:-}/.local/bin" ]; then
+                echo 'For future commands, add Substate to your PATH with'
+                echo '  export PATH="$HOME/.local/bin:$PATH"'
+            else
+                printf 'Add %s to PATH before running substate.\n' "$dir"
+            fi ;;
+    esac
     if [ "$skills" = yes ]; then "$dest" skills install; fi
     if [ "$login" = yes ]; then "$dest" login
+    elif [ "$skills" = no ]; then offer_start "$dest"
     else echo 'In a Git worktree, run substate login to connect your account.'; fi
 }
 

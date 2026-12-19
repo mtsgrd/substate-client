@@ -10,7 +10,7 @@ use std::path::Path;
 use substate_protocol::keys::Record;
 
 pub(super) const LIMIT: usize = 8;
-pub(super) const USAGE: &str = "usage: substate discover --check [--watch] [--session NAME] [--json] or substate discover --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] --json";
+pub(super) const USAGE: &str = "usage: substate discover --check [--watch] [--session NAME] [--json] or substate discover [--bazel PATH] --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] [--json]";
 
 struct Binding<'a> {
     node: &'a str,
@@ -100,6 +100,21 @@ fn freshness(present: bool, revision_match: Option<bool>) -> &'static str {
     }
 }
 
+// A published status can be arbitrary. Never infer permission or a successful
+// check from a matching revision, a familiar key or a custom status.
+fn guidance(freshness: &str, status: Option<&str>) -> &'static str {
+    match (freshness, status) {
+        ("awaiting", _) => "Confirm the key and publisher before waiting.",
+        ("stale", _) => "Look for a result for this HEAD.",
+        ("unversioned", _) => "Verify which commit the publisher checked.",
+        ("current", Some("failed" | "failure" | "error")) => {
+            "Inspect the failure before relying on this result."
+        }
+        ("current", Some("running" | "pending" | "queued")) => "Use --watch to follow the result.",
+        _ => "Verify the source and what the result covers.",
+    }
+}
+
 fn render(
     report: &Report,
     bindings: &[Binding<'_>],
@@ -129,7 +144,12 @@ fn render(
                 write!(out, "  {}", commit.escape_default())?;
             }
         }
-        writeln!(out)?;
+        writeln!(out, "  ({} downstream)", binding.downstream.len())?;
+        writeln!(
+            out,
+            "    {}",
+            guidance(state.freshness, record.as_ref().map(|r| r.status.as_str()))
+        )?;
     }
     Ok(())
 }
@@ -237,6 +257,54 @@ pub(super) fn run(root: &Path, report: &Report, args: &[&str], json: bool) -> io
         }
         if !plan.follow || !watch::connected(&stdout, caller, delay)? || !reader.active()? {
             return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(status: Option<&str>, commit: Option<&str>) -> String {
+        let report = Report {
+            revision: "a".repeat(40),
+            ..Report::default()
+        };
+        let binding = Binding {
+            node: "npm/package.json#build",
+            key: "test/build",
+            downstream: vec!["npm/package.json#ci"],
+        };
+        let record = status.map(|value| {
+            serde_json::from_value(serde_json::json!({
+                "key":binding.key, "status":value, "commit":commit, "detail":"PRIVATE",
+                "link":"https://PRIVATE.example", "paths":[], "holders":[], "queue":[],
+                "slots":0, "term":0, "version":1, "position":1,
+                "source":{"kind":"session","id":"builder","at":1}
+            }))
+            .unwrap()
+        });
+        let mut bytes = vec![];
+        emit(&report, &[binding], &[record], &mut None, false, &mut bytes).unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn distinguishes_missing_and_unverified_results_from_current_failures() {
+        let head = "a".repeat(40);
+        let other = "b".repeat(40);
+        for (status, revision, expected) in [
+            (None, None, "Confirm the key"),
+            (Some("passed"), Some(other.as_str()), "result for this HEAD"),
+            (Some("failed"), None, "which commit"),
+            (Some("failed"), Some(head.as_str()), "Inspect the failure"),
+            (Some("running"), Some(head.as_str()), "--watch"),
+            (Some("custom"), Some(head.as_str()), "Verify the source"),
+        ] {
+            let text = summary(status, revision);
+            assert!(text.contains(expected), "{text}");
+            assert!(text.contains("test/build") && text.contains("1 downstream"));
+            assert!(!text.contains("PRIVATE"));
         }
     }
 }

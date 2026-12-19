@@ -159,6 +159,16 @@ impl Coordinator {
         self.replace(session, position, report, Files::new())
     }
 
+    /// Sessions whose active work includes a path, for saying who an advice
+    /// was about. Never a decision: a peer sharing the path's origin is
+    /// listed too.
+    pub fn editing<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a SessionId> {
+        self.sessions
+            .iter()
+            .filter(move |(_, files)| files.contains_key(path))
+            .map(|(id, _)| id)
+    }
+
     /// Compute the current view without replaying deliveries. The position
     /// and report here are placeholders, never a delivery cursor.
     pub fn current(&self, session: &SessionId) -> Vec<Signal> {

@@ -200,6 +200,7 @@ impl Checkout {
         let work = WorkingSet {
             repository_name: None,
             task_title: None,
+            session_name: None,
             git,
             cherry_picks: evidence.cherry_picks,
             origins: evidence.origins,

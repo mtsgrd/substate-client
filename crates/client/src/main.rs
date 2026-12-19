@@ -36,9 +36,12 @@ Substate
       With no pairing or configured service, work stays in memory on this machine.
       In a paired repository, report tracked paths, ranges and Git metadata.
   substate discover [--json]       Inspect Actions jobs and package scripts at HEAD
+  substate discover --bazel PATH [--json]
+      Run Bazel query in a trusted checkout. List test targets affected by a repo-relative file.
+      Add --bind NODE KEY to read a result for an affected node. Use --watch to follow it.
   substate discover --check [--watch] [--session NAME] [--json]
       Read suggested status keys from your workspace and compare their commits to HEAD.
-  substate discover --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] --json
+  substate discover --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] [--json]
       Read named statuses and their downstream dependencies. Watch for version changes.
   substate discover --upstream ID [--json]
   substate discover --downstream ID [--json]

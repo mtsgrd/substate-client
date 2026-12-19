@@ -27,6 +27,10 @@ pub(super) struct Push {
 
 #[derive(Serialize, Deserialize)]
 struct Check {
+    // A retry retains the old clock to reject late reports, not as evidence
+    // that GitHub has started a check for this attempt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    previous: bool,
     updated_at: u64,
     status: Status,
 }
@@ -66,6 +70,7 @@ impl Branch {
             push.early_result = None;
             for check in push.checks.values_mut() {
                 check.status = Status::Pending;
+                check.previous = true;
             }
         }
         true
@@ -83,6 +88,11 @@ impl Branch {
     ) -> bool {
         let push = self.pushes.entry(head.into()).or_default();
         let before = push.status();
+        let report = Check {
+            updated_at,
+            status,
+            previous: false,
+        };
         if let Some(old) = push.checks.get_mut(name) {
             if updated_at < old.updated_at {
                 return false;
@@ -95,11 +105,10 @@ impl Branch {
                 // establish either a failure or a recovery.
                 old.status = Status::Unknown;
             } else {
-                *old = Check { updated_at, status };
+                *old = report;
             }
         } else {
-            push.checks
-                .insert(name.into(), Check { updated_at, status });
+            push.checks.insert(name.into(), report);
         }
         if before == push.status() {
             return false;
@@ -118,7 +127,23 @@ impl Push {
     pub fn results(&self) -> impl Iterator<Item = (&str, Status, u64)> {
         self.checks
             .iter()
+            .filter(|(_, check)| !check.previous)
             .map(|(name, check)| (name.as_str(), check.status, check.updated_at))
+    }
+
+    // Coordination waits for a decision even if nothing has been reported.
+    // The dashboard only calls a check pending after a pending report.
+    pub fn dashboard_status(&self) -> Status {
+        match self.status() {
+            Status::Pending
+                if !self
+                    .results()
+                    .any(|(_, status, _)| status == Status::Pending) =>
+            {
+                Status::Unknown
+            }
+            status => status,
+        }
     }
 
     pub fn status(&self) -> Status {

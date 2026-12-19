@@ -1,6 +1,6 @@
 # Install the Substate client
 
-Run this command to install the latest release in `~/.local/bin`.
+Run this command in a Git checkout to install the latest release in `~/.local/bin`.
 
 ```sh
 curl -fsSL https://substate.dev/install | sh
@@ -8,10 +8,21 @@ curl -fsSL https://substate.dev/install | sh
 
 [Review the installer](install.sh) before running it. It verifies the
 archive checksum and checks the signing identity on macOS. Add
-`~/.local/bin` to your PATH if needed. Hosted use sends limited [usage counts](#product-analytics)
-by default. Set `export SUBSTATE_ANALYTICS=0` before login to opt out.
-Run `substate login` from your
-Git worktree, then follow [the pairing steps](#pair-a-worktree-with-a-personal-workspace).
+`~/.local/bin` to your PATH if needed.
+
+In a terminal, the installer asks whether to start watching the checkout and
+discover workflows. Answer **y** to run `substate start` and `substate discover`.
+Discovery shows dependencies in committed GitHub Actions workflows and package
+scripts without running them. New installations run locally without an account.
+Paired clients use their configured workspace. Run `substate end` to finish.
+
+Press Enter to install only. The installer skips the prompt outside a Git
+checkout, in CI or without a terminal. To start later, run
+`substate start && substate discover` in a checkout.
+
+For hosted use, follow [the pairing steps](#pair-a-worktree-with-a-personal-workspace).
+Hosted use sends limited [usage counts](#product-analytics) by default.
+Set `export SUBSTATE_ANALYTICS=0` before login to opt out.
 No account or skill installation is required for the offline example.
 
 To pin a release or change the destination, set `SUBSTATE_VERSION`
@@ -315,7 +326,7 @@ Signing out closes the browser session. Ending a worktree session stops
 that session. To remove a paired client's access, open **Personal → Setup** in the
 dashboard, find it under **Devices**, choose **Revoke** and confirm.
 
-The service receives generated session IDs, repository labels, optional task titles, tracked paths and ranges, Git metadata
+The service receives generated session IDs, session names, repository labels, optional task titles, tracked paths and ranges, Git metadata
 including commit IDs for clean paths and for the base of edited ones, and shared state you write. Keep
 secrets out of those fields. Source contents, diffs, prompts and local
 diagnostics stay on your machine. Workspace history can remain on the

@@ -26,6 +26,7 @@ fn work(branch: &str, head: &str, paths: &[&str]) -> WorkingSet {
     WorkingSet {
         repository_name: None,
         task_title: None,
+        session_name: None,
         insertions: Default::default(),
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),
@@ -443,7 +444,7 @@ fn legacy_checks_cannot_supply_a_missing_push_time() {
     assert_eq!(
         state.default_pushes(2),
         [
-            (push_record("new", 2, Pending), Some(2)),
+            (push_record("new", 2, Unknown), Some(2)),
             (push_record("old", 3, Passed), None),
         ]
     );
@@ -452,7 +453,7 @@ fn legacy_checks_cannot_supply_a_missing_push_time() {
     state.apply(&push("trunk", "next", "old", &[]), 5, &active);
     let rows = restore(&state).default_pushes(10);
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0], (push_record("old", 5, Pending), Some(5)));
+    assert_eq!(rows[0], (push_record("old", 5, Unknown), Some(5)));
     state.apply(&push("trunk", "old", &"0".repeat(40), &[]), 6, &active);
     assert!(state.default_branch_records().is_empty());
     assert!(state.default_pushes(10).is_empty());
@@ -475,11 +476,31 @@ fn an_early_result_keeps_its_time_without_backdating_the_wake_or_a_retry() {
     state.apply(&push("trunk", "next", "bad", &[]), 4, &active);
     assert_eq!(
         state.default_pushes(1),
-        [(push_record("bad", 4, Pending), Some(4))]
+        [(push_record("bad", 4, Unknown), Some(4))]
     );
     state.apply(&check("trunk", "bad", "ci", Passed, 101), 5, &active);
     assert_eq!(
         state.default_pushes(1),
         [(push_record("bad", 5, Passed), Some(4))]
     );
+}
+
+#[test]
+fn dashboard_pending_requires_a_report_on_this_attempt() {
+    let mut state = State::default();
+    let active = Active::new();
+    let result = |state: &State| state.default_pushes(1)[0].0.status;
+    state.apply(&push("trunk", "base", "a", &[]), 1, &active);
+    assert_eq!(result(&state), Unknown);
+    state.apply(&check("trunk", "a", "ci", Pending, 50), 2, &active);
+    assert_eq!(result(&state), Pending);
+    state.apply(&push("trunk", "a", "b", &[]), 3, &active);
+    state.apply(&push("trunk", "b", "a", &[]), 4, &active);
+    let mut state = restore(&state);
+    assert_eq!(result(&state), Unknown);
+    assert_eq!(state.default_checks().count(), 0);
+    state.apply(&check("trunk", "a", "ci", Pending, 51), 5, &active);
+    assert_eq!(result(&state), Pending);
+    state.apply(&check("trunk", "a", "ci", Unknown, 52), 6, &active);
+    assert_eq!(result(&state), Unknown);
 }

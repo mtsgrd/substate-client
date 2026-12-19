@@ -1,5 +1,6 @@
 //! Present evidence from the graph separately from review-only suggestions.
 mod actions;
+mod bazel;
 mod bound;
 mod commands;
 mod parse;
@@ -113,7 +114,20 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
         false
     };
     let args = options.as_slice();
-    let live = matches!(args, ["--check", ..]) || (matches!(args, ["--bind", ..]) && json);
+    let (path, args) = match args {
+        ["--bazel", path, rest @ ..]
+            if !path.starts_with("--") && matches!(rest, [] | ["--bind", ..]) =>
+        {
+            (Some(*path), rest)
+        }
+        ["--bazel", ..] => {
+            return Err(io::Error::other(
+                "usage: substate discover --bazel PATH [--bind NODE KEY ...] [--json]",
+            ));
+        }
+        _ => (None, args),
+    };
+    let live = matches!(args, ["--check" | "--bind", ..]);
     let query = match args {
         _ if live => None,
         [] => None,
@@ -127,6 +141,9 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
     };
     let (root, _) =
         crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+    if let Some(path) = path {
+        return bazel_impact(&root, path, args, json);
+    }
     let report = scan(&root).ok_or_else(|| {
         io::Error::other(
             "could not safely inspect committed workflows. Check HEAD, YAML and scan limits.",
@@ -165,6 +182,58 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
         return writeln!(out);
     }
     render(&report, &mut out)
+}
+
+fn bazel_impact(root: &Path, path: &str, args: &[&str], json: bool) -> io::Result<()> {
+    let revision = scan::head(root).ok_or_else(|| io::Error::other("cannot read HEAD"))?;
+    let impact = bazel::query(root, path)?;
+    if scan::head(root).as_ref() != Some(&revision) {
+        return Err(io::Error::other(
+            "HEAD changed during Bazel query. Run discovery again.",
+        ));
+    }
+    let report = Report {
+        revision,
+        graph: impact.graph,
+        warnings: vec![
+            "Bazel queried the working tree. Commit matches only compare against HEAD and cannot cover local edits.",
+        ],
+        ..Report::default()
+    };
+    if !args.is_empty() {
+        return bound::run(root, &report, args, json);
+    }
+    let mut out = io::stdout().lock();
+    if json {
+        let tests = impact
+            .tests
+            .iter()
+            .map(|label| {
+                serde_json::json!({
+                    "label": label, "node": bazel::node(label)
+                })
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({
+                "revision":report.revision, "basis":"worktree", "file":impact.file,
+                "graph":report.graph, "tests":tests, "warnings":report.warnings
+            }),
+        )?;
+        return writeln!(out);
+    }
+    writeln!(out, "{}", report.warnings[0])?;
+    writeln!(
+        out,
+        "{} affected test targets for {}",
+        impact.tests.len(),
+        impact.file
+    )?;
+    for label in impact.tests {
+        writeln!(out, "  {label}  {}", bazel::node(&label))?;
+    }
+    Ok(())
 }
 
 fn render(report: &Report, mut out: impl Write) -> io::Result<()> {

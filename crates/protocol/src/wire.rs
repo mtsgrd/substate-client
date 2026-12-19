@@ -71,7 +71,9 @@ impl Frame<Request> {
             },
             Request::Report { work } => {
                 if !matches!(authenticated.scope.audience, crate::Audience::Personal(_))
-                    && (work.repository_name.is_some() || work.task_title.is_some())
+                    && (work.repository_name.is_some()
+                        || work.task_title.is_some()
+                        || work.session_name.is_some())
                 {
                     return Err("display labels require a personal audience");
                 }

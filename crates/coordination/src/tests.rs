@@ -77,6 +77,7 @@ impl Scenario {
         let work = WorkingSet {
             repository_name: None,
             task_title: None,
+            session_name: None,
             insertions: Default::default(),
             cherry_picks: Default::default(),
             bases: self
@@ -340,6 +341,7 @@ fn snapshot(report: &str, paths: &[&str]) -> WorkingSet {
     WorkingSet {
         repository_name: None,
         task_title: None,
+        session_name: None,
         insertions: Default::default(),
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),

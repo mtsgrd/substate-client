@@ -67,6 +67,10 @@ pub struct WorkingSet {
     pub repository_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_title: Option<String>,
+    /// The name the session was started with on its machine, so the
+    /// dashboard can write a command ready to run. Never an identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     /// Display only. Pure insertions in worktree coordinates have no base
     /// lines to compare. Never use these ranges for overlap decisions.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -100,6 +104,9 @@ impl WorkingSet {
         }
         if let Some(title) = &self.task_title {
             validate_task_title(title)?;
+        }
+        if let Some(name) = &self.session_name {
+            validate_session_name(name)?;
         }
         if self.report.0.trim().is_empty() || self.base.trim().is_empty() {
             return Err("missing report ID or comparison base");
@@ -220,6 +227,21 @@ pub fn validate_repository_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Only what is safe as one shell word, since the dashboard shows it in a
+/// command. Other names still work locally and are never sent.
+pub fn validate_session_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > 100
+        || name.starts_with('-')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+    {
+        return Err("expected a session name of letters, digits, hyphens or underscores");
+    }
+    Ok(())
+}
+
 pub fn validate_task_title(title: &str) -> Result<(), &'static str> {
     if title.is_empty()
         || title.trim() != title
@@ -231,6 +253,25 @@ pub fn validate_task_title(title: &str) -> Result<(), &'static str> {
         return Err("expected a single-line task title of up to 120 characters");
     }
     Ok(())
+}
+
+#[test]
+fn a_session_name_is_one_shell_word() {
+    for name in ["login", "auto-0f3a", "fix_sign-in2"] {
+        assert!(validate_session_name(name).is_ok());
+    }
+    for name in [
+        "",
+        "-rf",
+        "a b",
+        "a;b",
+        "$(x)",
+        "a/b",
+        "é",
+        &"x".repeat(101),
+    ] {
+        assert!(validate_session_name(name).is_err());
+    }
 }
 
 #[test]
@@ -277,6 +318,7 @@ fn is_lower_hex(value: &str) -> bool {
 fn provenance_is_optional_and_bounded_by_reported_paths() {
     let mut work = WorkingSet {
         task_title: None,
+        session_name: None,
         insertions: Default::default(),
         repository_name: None,
         git: None,

@@ -89,7 +89,12 @@ impl Binding {
 
     // Worktrees can have several registrations. Keep the observer snapshot
     // untouched and apply presentation data only to the personal copy.
-    fn pending_report(&self, work: &WorkingSet, default_name: Option<&str>) -> Option<WorkingSet> {
+    fn pending_report(
+        &self,
+        work: &WorkingSet,
+        default_name: Option<&str>,
+        name: &SessionId,
+    ) -> Option<WorkingSet> {
         let report_id = self.report_id(work);
         if self.run.published.as_ref() == Some(report_id) {
             return None;
@@ -98,6 +103,10 @@ impl Binding {
         report.report.clone_from(report_id);
         if matches!(self.actor.scope.audience, Audience::Personal(_)) {
             report.task_title.clone_from(&self.labels.task_title);
+            // The name given at start, for commands on the personal dashboard.
+            report.session_name = substate_protocol::validate_session_name(&name.0)
+                .is_ok()
+                .then(|| name.0.clone());
             report.repository_name = self
                 .labels
                 .repository_name
@@ -108,6 +117,7 @@ impl Binding {
         } else {
             report.repository_name = None;
             report.task_title = None;
+            report.session_name = None;
         }
         Some(report)
     }
@@ -651,17 +661,17 @@ impl Live {
                 continue;
             }
             let reconnect = b.offline();
-            let result = if let Some(report) = b.pending_report(work, tree.default_name.as_deref())
-            {
-                let rescan = tree.observer.last_was_recovery();
-                b.publish(service, report, rescan, trace, id, now)
-            } else if reconnect {
-                // Probe only after a failed exchange. A healthy connection
-                // never needs a timer to check for work.
-                service.wait(&b.actor, session.cursor).map(|_| ())
-            } else {
-                continue;
-            };
+            let result =
+                if let Some(report) = b.pending_report(work, tree.default_name.as_deref(), id) {
+                    let rescan = tree.observer.last_was_recovery();
+                    b.publish(service, report, rescan, trace, id, now)
+                } else if reconnect {
+                    // Probe only after a failed exchange. A healthy connection
+                    // never needs a timer to check for work.
+                    service.wait(&b.actor, session.cursor).map(|_| ())
+                } else {
+                    continue;
+                };
             b.connection(result.is_ok(), now, trace, id);
             if reconnect && result.is_ok() {
                 let _ = tree.observer.request_rescan();
@@ -688,18 +698,26 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
         terms: BTreeMap::new(),
         run: Activity::default(),
     };
-    let report = binding.pending_report(&work, None).unwrap();
+    let name = SessionId("login".into());
+    let report = binding.pending_report(&work, None, &name).unwrap();
     assert_eq!(report.report.0, "renamed");
-    assert_eq!(binding.pending_report(&work, None), Some(report.clone()));
+    assert_eq!(report.session_name.as_deref(), Some("login"));
+    assert_eq!(
+        binding.pending_report(&work, None, &name),
+        Some(report.clone())
+    );
     binding.run.published = Some(report.report);
-    assert!(binding.pending_report(&work, None).is_none());
+    assert!(binding.pending_report(&work, None, &name).is_none());
     work.report = ReportId("new-observation".into());
     work.task_title = Some("private title".into());
     work.repository_name = Some("another-name".into());
     binding.actor.scope.audience = Audience::PublicUpstream;
-    let public = binding.pending_report(&work, Some("owner/repo")).unwrap();
+    let public = binding
+        .pending_report(&work, Some("owner/repo"), &name)
+        .unwrap();
     assert_eq!(public.report, work.report);
     assert!(public.task_title.is_none() && public.repository_name.is_none());
+    assert!(public.session_name.is_none());
 }
 
 #[test]

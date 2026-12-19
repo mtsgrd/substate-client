@@ -12,14 +12,15 @@ by default. Set `export SUBSTATE_ANALYTICS=0` before login to opt out.
 
 ```sh
 curl -fsSL https://substate.dev/install | sh
-export PATH="$HOME/.local/bin:$PATH"
-substate start
-substate discover
 ```
 
-Run the last two commands in a Git checkout. With no pairing, the local
-daemon keeps state in memory. Start a second linked worktree to detect
-overlapping edits. Discovery reads committed GitHub Actions workflows and
+Answer **y** to start a session and discover workflows. Press Enter to
+install only. To start later, add `~/.local/bin` to your PATH if needed
+and run `substate start && substate discover` in a Git checkout.
+
+Without a pairing, session state stays in memory on your machine.
+Run `substate start` in another linked worktree to detect overlapping
+edits. Discovery reads committed GitHub Actions workflows and
 root package scripts without executing them. Review the suggested keys
 before running `substate discover --check` to read results from your
 workspace. Add `--watch --json` to follow changes from an agent or tool.

@@ -231,7 +231,7 @@ impl State {
             .rev()
             .map(|((pushed, position, head), push)| {
                 let result = push.early_result.unwrap_or(position);
-                (push_record(head, result, push.status()), pushed)
+                (push_record(head, result, push.dashboard_status()), pushed)
             })
             .collect()
     }
