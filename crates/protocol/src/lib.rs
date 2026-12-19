@@ -257,7 +257,7 @@ fn personal_labels_are_bounded() {
     }
 }
 
-fn validate_path(path: &str) -> Result<(), &'static str> {
+pub fn validate_path(path: &str) -> Result<(), &'static str> {
     if path.contains(char::is_control)
         || path.contains('\\')
         || path.split('/').any(|p| matches!(p, "" | "." | ".."))

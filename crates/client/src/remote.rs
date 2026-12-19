@@ -15,7 +15,7 @@ use std::sync::{
 };
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use substate_protocol::{
-    Batch, Registration, RepositoryId, Service, WorkingSet,
+    Batch, Registration, RepositoryId, Service, SessionId, WorkingSet,
     github::{Operation, Record},
     groups::{OPERATOR, PAIRED as GROUPS_PAIRED},
     keys, pairing, public,
@@ -29,6 +29,32 @@ pub const UNKNOWN_RESOURCE: &str = "unknown resource";
 const HOSTED: &str = "https://substate.dev";
 const PAIRED: &str = "paired.json";
 const OPERATOR_TOKEN: &str = "token";
+
+// Only private directories with this exact shape can coexist with a new pairing.
+pub const LOCAL: &str = "l-";
+pub const PREFIX_LEN: usize = 12;
+
+pub fn valid_prefix(s: &str) -> bool {
+    s.len() == PREFIX_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn configured(home: &Path) -> std::io::Result<bool> {
+    for file in [
+        PAIRED,
+        OPERATOR_TOKEN,
+        "paired.tmp",
+        "port",
+        "cert.pem",
+        "live.json",
+    ] {
+        match home.join(file).symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+            Ok(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
 
 /// Skip a doomed cold start. The daemon still checks permissions and reads
 /// the credential itself, so no secret is passed to the child process.
@@ -304,8 +330,8 @@ impl Remote {
             .ok_or("unexpected service response")
     }
 
-    fn exchange(&self, actor: &Registration, request: Request) -> Result<Response, &'static str> {
-        let session = &actor.session.0;
+    fn exchange(&self, id: &SessionId, request: Request) -> Result<Response, &'static str> {
+        let session = &id.0;
         if session.is_empty()
             || session.len() > 128
             || matches!(session.as_str(), "." | "..")
@@ -320,7 +346,7 @@ impl Remote {
             self.post(
                 pairing::EXCHANGE,
                 &pairing::Exchange {
-                    session: actor.session.clone(),
+                    session: id.clone(),
                     frame,
                 },
             )?
@@ -328,6 +354,51 @@ impl Remote {
             self.post(&format!("/v1/{session}"), &frame)?
         };
         Ok(response)
+    }
+
+    /// Independent, read-only status lookup for a locally registered session.
+    pub fn status(&self, id: &SessionId, key: &str) -> Result<Option<keys::Record>, &'static str> {
+        let operation = if key.starts_with("app/") {
+            keys::Operation::Get { key: key.into() }
+        } else {
+            keys::Operation::State {
+                key: Some(key.into()),
+            }
+        };
+        self.snapshot(id, &operation)
+    }
+
+    /// The caller needs the actual committed version, even if another writer
+    /// immediately supersedes it. Never follow a write with a separate read.
+    pub fn snapshot(
+        &self,
+        id: &SessionId,
+        operation: &keys::Operation,
+    ) -> Result<Option<keys::Record>, &'static str> {
+        use keys::Operation::{Delete, Get, Put, State};
+        let (key, reading) = match operation {
+            State { key: Some(key) } | Get { key } => (key, true),
+            Put { key, .. } | Delete { key, .. } => (key, false),
+            _ => return Err("expected an exact key"),
+        };
+        operation.validate()?;
+        let mut records = self.key_request(id, operation.clone())?;
+        match records.as_slice() {
+            [] if reading => Ok(None),
+            [record] if &record.key == key && record.version > 0 => Ok(records.pop()),
+            _ => Err("invalid status response"),
+        }
+    }
+
+    fn key_request(
+        &self,
+        id: &SessionId,
+        operation: keys::Operation,
+    ) -> Result<Vec<keys::Record>, &'static str> {
+        match self.exchange(id, Request::Keys { operation })? {
+            Response::Keys { records } => Ok(records),
+            _ => Err("expected key response"),
+        }
     }
 
     pub fn public(&self, request: &public::Request) -> Result<public::View, &'static str> {
@@ -341,10 +412,7 @@ impl Service for Remote {
         actor: &Registration,
         operation: keys::Operation,
     ) -> Result<Vec<keys::Record>, &'static str> {
-        match self.exchange(actor, Request::Keys { operation })? {
-            Response::Keys { records } => Ok(records),
-            _ => Err("expected key response"),
-        }
+        self.key_request(&actor.session, operation)
     }
 
     fn repository(
@@ -352,7 +420,7 @@ impl Service for Remote {
         actor: &Registration,
         operation: Operation,
     ) -> Result<Vec<Record>, &'static str> {
-        match self.exchange(actor, Request::Repository { operation })? {
+        match self.exchange(&actor.session, Request::Repository { operation })? {
             Response::Repository { records } => Ok(records),
             _ => Err("expected repository response"),
         }
@@ -360,14 +428,14 @@ impl Service for Remote {
 
     fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str> {
         work.validate()?;
-        match self.exchange(actor, Request::Report { work })? {
+        match self.exchange(&actor.session, Request::Report { work })? {
             Response::Report { position } => Ok(position),
             _ => Err("expected report response"),
         }
     }
 
     fn wait(&self, actor: &Registration, after: u64) -> Result<Option<Batch>, &'static str> {
-        match self.exchange(actor, Request::Wait { after })? {
+        match self.exchange(&actor.session, Request::Wait { after })? {
             Response::Wait { batch } => Ok(batch),
             _ => Err("expected wait response"),
         }

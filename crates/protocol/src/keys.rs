@@ -9,6 +9,18 @@ pub const MAX_OCCUPANCY: u64 = 30 * 60;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    Get {
+        key: String,
+    },
+    Put {
+        key: String,
+        value: serde_json::Value,
+        if_version: Option<u64>,
+    },
+    Delete {
+        key: String,
+        if_version: Option<u64>,
+    },
     State {
         key: Option<String>,
     },
@@ -46,6 +58,9 @@ pub enum Operation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
+    /// Only structured operations return JSON. A tombstone has no value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
     pub key: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +125,48 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub type AppValue = serde_json::Value;
+
+pub const MAX_APP_BYTES: usize = 16 * 1024;
+pub const MAX_APP_DEPTH: usize = 16;
+
+pub fn validate_app_key(key: &str) -> Result<(), &'static str> {
+    validate_key(key)?;
+    if !key.starts_with("app/") {
+        return Err("expected app/ key");
+    }
+    Ok(())
+}
+
+fn within_depth(value: &serde_json::Value, remaining: usize) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            remaining > 0 && map.values().all(|v| within_depth(v, remaining - 1))
+        }
+        serde_json::Value::Array(items) => {
+            remaining > 0 && items.iter().all(|v| within_depth(v, remaining - 1))
+        }
+        _ => true,
+    }
+}
+
+fn validate_value(value: &serde_json::Value) -> Result<(), &'static str> {
+    if value.is_null() {
+        return Err("use delete instead of null");
+    }
+    if !within_depth(value, MAX_APP_DEPTH) {
+        return Err("value too deep");
+    }
+    if serde_json::to_vec(value)
+        .map_err(|_| "invalid value")?
+        .len()
+        > MAX_APP_BYTES
+    {
+        return Err("value too large");
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_detail(detail: Option<&str>) -> Result<(), &'static str> {
     if detail.is_some_and(|s| {
         s.chars().count() > 200
@@ -129,6 +186,11 @@ fn valid_commit(id: &str) -> bool {
 impl Operation {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
+            Self::Get { key } | Self::Delete { key, .. } => validate_app_key(key),
+            Self::Put { key, value, .. } => {
+                validate_app_key(key)?;
+                validate_value(value)
+            }
             Self::State { key: Some(key) } => validate_key(key),
             Self::Set {
                 key,
@@ -254,4 +316,30 @@ fn resource_creation_requires_a_bare_name_and_optional_positive_capacity() {
     assert!(!valid("lease/sim", None, ""));
     assert!(!valid("", None, ""));
     assert!(!valid("sim", None, "bad\nline"));
+}
+
+#[test]
+fn application_values_bound_encoded_bytes_and_container_depth() {
+    use serde_json::{Value, json};
+    for key in ["app", "deploy/web", "app/", "app//x", "app/X"] {
+        assert!(validate_app_key(key).is_err());
+    }
+    let put = |value| {
+        Operation::Put {
+            key: "app/preview/login".into(),
+            value,
+            if_version: Some(0),
+        }
+        .validate()
+    };
+    assert!(put(Value::Null).is_err());
+    assert!(put(json!({"nested": [true, null, 2.5]})).is_ok());
+    assert!(put(Value::String("x".repeat(MAX_APP_BYTES - 2))).is_ok());
+    assert!(put(Value::String("x".repeat(MAX_APP_BYTES - 1))).is_err());
+    let mut value = json!(false);
+    for _ in 0..MAX_APP_DEPTH {
+        value = Value::Array(vec![value]);
+    }
+    assert!(put(value.clone()).is_ok());
+    assert!(put(json!({"deeper": value})).is_err());
 }

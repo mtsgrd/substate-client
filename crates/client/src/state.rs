@@ -60,16 +60,20 @@ pub struct State {
 }
 
 impl State {
+    pub fn fresh(scenario: Option<&Scenario>, now: Duration) -> Self {
+        Self {
+            scope: scenario.map(|s| s.scope.clone()),
+            paired: None,
+            step: 0,
+            sessions: BTreeMap::new(),
+            idle_floor: now,
+        }
+    }
+
     pub fn load(path: &Path, scenario: Option<&Scenario>, now: Duration) -> io::Result<Self> {
         let mut state: Self = match File::open(path) {
             Ok(file) => serde_json::from_reader(file)?,
-            Err(e) if e.kind() == ErrorKind::NotFound => Self {
-                scope: scenario.map(|s| s.scope.clone()),
-                paired: None,
-                step: 0,
-                sessions: BTreeMap::new(),
-                idle_floor: now,
-            },
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::fresh(scenario, now)),
             Err(e) => return Err(e),
         };
         let valid = match scenario {

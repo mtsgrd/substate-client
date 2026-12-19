@@ -32,8 +32,9 @@ native terminal to check the platform. You need Git for live sessions.
 | Linux x86-64 | `Linux x86_64` | `-linux-x86_64.tar.gz` |
 
 The archive includes the CLI, its daemon, Rust sources and an offline
-example. See `LICENSE` for the Apache License 2.0 (`Apache-2.0`) covering
-the Substate client, Git observer, protocol and shared skill. Third-party
+example. The standalone manifests specify Apache License 2.0 (`Apache-2.0`)
+for the client, coordination engine, Git observer and protocol. The shared
+skill uses the same licence. See `LICENSE` for details. Third-party
 dependencies retain their own licences.
 
 The separate source archive contains no executable. See `THIRD-PARTY.txt` for dependency notices.
@@ -246,11 +247,13 @@ honours `DO_NOT_TRACK`.
   offline commands, fixtures and diagnostic reports never send analytics.
 - On substate.dev, use the **Website analytics** switch under **Questions**
   or **Personal → Setup**. Turning it off saves the preference for this
-  browser and clears the random tab ID. Do Not Track and Global Privacy
+  browser and removes its random ID. Do Not Track and Global Privacy
   Control also disable collection. Clearing site data removes the preference.
-- Website counts cover landing and dashboard loads, demo choices, sign-in
-  clicks and device approvals. A random ID in tab storage links steps
-  within a visit. Website and CLI actions have no shared identifier.
+- Website counts cover landing and dashboard loads, sign-in clicks and
+  device approvals. A random ID kept in the browser's storage for
+  substate.dev links its tabs and visits, so one browser counts once. It
+  names no account, and clearing site data removes it. Website and CLI
+  actions have no shared identifier.
 
 The service forwards only these events. Analytics exclude account details,
 repository names, paths, command arguments, error text, codes, URLs, source,

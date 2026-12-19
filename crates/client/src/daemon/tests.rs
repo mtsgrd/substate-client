@@ -206,8 +206,13 @@ struct Server<'a> {
 }
 
 impl<'a> Server<'a> {
-    fn start(dir: &Path, home: &'a Home, service: TestService) -> Self {
+    fn start(dir: &Path, home: &'a Home, service: impl Connection + Send + 'static) -> Self {
         let local = Home::open(dir.to_owned()).unwrap();
+        let local = if home.is_embedded() {
+            local.embedded()
+        } else {
+            local
+        };
         let (ready, bound) = mpsc::channel();
         let thread = thread::spawn(move || {
             serve(local, session_clock()?, None, Mode::ZircAssisted, |_| {
@@ -678,6 +683,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
 fn lease(holders: Vec<SessionId>, queue: Vec<SessionId>) -> keys::Record {
     keys::Record {
         key: "lease/sim".into(),
+        value: None,
         resource_created: true,
         status: "held".into(),
         commit: None,
@@ -1581,4 +1587,129 @@ fn switch_with_listener(action: Action) {
             .is_empty()
     );
     assert_eq!(cursors.try_iter().last(), Some(7));
+}
+
+#[test]
+fn file_view_is_read_only_scoped_and_counts_each_linked_checkout_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = dir.path().join("home");
+    let home = Home::open(location.clone()).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    fs::write(repo.linked.join(FILE), ORIGINAL.replace("two", "edited")).unwrap();
+    let server = Server::start(&location, &home, service.clone());
+    server.session(Action::Start, "viewer", &repo.main).unwrap();
+    let (guard, baseline) = reports.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(baseline.base, repo.base);
+    let lookup = |root: &Path, path: &str| {
+        let stream = home.client(false).unwrap().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        send(
+            &stream,
+            &Request::FileView {
+                id: SessionId("viewer".into()),
+                checkout: substate_observation::discover(root).unwrap(),
+                path: path.into(),
+                guard: guard.clone(),
+            },
+        )
+        .unwrap();
+        crate::read_reply(&mut io::BufReader::new(stream)).unwrap()
+    };
+    for name in ["bob", "also-bob"] {
+        server.session(Action::Start, name, &repo.linked).unwrap();
+    }
+    server.send(Request::Status).unwrap();
+    let before = fs::read(home.checkpoint(false)).unwrap();
+    let calls = service.waits.load(Ordering::Relaxed);
+    let Reply::FileView(view) = lookup(&repo.main, FILE) else {
+        panic!("expected view")
+    };
+    assert_eq!(view.ranges, vec![vec![[2, 2]]]);
+    assert_eq!(view.unplaced, 0);
+    assert!(matches!(lookup(&repo.main, "../other"), Reply::Error(_)));
+    assert!(matches!(lookup(&repo.linked, FILE), Reply::Error(_)));
+    assert!(fs::read(home.checkpoint(false)).unwrap() == before);
+    assert_eq!(service.waits.load(Ordering::Relaxed), calls);
+    server.session(Action::End, "viewer", &repo.main).unwrap();
+    server.session(Action::Start, "viewer", &repo.main).unwrap();
+    assert!(matches!(lookup(&repo.main, FILE), Reply::Error(_)));
+}
+
+#[test]
+fn embedded_wait_wakes_when_the_first_worktree_withdraws() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = Home::open(dir.path().join("home"))?.embedded();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, embedded::Local::default());
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "first"))?;
+    server.session(Action::Start, "a", &repo.main)?;
+    fs::write(repo.linked.join(FILE), ORIGINAL.replace("two", "second"))?;
+    server.session(Action::Start, "b", &repo.linked)?;
+    assert!(
+        server
+            .session(Action::Read, "a", &repo.main)?
+            .contains("Continue there")
+    );
+    assert!(
+        server
+            .session(Action::Read, "b", &repo.linked)?
+            .contains("work elsewhere")
+    );
+
+    thread::scope(|scope| -> io::Result<()> {
+        let waiter = scope.spawn(|| server.session(Action::Wait, "b", &repo.linked));
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while !server.send(Request::Status)?.contains("waits=1") {
+            assert!(Instant::now() < deadline, "wait did not register");
+            thread::yield_now();
+        }
+        fs::write(repo.main.join(FILE), ORIGINAL)?;
+        assert!(waiter.join().unwrap()?.contains("resume."));
+        Ok(())
+    })?;
+    assert!(server.session(Action::Read, "b", &repo.linked)?.is_empty());
+    server.session(Action::End, "a", &repo.main)?;
+    server.session(Action::End, "b", &repo.linked)?;
+    assert!(server.send(Request::Status)?.contains("active=0 waits=0"));
+    Ok(())
+}
+
+#[test]
+fn embedded_restart_ignores_saved_cursors_and_forgets_registrations() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = Home::open(dir.path().join("home"))?.embedded();
+    let repo = Repo::new();
+    let path = home.checkpoint(false);
+    fs::write(&path, "unrelated checkpoint")?;
+    let server = Server::start(home.path(), &home, embedded::Local::default());
+    server.session(Action::Start, "a", &repo.main)?;
+    assert!(server.send(Request::Status)?.contains("active=1"));
+    drop(server);
+    let server = Server::start(home.path(), &home, embedded::Local::default());
+    assert!(server.send(Request::Status)?.contains("active=0"));
+    assert!(server.session(Action::Read, "a", &repo.main).is_err());
+    assert_eq!(fs::read_to_string(path)?, "unrelated checkpoint");
+    Ok(())
+}
+
+#[test]
+fn embedded_readers_do_not_schedule_another_delivery_pass() {
+    let scenario = Scenario::login();
+    let actor = scenario.actor(&scenario.sessions[0]).unwrap();
+    let mut local = embedded::Local::default();
+    local
+        .report(&actor, scenario.steps[0].work.clone())
+        .unwrap();
+    assert!(local.take_changes());
+    local.wait(&actor, 0).unwrap();
+    local
+        .keys(&actor, keys::Operation::State { key: None })
+        .unwrap();
+    assert!(!local.take_changes());
+    local.keys(&actor, keys::Operation::End).unwrap();
+    assert!(local.take_changes());
+    assert!(!local.take_changes());
 }

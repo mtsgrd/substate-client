@@ -7,28 +7,80 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use substate_client::remote::paired_repository;
+use substate_client::remote::{LOCAL, PREFIX_LEN, configured, paired_repository, valid_prefix};
 use substate_protocol::RepositoryId;
 
-pub struct Home(PathBuf);
+pub struct Home(PathBuf, bool);
 
 const ROUTE: &str = "r-";
-const PREFIX_LEN: usize = 12;
 
-fn valid_prefix(s: &str) -> bool {
-    s.len() == PREFIX_LEN && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn prefix(current: &RepositoryId) -> io::Result<&str> {
+    current
+        .0
+        .strip_prefix("local-")
+        .and_then(|id| id.get(..PREFIX_LEN))
+        .filter(|id| valid_prefix(id))
+        .ok_or_else(|| io::Error::other("invalid local repository ID"))
 }
 
 impl Home {
     pub fn private() -> io::Result<Self> {
+        Self::select(false)
+    }
+
+    pub fn select(bare_start: bool) -> io::Result<Self> {
         let home = Self::base()?;
-        if !crate::fixture_mode()?
-            && let Some(first) = paired_repository(home.path())?
-            && let Ok((_, current)) = substate_observation::discover(env::current_dir()?)
-        {
+        if crate::fixture_mode()? {
+            return Ok(home);
+        }
+        let first = paired_repository(home.path())?;
+        let Ok((root, current)) = substate_observation::discover(env::current_dir()?) else {
+            return Ok(home);
+        };
+        if bare_start && home.path().canonicalize()?.starts_with(&root) {
+            return Err(io::Error::other(
+                "choose a private SUBSTATE_HOME outside the worktree",
+            ));
+        }
+        if let Some(first) = first {
             return home.route(&first, &current, false);
         }
+        // Never reinterpret a partially configured or previously connected
+        // service as an offline workspace.
+        if configured(home.path())? {
+            return Ok(home);
+        }
+        let path = home.0.join(format!("{LOCAL}{}", prefix(&current)?));
+        if bare_start || path.try_exists()? {
+            return Ok(Self::open(path)?.embedded());
+        }
         Ok(home)
+    }
+
+    pub fn embedded(mut self) -> Self {
+        self.1 = true;
+        self
+    }
+
+    pub fn is_embedded(&self) -> bool {
+        self.1
+    }
+
+    // Pairing changes how every checkout finds its socket. Do not orphan
+    // running local observers when the first machine credential is saved.
+    pub fn local_guard(&self) -> io::Result<File> {
+        let base = Self::open(
+            self.0
+                .parent()
+                .ok_or_else(|| io::Error::other("missing base"))?
+                .to_owned(),
+        )?;
+        let file = base.lock_file("daemon.lock")?;
+        file.try_lock_shared()?;
+        if configured(base.path())? {
+            return Err(io::Error::other("service configuration changed"));
+        }
+        Ok(file)
     }
 
     pub fn for_repository(self, current: &RepositoryId) -> io::Result<Self> {
@@ -44,12 +96,7 @@ impl Home {
         if first == current {
             return Ok(self);
         }
-        let prefix = current
-            .0
-            .strip_prefix("local-")
-            .and_then(|id| id.get(..PREFIX_LEN))
-            .filter(|id| valid_prefix(id))
-            .ok_or_else(|| io::Error::other("invalid local repository ID"))?;
+        let prefix = prefix(current)?;
         let path = self.0.join(format!("{ROUTE}{prefix}"));
         if !login && !path.try_exists()? {
             return Err(io::Error::other("run substate login in this Git worktree"));
@@ -89,7 +136,7 @@ impl Home {
             if path
                 .file_name()
                 .and_then(|s| s.to_str())
-                .and_then(|s| s.strip_prefix(ROUTE))
+                .and_then(|s| s.strip_prefix(ROUTE).or_else(|| s.strip_prefix(LOCAL)))
                 .is_some_and(valid_prefix)
             {
                 homes.push(Self::open(path)?);
@@ -112,7 +159,7 @@ impl Home {
                 "Substate home must be a private directory owned by you (0700)",
             ));
         }
-        Ok(Self(path))
+        Ok(Self(path, false))
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -156,11 +203,15 @@ impl Home {
         if existing.is_some() || !start {
             return Ok(existing);
         }
-        if !crate::fixture_mode()? {
+        if !self.is_embedded() && !crate::fixture_mode()? {
             substate_client::remote::require_machine(self.path())?;
         }
         let mut child = Command::new(env::current_exe()?)
-            .arg("--serve")
+            .arg(if self.is_embedded() {
+                "--serve-local"
+            } else {
+                "--serve"
+            })
             .env_clear()
             .envs(
                 ["SUBSTATE_FIXTURE", "SUBSTATE_MODE", "PATH", "HOME"]

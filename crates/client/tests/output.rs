@@ -174,6 +174,7 @@ fn reported_status_values_never_inherit_github_advice() {
     use substate_protocol::keys::{Record as Key, Source, Writer};
     let actor = SessionId("mine".into());
     let mut record = Key {
+        value: None,
         key: "deploy/site".into(),
         resource_created: false,
         status: "red".into(),
@@ -218,6 +219,7 @@ fn lease_state_hides_identities_and_sanitises_metadata() {
     let private = SessionId("opaque-private-session".into());
     let mine = SessionId("local-id".into());
     let key = Key {
+        value: None,
         key: "lease/build".into(),
         resource_created: true,
         status: "held".into(),

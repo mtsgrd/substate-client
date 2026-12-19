@@ -17,7 +17,17 @@ const EXPIRED: &str = "login expired. Run substate login again";
 
 fn fresh(home: &Path) -> Result<(), &'static str> {
     for entry in fs::read_dir(home).map_err(|_| HOME)? {
-        let name = entry.map_err(|_| HOME)?.file_name();
+        let entry = entry.map_err(|_| HOME)?;
+        let name = entry.file_name();
+        // The base daemon lock excludes active local observers during pairing.
+        if name
+            .to_str()
+            .and_then(|s| s.strip_prefix(super::LOCAL))
+            .is_some_and(super::valid_prefix)
+            && entry.file_type().map_err(|_| HOME)?.is_dir()
+        {
+            continue;
+        }
         // The install value outlives a failed or repeated login: it is no credential.
         if name != "daemon.lock" && name != "startup.lock" && name != super::analytics::INSTALL {
             return Err(HOME);

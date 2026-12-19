@@ -2,8 +2,10 @@
 mod args;
 mod codex;
 mod daemon;
+mod discovery;
 mod git_setup;
 mod groups;
+mod identity;
 mod live;
 mod local_groups;
 mod public;
@@ -12,6 +14,7 @@ mod skills;
 mod state;
 mod trace;
 mod update;
+mod watch;
 
 use runtime::Home;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -29,6 +32,20 @@ use substate_protocol::{SessionId, diagnostics::Event, github, keys};
 const HELP: &str = "\
 Substate
 
+  substate start                   Watch this checkout, using its own session
+      With no pairing or configured service, work stays in memory on this machine.
+      In a paired repository, report tracked paths, ranges and Git metadata.
+  substate discover [--json]       Inspect Actions jobs and package scripts at HEAD
+  substate discover --check [--watch] [--session NAME] [--json]
+      Read suggested status keys from your workspace and compare their commits to HEAD.
+  substate discover --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] --json
+      Read named statuses and their downstream dependencies. Watch for version changes.
+  substate discover --upstream ID [--json]
+  substate discover --downstream ID [--json]
+      Trace dependencies or dependents using a node ID from discover --json.
+  substate read                    Show pending advice for this checkout
+  substate wait                    Wait for advice or a regular wake
+  substate end                     Retire this checkout’s default session
   substate login                   Pair this Git worktree with your personal workspace
   substate login --local PORT --cert FILE
       Pair with a local HTTPS test service using its pinned certificate.
@@ -66,11 +83,24 @@ Substate
       Wait for a status change or a regular wake.
   substate peek --session NAME     Print its position without consuming the wake
   substate read --session NAME     Print pending wakes now, or exit silently
+  substate read KEY --session NAME --json
+      Read a status or private application value without consuming advice.
+  substate write app/KEY [--if-version N] --session NAME --json
+      Read one non-null JSON value from stdin. Use version 0 for creation.
+  substate delete app/KEY [--if-version N] --session NAME --json
+      Remove a value and retain its version. Recreate using the returned version.
+  substate watch KEY --session NAME --json
+      Follow one status or app/ value in a registered worktree. Print the current
+      value (null if absent) and newer versions as JSON Lines. Reads poll
+      independently of advice. Intermediate versions can be skipped.
+  substate watch-file RELPATH [--session NAME] --json
+      Follow edits in other local worktrees. Print peer ranges in base lines
+      and a count of unplaced peers on startup and each change (JSON Lines).
   substate state [KEY] --session NAME
       List statuses and reservations, or inspect a key and its full commit ID.
       GitHub reports branch/BRANCH/health and push/SHA when available.
   substate set KEY STATUS [--commit ID] [--if-version N] [--detail TEXT]
-      [--link URL] [--paths PATH,...] --session NAME
+      [--link URL] [--paths PATH,...] [--session NAME]
       Create or update a named status other sessions can wait for.
       Use running, ready, failed or a custom value. Supply a hexadecimal
       commit ID or omit it to clear the association. GitHub checks are read-only.
@@ -95,7 +125,7 @@ Substate
   substate report [FILE ...]
       Summarise local diagnostics, or the named timelines and totals
 
-Run substate login in each repository. The client creates ~/.substate
+For hosted use, run substate login in each repository. The client creates ~/.substate
 privately. Set SUBSTATE_HOME to use a different absolute directory. If your
 operator supplied a configured home, skip login.
 
@@ -132,6 +162,18 @@ enum Action {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    LocalStatus {
+        id: SessionId,
+        guard: SessionId,
+        checkout: (PathBuf, substate_protocol::RepositoryId),
+        key: String,
+    },
+    FileView {
+        id: SessionId,
+        checkout: (PathBuf, substate_protocol::RepositoryId),
+        guard: SessionId,
+        path: String,
+    },
     WatchStatus(SessionId),
     PublicRegistration {
         id: SessionId,
@@ -159,8 +201,15 @@ enum Request {
     Diagnostics,
 }
 
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FileView {
+    ranges: Vec<Vec<[u32; 2]>>,
+    unplaced: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Reply {
+    FileView(FileView),
     Done,
     Text(String),
     CheckActivity,
@@ -211,6 +260,7 @@ fn exchange(stream: UnixStream, request: Request, mut out: impl Write) -> io::Re
             }
         }
         match read_reply(&mut reader)? {
+            Reply::FileView(_) => return Err(io::Error::other("unexpected file view")),
             Reply::Advice(_) => return Err(io::Error::other("unexpected advice position")),
             Reply::CheckActivity if blocking => send(&stream, &Request::Active)?,
             Reply::CheckActivity => return Err(io::Error::other("unexpected activity check")),
@@ -306,7 +356,7 @@ fn login(words: &[&str]) -> io::Result<()> {
     let home = home.for_repository(&repository)?;
     let lock = home.lock_file("daemon.lock")?;
     lock.try_lock()
-        .map_err(|_| io::Error::other("another login or daemon is using this home"))?;
+        .map_err(|_| io::Error::other("another login or daemon is using this home. Run substate daemon stop in each active local repository before login"))?;
     let mut out = io::stdout().lock();
     substate_client::remote::pair(home.path(), repository, &root, local, &mut out)
         .map_err(io::Error::other)?;
@@ -316,10 +366,27 @@ fn login(words: &[&str]) -> io::Result<()> {
     )
 }
 
+fn watch_command(args: &[&str]) -> io::Result<()> {
+    match args {
+        ["watch-file", path, "--json"] => watch::file(path, &identity::default_session()?.0),
+        ["watch-file", path, "--session", name, "--json"]
+        | ["watch-file", path, "--json", "--session", name] => watch::file(path, name),
+        ["watch-file", ..] => Err(io::Error::other(
+            "usage: substate watch-file RELPATH [--session NAME] --json",
+        )),
+        ["watch", key, "--session", name, "--json"]
+        | ["watch", key, "--json", "--session", name] => watch::run(key, name),
+        _ => Err(io::Error::other(
+            "usage: substate watch KEY --session NAME --json",
+        )),
+    }
+}
+
 fn run(args: &[&str]) -> io::Result<()> {
     let request = match args {
         [] | ["-h" | "--help"] => return writeln!(io::stdout(), "{HELP}"),
         ["--version"] => return writeln!(io::stdout(), "substate {}", env!("CARGO_PKG_VERSION")),
+        ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
         ["--update-protocol"] => return writeln!(io::stdout(), "{}", update::PROTOCOL),
         ["skills", words @ ..] => return skills::run(words),
@@ -327,12 +394,37 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["groups" | "create-group" | "resolve-group", ..] => return groups::manage(args),
         ["report", files @ ..] => return report(files),
         ["codex", action, "--session", name] => return codex::run(&Home::private()?, action, name),
+        ["read", key, "--session", name, "--json"] | ["read", key, "--json", "--session", name] => {
+            return watch::read(key, name);
+        }
+        [
+            verb @ ("write" | "delete"),
+            key,
+            flags @ ..,
+            "--session",
+            name,
+            "--json",
+        ] => {
+            return watch::change(verb, key, flags, name);
+        }
+        ["write" | "delete", ..] => {
+            return Err(io::Error::other(
+                "usage: substate write|delete app/KEY [--if-version N] --session NAME --json",
+            ));
+        }
+        ["watch" | "watch-file", ..] => return watch_command(args),
         ["public", words @ .., "--session", name] => return public::run(words, name),
+        ["--serve-local"] => {
+            rustix::process::setsid()?;
+            let home = Home::base()?.embedded();
+            let _guard = home.local_guard()?;
+            return daemon::run(home);
+        }
         ["--serve"] => {
             rustix::process::setsid()?;
             return daemon::run(Home::base()?);
         }
-        ["start", ..] | [.., "--session", _] => {
+        ["start" | "set", ..] | ["read" | "wait" | "end"] | [.., "--session", _] => {
             let (action, id) = args::session(args)?;
             let fixture = fixture_mode()?;
             if fixture {
@@ -352,7 +444,20 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["daemon", "diagnostics"] => Request::Diagnostics,
         _ => return Err(io::Error::other(HELP)),
     };
-    let home = Home::private()?;
+    send_request(args, request)
+}
+
+fn send_request(args: &[&str], request: Request) -> io::Result<()> {
+    let bare = args == ["start"];
+    let home = Home::select(bare)?;
+    let checkout_command = matches!(args, ["read" | "wait" | "end"])
+        || matches!(args, ["set", ..]) && !args.contains(&"--session");
+    if checkout_command && !home.is_embedded() && !substate_client::remote::configured(home.path())?
+    {
+        return Err(io::Error::other(
+            "run substate start in this checkout first",
+        ));
+    }
     let restart = args == ["daemon", "restart"];
     if restart && let Some(stream) = home.client(false)? {
         exchange(stream, Request::Stop, io::sink())?;
@@ -374,10 +479,16 @@ fn run(args: &[&str]) -> io::Result<()> {
         },
         _ => None,
     };
-    match home.client(start)? {
+    match home.client(start && !(checkout_command && home.is_embedded()))? {
         Some(stream) => {
+            let session = match &request {
+                Request::Session { id, .. } if bare => Some(id.clone()),
+                _ => None,
+            };
             let result = exchange(stream, request, io::stdout().lock());
-            if let Some(command) = command {
+            if !home.is_embedded()
+                && let Some(command) = command
+            {
                 substate_client::remote::record_usage(
                     home.path(),
                     Completion {
@@ -387,10 +498,43 @@ fn run(args: &[&str]) -> io::Result<()> {
                     },
                 );
             }
-            result
+            result?;
+            if let Some(id) = session {
+                started(&home, &id)?;
+            }
+            Ok(())
         }
+        None if checkout_command => Err(io::Error::other(
+            "run substate start in this checkout first",
+        )),
         None => writeln!(io::stdout(), "stopped"),
     }
+}
+
+fn started(home: &Home, id: &SessionId) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    let mode = if home.is_embedded() {
+        "Local only. Stopping the daemon clears local sessions."
+    } else {
+        "Reporting tracked paths, ranges and Git metadata to your configured workspace."
+    };
+    writeln!(out, "Watching this checkout. {mode}")?;
+    writeln!(out, "Session: {}", id.0)?;
+    writeln!(
+        out,
+        "Run substate start in another linked worktree to detect overlapping edits."
+    )?;
+    writeln!(
+        out,
+        "Use substate read for advice, substate wait to listen, or substate end to finish."
+    )?;
+    if let Ok(dir) = std::env::current_dir()
+        && let Ok((root, _)) = git_setup::discover(&dir)
+        && let Some(suggestion) = discovery::suggestion(&root)
+    {
+        writeln!(out, "{suggestion}")?;
+    }
+    Ok(())
 }
 
 fn dispatch() -> io::Result<i32> {

@@ -40,7 +40,7 @@ fn parse(words: &[&str]) -> io::Result<Command> {
     Ok(Command::Once(operation))
 }
 
-fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
+pub(super) fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
     let stream = home.connect()?.ok_or_else(|| {
         io::Error::other("expected a running daemon and an existing registration in this worktree")
     })?;
@@ -56,7 +56,7 @@ fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
     )?;
     let id = String::from_utf8(id).map_err(io::Error::other)?;
     if id.is_empty() {
-        return Err(io::Error::other("missing public registration"));
+        return Err(io::Error::other("missing registration"));
     }
     Ok(SessionId(id))
 }

@@ -1,3 +1,4 @@
+mod embedded;
 mod events;
 mod shared;
 use crate::{Action, Home, Reply, Request, live::Live, send, state::State, trace::Trace};
@@ -113,11 +114,18 @@ struct Daemon<'a, S> {
     live: Live,
     service: S,
     state: State,
-    path: PathBuf,
+    path: Option<PathBuf>,
     trace: Trace,
 }
 
 impl<S: Service> Daemon<'_, S> {
+    fn save(&self) -> io::Result<()> {
+        if let Some(path) = &self.path {
+            self.state.save(path)?;
+        }
+        Ok(())
+    }
+
     fn deadline(
         &self,
         peers: &[Peer],
@@ -186,7 +194,7 @@ impl<S: Service> Daemon<'_, S> {
                 }
             }
             s.seen = Some(now);
-            self.state.save(&self.path)?;
+            self.save()?;
         }
         Ok(())
     }
@@ -357,6 +365,79 @@ impl<S: Service> Daemon<'_, S> {
         ))
     }
 
+    fn reminder(
+        &mut self,
+        id: &SessionId,
+        position: u64,
+        event: Event,
+        now: Duration,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            event,
+            Event::Queued
+                | Event::QueueFailed
+                | Event::Coalesced
+                | Event::Consumed
+                | Event::Dismissed
+        ) {
+            return Err("expected a reminder event");
+        }
+        if self.state.sessions.contains_key(id) {
+            self.trace.event(event, now, Some(id), position);
+        }
+        Ok(())
+    }
+
+    fn local_status(
+        &mut self,
+        id: &SessionId,
+        key: String,
+        now: Duration,
+    ) -> Result<Reply, &'static str> {
+        crate::watch::named_key(&key)?;
+        let session = self
+            .state
+            .sessions
+            .get(id)
+            .filter(|s| s.active(now))
+            .ok_or("inactive session")?;
+        let binding = session
+            .binding
+            .as_ref()
+            .filter(|b| b.ready())
+            .ok_or("registration not ready")?;
+        let records = self.service.keys(
+            &binding.actor,
+            Operation::State {
+                key: Some(key.clone()),
+            },
+        )?;
+        let record = match records.as_slice() {
+            [] => None,
+            [record] if record.key == key && record.version > 0 => Some(record),
+            _ => return Err("invalid status response"),
+        };
+        let body = serde_json::to_string(&record).map_err(|_| "invalid status response")?;
+        Ok(Reply::Text(body))
+    }
+
+    fn advance_fixture(&mut self, now: Duration) -> Result<(), &'static str> {
+        let scenario = self.scenario.ok_or("fixture mode is disabled")?;
+        let actor = scenario.next_actor(self.state.step)?;
+        let session = self
+            .state
+            .sessions
+            .get_mut(&actor.session)
+            .filter(|s| s.active(now))
+            .ok_or("start the next fixture session before advancing")?;
+        let position = scenario.observe(&mut self.service, self.state.step)?;
+        self.state.step += 1;
+        session.seen = Some(now);
+        self.trace
+            .event(Event::Changed, now, Some(&actor.session), position);
+        Ok(())
+    }
+
     fn command(
         &mut self,
         peer: &mut Peer,
@@ -383,9 +464,34 @@ impl<S: Service> Daemon<'_, S> {
             return self.acknowledge(sub, request, now);
         }
         match request {
+            Request::LocalStatus {
+                id,
+                guard,
+                checkout,
+                key,
+            } => {
+                if self.path.is_some()
+                    || crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard
+                {
+                    return Err("expected the original local registration");
+                }
+                return self.local_status(&id, key, now).map(Some);
+            }
             Request::PublicRegistration { id, checkout } => {
                 let session = crate::live::Binding::public_session(&self.state, &id, &checkout)?;
                 return Ok(Some(Reply::Text(session.0)));
+            }
+            Request::FileView {
+                id,
+                checkout,
+                guard,
+                path,
+            } => {
+                if crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard {
+                    return Err("session changed");
+                }
+                let view = self.live.file_view(&self.state, &id, &path, now)?;
+                return Ok(Some(Reply::FileView(view)));
             }
             Request::WatchStatus(id) => {
                 let status = serde_json::to_string(&self.watch_status(&id))
@@ -413,35 +519,9 @@ impl<S: Service> Daemon<'_, S> {
                 position,
                 event,
             } => {
-                if !matches!(
-                    event,
-                    Event::Queued
-                        | Event::QueueFailed
-                        | Event::Coalesced
-                        | Event::Consumed
-                        | Event::Dismissed
-                ) {
-                    return Err("expected a reminder event");
-                }
-                if self.state.sessions.contains_key(&id) {
-                    self.trace.event(event, now, Some(&id), position);
-                }
+                self.reminder(&id, position, event, now)?;
             }
-            Request::Advance => {
-                let scenario = self.scenario.ok_or("fixture mode is disabled")?;
-                let actor = scenario.next_actor(self.state.step)?;
-                let session = self
-                    .state
-                    .sessions
-                    .get_mut(&actor.session)
-                    .filter(|s| s.active(now))
-                    .ok_or("start the next fixture session before advancing")?;
-                let position = scenario.observe(&mut self.service, self.state.step)?;
-                self.state.step += 1;
-                session.seen = Some(now);
-                self.trace
-                    .event(Event::Changed, now, Some(&actor.session), position);
-            }
+            Request::Advance => self.advance_fixture(now)?,
             Request::Compatibility => {
                 return Ok(Some(Reply::Text(format!(
                     "{} {}",
@@ -625,7 +705,7 @@ impl<S: Service> Daemon<'_, S> {
         }
         session.unconfirmed = true;
         session.printing = true;
-        self.state.save(&self.path)?;
+        self.save()?;
         self.trace.event(
             if replay {
                 Event::Replay
@@ -673,7 +753,11 @@ fn ready(
 pub fn run(home: Home) -> io::Result<()> {
     // Use wall time only to carry evidence across process restarts.
     let clock = session_clock()?;
-    if crate::fixture_mode()? {
+    if home.is_embedded() {
+        serve(home, clock, None, Mode::SubstateOnly, |_| {
+            Ok(embedded::Local::default())
+        })
+    } else if crate::fixture_mode()? {
         let scenario = Scenario::login();
         serve(home, clock, Some(&scenario), Mode::Fixture, |state| {
             FakeService::recover(&scenario, state.step)
@@ -704,8 +788,12 @@ fn restore<'a, S: Service>(
     connect: impl FnOnce(&mut State) -> Result<S, &'static str>,
 ) -> io::Result<Daemon<'a, S>> {
     let started = clock();
-    let path = home.checkpoint(scenario.is_some());
-    let mut state = State::load(&path, scenario, started)?;
+    // A cursor only has meaning for the lifetime of its stream.
+    let path = (!home.is_embedded()).then(|| home.checkpoint(scenario.is_some()));
+    let mut state = match &path {
+        Some(path) => State::load(path, scenario, started)?,
+        None => State::fresh(None, started),
+    };
     let service = connect(&mut state).map_err(io::Error::other)?;
     let mut daemon = Daemon {
         scenario,
@@ -715,11 +803,11 @@ fn restore<'a, S: Service>(
         trace: Trace::new(mode, started),
         live: Live::default(),
     };
-    if scenario.is_none() {
+    if scenario.is_none() && daemon.path.is_some() {
         daemon.trace.persist(home.path());
     }
     daemon.trace.begin(started);
-    if daemon.path.exists() {
+    if daemon.path.as_ref().is_some_and(|p| p.exists()) {
         if scenario.is_none() {
             daemon.trace.event(Event::Restart, started, None, 0);
             for (id, session) in &mut daemon.state.sessions {
@@ -742,6 +830,10 @@ fn restore<'a, S: Service>(
 }
 
 trait Connection: Service {
+    fn take_changes(&mut self) -> bool {
+        false
+    }
+
     fn listen_usage(&self, _: &Home) -> Option<UsageListener> {
         None
     }
@@ -806,12 +898,70 @@ fn deliver_pending(
             .as_ref()
             .is_some_and(crate::live::Binding::ending)
     });
-    daemon.state.save(&daemon.path)?;
+    daemon.save()?;
     let error = Reply::Error(PAIRING_DENIED.into());
     for peer in peers {
         let _ = send(&peer.stream, &error);
     }
     Ok(false)
+}
+
+fn tick(
+    daemon: &mut Daemon<'_, impl Connection>,
+    peers: &mut [Peer],
+    now: Duration,
+) -> io::Result<()> {
+    if daemon.scenario.is_some() {
+        return Ok(());
+    }
+    if daemon.path.is_none() {
+        // Memory has no external expiry worker. Retire the last report
+        // before Live drops the observation when activity evidence lapses.
+        for session in daemon.state.sessions.values().filter(|s| !s.active(now)) {
+            if let Some(binding) = &session.binding
+                && binding.ready()
+                && !binding.ending()
+            {
+                daemon
+                    .service
+                    .keys(&binding.actor, Operation::End)
+                    .map_err(io::Error::other)?;
+            }
+        }
+    }
+    if daemon.live.tick(
+        &mut daemon.state,
+        &mut daemon.service,
+        &mut daemon.trace,
+        now,
+    ) {
+        daemon.save()?;
+    }
+    if daemon.service.take_changes() {
+        events::invalidate(peers);
+    }
+    Ok(())
+}
+
+fn accept(listener: &UnixListener, peers: &mut Vec<Peer>, now: Duration) -> io::Result<()> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            // A client can disconnect before setup. On macOS setting
+            // a write timeout then fails with EINVAL for this peer.
+            if let Ok(peer) = Peer::new(stream, now) {
+                peers.push(peer);
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 fn serve<S: Connection>(
@@ -828,24 +978,21 @@ fn serve<S: Connection>(
     let mut events = Events::default();
     loop {
         let now = clock();
-        if scenario.is_none()
-            && daemon.live.tick(
-                &mut daemon.state,
-                &mut daemon.service,
-                &mut daemon.trace,
-                now,
-            )
-        {
-            daemon.state.save(&daemon.path)?;
-        }
+        tick(&mut daemon, &mut peers, now)?;
         if !deliver_pending(&mut daemon, &mut peers, now)? {
             return Ok(());
         }
-        events.sync(&daemon.state, &daemon.service, now)?;
+        if !home.is_embedded() {
+            events.sync(&daemon.state, &daemon.service, now)?;
+        } else if daemon.service.take_changes() {
+            // A key command may have run after its waiter was checked.
+            events::invalidate(&mut peers);
+            continue;
+        }
         let exit = daemon.state.until_exit(now);
         if exit == Some(Duration::ZERO) {
             daemon.trace.event(Event::IdleExit, now, None, 0);
-            daemon.state.save(&daemon.path)?;
+            daemon.save()?;
             return Ok(());
         }
         let deadline = daemon.deadline(&peers, now, events.retry, exit);
@@ -871,29 +1018,13 @@ fn serve<S: Connection>(
             continue;
         }
         if index == peers.len() {
-            match bound.listener.accept() {
-                Ok((stream, _)) => {
-                    // A client can disconnect before setup. On macOS setting
-                    // a write timeout then fails with EINVAL for this peer.
-                    if let Ok(peer) = Peer::new(stream, now) {
-                        peers.push(peer);
-                    }
-                }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                    ) => {}
-                Err(e) => return Err(e),
-            }
+            accept(&bound.listener, &mut peers, now)?;
             continue;
         }
         let mut peer = peers.swap_remove(index);
         let reply = match peer.read() {
             Ok(Some(Request::Stop)) if peer.subscription.is_none() => {
-                daemon.state.save(&daemon.path)?;
+                daemon.save()?;
                 drop(usage);
                 drop(bound);
                 return send(&peer.stream, &Reply::Done);
@@ -904,7 +1035,7 @@ fn serve<S: Connection>(
                 match daemon.command(&mut peer, request, now) {
                     Ok(reply) => {
                         if persist {
-                            daemon.state.save(&daemon.path)?;
+                            daemon.save()?;
                         }
                         reply
                     }

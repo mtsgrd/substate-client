@@ -34,7 +34,7 @@ fn valid(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
 }
 
-fn status(home: &Home, session: &str) -> io::Result<Option<Status>> {
+pub(super) fn status(home: &Home, session: &str) -> io::Result<Option<Status>> {
     let Some(stream) = home.client(false)? else {
         return Ok(None);
     };

@@ -80,13 +80,17 @@ impl Binding {
         Ok(())
     }
 
+    fn report_id<'a>(&'a self, work: &'a WorkingSet) -> &'a ReportId {
+        match &self.revision {
+            Some((original, id)) if original == &work.report => id,
+            _ => &work.report,
+        }
+    }
+
     // Worktrees can have several registrations. Keep the observer snapshot
     // untouched and apply presentation data only to the personal copy.
     fn pending_report(&self, work: &WorkingSet, default_name: Option<&str>) -> Option<WorkingSet> {
-        let report_id = match &self.revision {
-            Some((original, id)) if original == &work.report => id,
-            _ => &work.report,
-        };
+        let report_id = self.report_id(work);
         if self.run.published.as_ref() == Some(report_id) {
             return None;
         }
@@ -291,7 +295,83 @@ pub struct Live {
     rejected: BTreeMap<SessionId, &'static str>,
 }
 
+impl crate::FileView {
+    // The viewer displays worktree coordinates. Only an unchanged viewer
+    // path on the same comparison base can use the peer's base lines.
+    fn include(&mut self, baseline: &WorkingSet, peer: &WorkingSet, path: &str) {
+        let Some(lines) = peer.files.get(path) else {
+            return;
+        };
+        if !baseline.files.contains_key(path)
+            && !baseline.base.is_empty()
+            && baseline.base == peer.base
+            && let Some(lines) = lines
+            && !lines.is_empty()
+        {
+            self.ranges
+                .push(lines.iter().map(|l| [l.start.get(), l.end.get()]).collect());
+        } else {
+            self.unplaced += 1;
+        }
+    }
+}
+
 impl Live {
+    // Reading the last published observation never registers a checkout,
+    // advances a delivery cursor or extends the session's active lifetime.
+    fn current<'a>(
+        &'a self,
+        session: &'a crate::state::Session,
+        now: Duration,
+    ) -> Option<(&'a Binding, &'a WorkingSet)> {
+        let binding = session.binding.as_ref()?;
+        if !session.active(now)
+            || binding.ending()
+            || !binding.run.watching
+            || binding.run.recovering
+            || binding.offline()
+        {
+            return None;
+        }
+        let tree = self.trees.get(&binding.root)?;
+        let work = tree.last.as_ref()?;
+        (tree.failure.is_none() && binding.run.published.as_ref() == Some(binding.report_id(work)))
+            .then_some((binding, work))
+    }
+
+    pub fn file_view(
+        &self,
+        state: &State,
+        id: &SessionId,
+        path: &str,
+        now: Duration,
+    ) -> Result<crate::FileView, &'static str> {
+        substate_protocol::validate_path(path)?;
+        let (viewer, baseline) = state
+            .sessions
+            .get(id)
+            .and_then(|session| self.current(session, now))
+            .ok_or("no current worktree observation")?;
+        let scope = &viewer.actor.scope;
+        if state.scope.as_ref() != Some(scope)
+            || !matches!(&scope.audience, Audience::Personal(person) if person == &viewer.actor.person)
+        {
+            return Err("expected a personal worktree registration");
+        }
+        let mut view = crate::FileView::default();
+        let mut roots = BTreeSet::from([&viewer.root]);
+        for (binding, work) in state.sessions.values().filter_map(|s| self.current(s, now)) {
+            if binding.actor.scope == *scope
+                && binding.actor.person == viewer.actor.person
+                && roots.insert(&binding.root)
+            {
+                view.include(baseline, work, path);
+            }
+        }
+        view.ranges.sort_unstable();
+        Ok(view)
+    }
+
     pub fn rejection(&self, id: &SessionId) -> Option<&'static str> {
         self.rejected.get(id).copied()
     }
@@ -620,4 +700,34 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
     let public = binding.pending_report(&work, Some("owner/repo")).unwrap();
     assert_eq!(public.report, work.report);
     assert!(public.task_title.is_none() && public.repository_name.is_none());
+}
+
+#[test]
+fn file_marks_only_place_known_ranges_on_an_unchanged_common_base() {
+    let mut peer = substate_client::fixture::Scenario::login().steps[0]
+        .work
+        .clone();
+    let mut baseline = peer.clone();
+    baseline.files.clear();
+    let path = "src/example.rs";
+    let lines = substate_protocol::Lines {
+        start: 3.try_into().unwrap(),
+        end: 5.try_into().unwrap(),
+    };
+    peer.files.insert(path.into(), Some(vec![lines]));
+    let mut view = crate::FileView::default();
+    view.include(&baseline, &peer, "other.rs");
+    assert_eq!(view, crate::FileView::default());
+    view.include(&baseline, &peer, path);
+    assert_eq!(view.ranges, vec![vec![[3, 5]]]);
+    baseline.files.insert(path.into(), None);
+    view.include(&baseline, &peer, path);
+    baseline.files.clear();
+    baseline.base.push('x');
+    view.include(&baseline, &peer, path);
+    baseline.base.clone_from(&peer.base);
+    peer.files.insert(path.into(), None);
+    view.include(&baseline, &peer, path);
+    assert_eq!(view.unplaced, 3);
+    assert_eq!(view.ranges.len(), 1);
 }

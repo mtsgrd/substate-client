@@ -4,7 +4,7 @@ Substate tells coding sessions when their work overlaps. Run a session per
 Git worktree. If both sessions touch the same lines, one gets a suggestion
 to continue and the other to yield. This is advice. Neither editor is locked.
 
-## Get started
+## Get started locally
 
 On macOS (Apple Silicon) or Linux (x86-64), open a terminal in your
 Git worktree. Hosted use sends limited [usage counts](INSTALL.md#product-analytics)
@@ -13,8 +13,21 @@ by default. Set `export SUBSTATE_ANALYTICS=0` before login to opt out.
 ```sh
 curl -fsSL https://substate.dev/install | sh
 export PATH="$HOME/.local/bin:$PATH"
-substate login
+substate start
+substate discover
 ```
+
+Run the last two commands in a Git checkout. With no pairing, the local
+daemon keeps state in memory. Start a second linked worktree to detect
+overlapping edits. Discovery reads committed GitHub Actions workflows and
+root package scripts without executing them. Review the suggested keys
+before running `substate discover --check` to read results from your
+workspace. Add `--watch --json` to follow changes from an agent or tool.
+
+## Connect a hosted workspace
+
+Run `substate daemon stop` before switching from local mode. This clears
+local sessions and in-memory state. Then run `substate login`.
 
 Approve the matching code at [Substate](https://substate.dev/app).
 Then run `substate start --session login` and `substate wait --session login`.
@@ -28,15 +41,17 @@ skills, updates and removal.
 
 ## Source layout
 
-This repository contains three Rust crates.
+This repository contains four Rust crates.
 
 - [Client](crates/client/src/main.rs) provides the CLI and its local daemon.
+- [Coordination](crates/coordination/src/lib.rs) supplies the in-memory
+  service and overlap rules for the local daemon.
 - [Observer](crates/observation/src/lib.rs) reads Git state and watches files.
 - [Protocol](crates/protocol/src/lib.rs) defines shared types. Start with
   [versioned frames](crates/protocol/src/wire.rs) and their
   [example exchanges](tests/fixtures/v1.json).
 
-The hosted service, its coordination engine and credentials are separate.
+The hosted server and its credentials are separate.
 Live use shares repository metadata including relative paths and changed
 line ranges. Treat these as sensitive. The observer reads files locally.
 Use a disposable home and the login fixture to explore without connecting.
@@ -64,6 +79,7 @@ files out of bug reports. Reproduce problems with synthetic data where possible.
 
 ## Licence
 
-The Substate client, Git observer, protocol and shared skill in this
-snapshot are licensed under [Apache License 2.0](LICENSE).
+The standalone manifests specify [Apache License 2.0](LICENSE) for the
+client, coordination engine, Git observer and protocol. The shared skill
+uses the same licence.
 See `THIRD-PARTY.txt` in the release for dependency licences.

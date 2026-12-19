@@ -783,6 +783,36 @@ fn group_commands_require_a_scope_and_never_fall_back_to_local_execution() {
 }
 
 #[test]
+fn status_watch_requires_one_named_key_and_a_registered_live_session() {
+    let run = Run::new();
+    assert!(
+        run.cli(&["--help"])
+            .contains("watch KEY --session NAME --json")
+    );
+    for (args, reason) in [
+        (&["watch", "test/login", "--session", "login"][..], "usage:"),
+        (
+            &["watch", "test/*", "--session", "login", "--json"],
+            "invalid key",
+        ),
+        (
+            &["watch", "lease/build", "--json", "--session", "login"],
+            "named status",
+        ),
+        (
+            &["watch", "test/login", "--session", "login", "--json"],
+            "live worktree",
+        ),
+    ] {
+        let output = finish(run.start(args));
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+    }
+    assert!(!run.home.exists());
+}
+
+#[test]
 fn set_commit_rejects_bad_ids_and_duplicates_before_daemon_start() {
     let run = Run::new();
     let help = run.cli(&["--help"]);

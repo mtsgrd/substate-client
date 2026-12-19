@@ -1,0 +1,147 @@
+//! Check timestamps order updates to one named check, never two pushes.
+//! Only a verified ref transition can advance the branch head.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use substate_protocol::github::Status;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Branch {
+    pub head: Option<String>,
+    pub position: u64,
+    pub pushes: BTreeMap<String, Push>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Push {
+    // Checks can arrive before a push, or update its result long afterwards.
+    // Older projections kept only the latest result position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_position: Option<u64>,
+    // A check received first has its own result time. The later push still
+    // controls when that result can be announced to sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_result: Option<u64>,
+    pub position: Option<u64>,
+    checks: BTreeMap<String, Check>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Check {
+    updated_at: u64,
+    status: Status,
+}
+
+impl Branch {
+    pub fn current(&self) -> Option<(&str, &Push)> {
+        let head = self.head.as_deref()?;
+        Some((head, self.pushes.get(head)?))
+    }
+
+    pub fn advance(&mut self, before: &str, head: &str, position: u64) -> bool {
+        let zero = |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b == b'0');
+        // A deletion still has a predecessor. Only an explicit creation can
+        // follow it. The first observed push can start anywhere in history.
+        let follows = match &self.head {
+            Some(current) => current == before,
+            None => self.position == 0 || zero(before),
+        };
+        if !follows || head == before || position <= self.position {
+            return false;
+        }
+        // Preserve the last known ref transition when advancing a legacy head.
+        if let Some(previous) = self.head.as_ref().and_then(|sha| self.pushes.get_mut(sha)) {
+            previous.push_position.get_or_insert(self.position);
+        }
+        self.position = position;
+        if zero(head) {
+            self.head = None;
+            return true;
+        }
+        self.head = Some(head.into());
+        let push = self.pushes.entry(head.into()).or_default();
+        push.push_position = Some(position);
+        if push.position.replace(position).is_some() {
+            // Moving back to a previously superseded SHA starts a fresh
+            // attempt. Keep the clocks to reject delayed old results.
+            push.early_result = None;
+            for check in push.checks.values_mut() {
+                check.status = Status::Pending;
+            }
+        }
+        true
+    }
+
+    /// Retain the check for history or a future push, but only report a
+    /// decision when the aggregate result for the current head changes.
+    pub fn check(
+        &mut self,
+        head: &str,
+        name: &str,
+        status: Status,
+        updated_at: u64,
+        position: u64,
+    ) -> bool {
+        let push = self.pushes.entry(head.into()).or_default();
+        let before = push.status();
+        if let Some(old) = push.checks.get_mut(name) {
+            if updated_at < old.updated_at {
+                return false;
+            }
+            if updated_at == old.updated_at {
+                if old.status == status {
+                    return false;
+                }
+                // Two conflicting results with no trustworthy order cannot
+                // establish either a failure or a recovery.
+                old.status = Status::Unknown;
+            } else {
+                *old = Check { updated_at, status };
+            }
+        } else {
+            push.checks
+                .insert(name.into(), Check { updated_at, status });
+        }
+        if before == push.status() {
+            return false;
+        }
+        if push.position.is_none() {
+            push.early_result = Some(position);
+            return false;
+        }
+        push.early_result = None;
+        push.position = Some(position);
+        self.head.as_deref() == Some(head)
+    }
+}
+
+impl Push {
+    pub fn results(&self) -> impl Iterator<Item = (&str, Status, u64)> {
+        self.checks
+            .iter()
+            .map(|(name, check)| (name.as_str(), check.status, check.updated_at))
+    }
+
+    pub fn status(&self) -> Status {
+        let mut pending = self.checks.is_empty();
+        for check in self.checks.values() {
+            match check.status {
+                Status::Failed => return Status::Failed,
+                Status::Passed => (),
+                _ => pending = true,
+            }
+        }
+        if pending {
+            Status::Pending
+        } else {
+            Status::Passed
+        }
+    }
+
+    pub fn health(&self) -> Status {
+        match self.status() {
+            Status::Failed => Status::Red,
+            Status::Passed => Status::Green,
+            _ => Status::Unknown,
+        }
+    }
+}

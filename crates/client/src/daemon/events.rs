@@ -89,11 +89,7 @@ impl Events {
             }
         };
         if changed {
-            for peer in peers {
-                if let Some(sub) = &mut peer.subscription {
-                    sub.invalidated = true;
-                }
-            }
+            invalidate(peers);
         }
         if closed {
             if self.failures == 0 {
@@ -111,6 +107,15 @@ impl Events {
             }
         }
         Ok(())
+    }
+}
+
+pub(super) fn invalidate(peers: &mut [Peer]) {
+    for sub in peers
+        .iter_mut()
+        .filter_map(|peer| peer.subscription.as_mut())
+    {
+        sub.invalidated = true;
     }
 }
 

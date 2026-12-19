@@ -27,6 +27,18 @@ impl Labels {
 }
 
 pub(super) fn session(words: &[&str]) -> io::Result<(Action, SessionId)> {
+    session_with(words, crate::identity::default_session)
+}
+
+fn session_with(
+    words: &[&str],
+    default: impl FnOnce() -> io::Result<SessionId>,
+) -> io::Result<(Action, SessionId)> {
+    if matches!(words, ["start" | "read" | "end" | "wait"])
+        || matches!(words, ["set", ..]) && !words.contains(&"--session")
+    {
+        return Ok((Action::parse(words)?, default()?));
+    }
     if let ["start", options @ ..] = words {
         let mut flags = options;
         let mut name = None;
@@ -289,5 +301,29 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         &["wait", "deploy", "other//path"],
     ] {
         assert!(Action::parse(args).is_err(), "{args:?}");
+    }
+}
+
+#[test]
+fn only_bare_checkout_commands_resolve_a_default_session() {
+    for verb in ["start", "read", "wait", "end"] {
+        let expected = Action::parse(&[verb]).unwrap();
+        let (action, name) =
+            session_with(&[verb], || Ok(SessionId("auto-example".into()))).unwrap();
+        assert!(action == expected);
+        assert_eq!(name.0, "auto-example");
+        let (explicit, name) =
+            session_with(&[verb, "--session", "mine"], || unreachable!()).unwrap();
+        assert!(explicit == expected);
+        assert_eq!(name.0, "mine");
+    }
+    for args in [
+        &["peek"][..],
+        &["state"],
+        &["wait", "test/login"],
+        &["start", "--title", "Login"],
+        &["read", "--session"],
+    ] {
+        assert!(session_with(args, || unreachable!()).is_err());
     }
 }
