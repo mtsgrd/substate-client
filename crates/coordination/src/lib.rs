@@ -7,6 +7,7 @@ pub mod memory;
 mod order;
 pub mod public;
 mod ranges;
+pub mod routing;
 mod tally;
 
 pub use memory::Memory;

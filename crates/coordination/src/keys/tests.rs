@@ -204,7 +204,9 @@ fn webhook_commits_survive_history_and_omission_clears_the_current_value() {
     let active = active();
     let commit = "2170fdeb".repeat(5);
     let op = set_at("ready", None, Some(commit.clone()));
-    let response = store.webhook("deploy", op, &context(1, &active)).unwrap();
+    let response = store
+        .webhook("deploy", op, None, &context(1, &active))
+        .unwrap();
     let history = store.run("a", Operation::State { key: None }, 2);
     assert_eq!(response, history);
     let saved = serde_json::to_string(&history).unwrap();
@@ -270,15 +272,25 @@ fn webhook_cannot_operate_leases_or_impersonate_a_session() {
     let mut store = Store::default();
     let active = active();
     let ctx = context(5, &active);
-    assert!(store.webhook("a", create("build", None), &ctx).is_err());
-    assert!(store.webhook("a", take(false, None, None), &ctx).is_err());
+    assert!(
+        store
+            .webhook("a", create("build", None), None, &ctx)
+            .is_err()
+    );
+    assert!(
+        store
+            .webhook("a", take(false, None, None), None, &ctx)
+            .is_err()
+    );
     let mut reserved = set("passed", None);
     if let Operation::Set { key, .. } = &mut reserved {
         *key = LEASE.into();
     }
-    assert!(store.webhook("a", reserved, &ctx).is_err());
+    assert!(store.webhook("a", reserved, None, &ctx).is_err());
     assert_eq!(store.position(), 0);
-    let result = store.webhook("a", set("passed", Some(0)), &ctx).unwrap();
+    let result = store
+        .webhook("a", set("passed", Some(0)), None, &ctx)
+        .unwrap();
     assert_eq!(
         result[0].source,
         Source {
@@ -290,7 +302,7 @@ fn webhook_cannot_operate_leases_or_impersonate_a_session() {
     assert_eq!(store.events("a"), [(15, Kind::Changed)]);
     assert!(
         store
-            .webhook("a", set("stale", Some(0)), &context(6, &active))
+            .webhook("a", set("stale", Some(0)), None, &context(6, &active))
             .is_err()
     );
     assert_eq!(store.position(), 15);
@@ -752,4 +764,44 @@ fn application_values_retain_versions_through_delete_and_recreate() {
     assert_eq!(store.rejected("a", put(0), 12), STALE);
     assert_eq!(store.rejected("a", put(1), 13), STALE);
     assert_eq!(store.one("a", put(2), 14).version, 3);
+}
+
+#[test]
+fn a_webhook_status_wakes_only_the_one_session_it_was_built_from() {
+    let head = "ab12".repeat(10);
+    let on = |active: &mut BTreeMap<SessionId, WorkingSet>, name: &str, at: &str| {
+        active.get_mut(&id(name)).unwrap().git = Some(substate_protocol::github::GitContext {
+            slug: "example/project".into(),
+            branch: Some("fix-login".into()),
+            head: at.into(),
+            upstream_head: None,
+        });
+    };
+    // Sessions d and e edit no reported path and watch nothing.
+    let woken = |active: &BTreeMap<SessionId, WorkingSet>, built: Option<(&str, &str)>| {
+        let mut store = Store::default();
+        store
+            .webhook("ci", set("landed", None), built, &context(1, active))
+            .unwrap();
+        (store.events("d"), store.events("e"))
+    };
+    let built = Some(("fix-login", head.as_str()));
+    let mut active = active();
+    on(&mut active, "d", &head);
+    assert_eq!(woken(&active, built), (vec![(11, Kind::Changed)], vec![]));
+    // Without the sender's branch and commit nobody is told unasked.
+    assert_eq!(woken(&active, None), (vec![], vec![]));
+    // Another branch, or a commit the session is not at, is not its work.
+    assert_eq!(
+        woken(&active, Some(("other", head.as_str()))),
+        (vec![], vec![])
+    );
+    let moved = "cd34".repeat(10);
+    assert_eq!(
+        woken(&active, Some(("fix-login", moved.as_str()))),
+        (vec![], vec![])
+    );
+    // Two sessions on one branch cannot name a single owner.
+    on(&mut active, "e", &head);
+    assert_eq!(woken(&active, built), (vec![], vec![]));
 }

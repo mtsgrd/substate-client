@@ -4,7 +4,7 @@ mod git;
 mod watch;
 
 pub use fingerprints::{Fingerprints, HunkFingerprint};
-pub use git::{SetupIssue, repository_name, setup_issue};
+pub use git::{SetupIssue, default_branch, repository_name, setup_issue};
 use std::io;
 use substate_protocol::{ReportId, WorkingSet};
 pub use watch::GitObserver;

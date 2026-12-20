@@ -2,6 +2,7 @@
 //! Index object IDs check local cleanliness. Only commit IDs enter a report.
 mod graph;
 mod picks;
+pub(super) use picks::Landing;
 
 use super::{Files, git, utf8};
 use std::collections::{BTreeMap, BTreeSet};

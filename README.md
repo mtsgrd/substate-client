@@ -31,8 +31,8 @@ Run `substate daemon stop` before switching from local mode. This clears
 local sessions and in-memory state. Then run `substate login`.
 
 Approve the matching code at [Substate](https://substate.dev/app).
-Then run `substate start --session login` and `substate wait --session login`.
-Keep the terminal open and repeat the wait after each alert.
+Then run `substate start --session login` and `substate watch --session login`.
+Keep the terminal open and repeat the watch after each alert.
 Try a [second worktree](INSTALL.md#first-two-worktrees) to see an overlap.
 To add another repository, run `substate login` there and confirm a match
 or create a new repository in the browser. Linked worktrees share one pairing. [Review the installer](install.sh) or choose a

@@ -60,6 +60,7 @@ fn landing_replaces_only_the_corresponding_resume() {
         ..notice(Kind::Landed, true)
     };
     let mut batch = Batch {
+        routes: vec![],
         keys: vec![],
         position: 15,
         notices: vec![landed],
@@ -97,6 +98,7 @@ fn landing_replaces_only_the_corresponding_resume() {
 #[test]
 fn notes_never_wake_and_follow_both_kinds_of_actionable_advice() {
     let mut batch = Batch {
+        routes: vec![],
         keys: vec![],
         position: 17,
         notices: vec![notice(Kind::Passed, false), notice(Kind::Green, false)],
@@ -132,6 +134,7 @@ fn hostile_data_and_replay_stay_within_the_wake_budget() {
     warning.path = hostile;
     warning.lines = landed.lines;
     let mut batch = Batch {
+        routes: vec![],
         keys: vec![],
         notices: vec![landed.clone()],
         signals: (0..7)
@@ -265,6 +268,7 @@ fn lease_wakes_retain_key_changes_and_other_advice() {
         position: 99,
     };
     let batch = Batch {
+        routes: vec![],
         position: 100,
         keys: vec![
             event(Kind::Lost),
@@ -399,6 +403,7 @@ fn one_instruction_per_file_keeps_exact_ranges_and_distinct_actions() {
         },
     ];
     let batch = Batch {
+        routes: vec![],
         position: 11,
         keys: vec![],
         notices: vec![],
@@ -409,4 +414,55 @@ fn one_instruction_per_file_keeps_exact_ranges_and_distinct_actions() {
     assert!(text.contains("src/lib.rs lines 3–5, 9–12."));
     assert!(text.contains("lines 20–21 first"));
     assert_eq!(shown, batch);
+}
+
+#[test]
+fn integration_note_only_rides_along_on_an_independent_wake() {
+    use substate_protocol::routing::{Decision, Notice as Routed};
+    let mut batch = Batch {
+        position: 6,
+        keys: vec![],
+        signals: vec![],
+        notices: vec![],
+        routes: vec![Routed {
+            position: 5,
+            source: "sentry".into(),
+            key: "alert/sentry/19/42".into(),
+            reason: Decision::Touching,
+        }],
+    };
+    assert!(wake(batch.clone(), false).is_none());
+    batch.routes.push(Routed {
+        position: 6,
+        source: "sentry".into(),
+        key: "alert/sentry/19/43".into(),
+        reason: Decision::Asked,
+    });
+    let (text, display) = wake(batch, false).unwrap();
+    assert!(text.contains("Touching"));
+    assert!(text.contains("Asked"));
+    assert!(text.contains("alert/sentry/19/43"));
+    assert_eq!(display.routes[0].reason, Decision::Asked);
+}
+
+#[test]
+fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
+    use substate_client::output::{hints, wake_with};
+    let batch = Batch {
+        routes: vec![],
+        keys: vec![],
+        signals: vec![],
+        position: 15,
+        notices: vec![notice(Kind::Failed, true)],
+    };
+    let (text, shown) = wake_with(batch.clone(), true, &|event, values| {
+        assert_eq!(event.id, "ci-failed");
+        hints::expand("Inspect {{branch}} at {{commit}}.", values).ok()
+    })
+    .unwrap();
+    assert!(text.starts_with("Replaying an unconfirmed wake.\nChecks failed for abcdef1 on main."));
+    assert!(text.contains("Repository hint: Inspect main at abcdef123456."));
+    assert_eq!(shown.position, 15);
+    let fallback = wake_with(batch.clone(), false, &|_, _| Some("x".repeat(240))).unwrap();
+    assert_eq!(fallback.0, wake(batch, false).unwrap().0);
 }

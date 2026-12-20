@@ -1,6 +1,6 @@
 //! Local writes and observers run on the daemon thread. Coalesce their
 //! invalidations until the next delivery pass, with no background reader.
-use super::Connection;
+use super::{Connection, Peer};
 use substate_coordination::Memory;
 use substate_protocol::{
     Batch, Registration, Service, WorkingSet,
@@ -11,11 +11,20 @@ use substate_protocol::{
 pub(super) struct Local {
     memory: Memory,
     changed: bool,
+    status_changed: bool,
 }
 
 impl Connection for Local {
     fn pairing_denied(&self) -> bool {
         false
+    }
+
+    fn notify_viewers(&mut self, peers: &[Peer]) {
+        if std::mem::take(&mut self.status_changed) {
+            for peer in peers.iter().filter(|p| p.viewer.is_some()) {
+                peer.notify();
+            }
+        }
     }
 
     fn take_changes(&mut self) -> bool {
@@ -37,7 +46,9 @@ impl Service for Local {
             op,
             Operation::State { .. } | Operation::Get { .. } | Operation::Subscribe { .. }
         );
+        let setting = matches!(op, Operation::Set { .. });
         let result = self.memory.keys(actor, op)?;
+        self.status_changed |= setting;
         self.changed |= write;
         Ok(result)
     }

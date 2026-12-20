@@ -11,6 +11,7 @@ mod scripts;
 mod sources;
 mod suggest;
 
+pub(super) use scan::git_bounded;
 use scan::scan;
 use serde::Serialize;
 use std::io::{self, Write};

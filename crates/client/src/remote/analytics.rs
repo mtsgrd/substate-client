@@ -1,4 +1,5 @@
-//! Hosted command completions under a random install value, completely
+//! Hosted command completions under the account's counting value, or a
+//! random install value until the service has given one. Completely
 //! separate from Trace.
 use super::{HOSTED, Remote, Transport};
 use std::ffi::OsString;
@@ -10,7 +11,7 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use substate_protocol::analytics::{Completion, PATH};
+use substate_protocol::analytics::{ACCOUNT, Account, Completion, Lookup, PATH};
 
 pub(super) fn analytics_enabled() -> bool {
     enabled(|key| std::env::var_os(key))
@@ -46,29 +47,65 @@ impl Transport {
 
 const SOCKET: &str = "usage.sock";
 pub(super) const INSTALL: &str = "analytics-id";
+/// The value the service gave for the account this home is paired with.
+pub(super) const KEPT_ACCOUNT: &str = "analytics-account";
 
-/// The private home's random value, made the first time a count is sent
-/// and read back after that. It names no account, machine or repository.
-/// Removing the file starts a new one. None when it cannot be kept, so the
-/// count goes without one.
-pub(super) fn install(home: &Path) -> Option<[u8; 16]> {
-    let path = home.join(INSTALL);
-    let read = || fs::read(&path).ok()?.try_into().ok();
-    if let Some(kept) = read() {
-        return Some(kept);
-    }
-    let mut made = [0; 16];
-    getrandom04::fill(&mut made).ok()?;
+fn kept(path: &Path) -> Option<[u8; 16]> {
+    fs::read(path).ok()?.try_into().ok()
+}
+
+fn keep(path: &Path, value: [u8; 16]) -> Option<[u8; 16]> {
     // Another invocation may make it first: whichever file exists wins.
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
     {
-        Ok(mut file) => file.write_all(&made).ok().map(|()| made),
-        Err(_) => read(),
+        Ok(mut file) => file.write_all(&value).ok().map(|()| value),
+        Err(_) => kept(path),
     }
+}
+
+/// What this home counts under: its account's value once fetched, so a
+/// person's installs and browsers are one, else the install's own.
+pub(super) fn identity(home: &Path) -> Option<[u8; 16]> {
+    kept(&home.join(KEPT_ACCOUNT)).or_else(|| install(home))
+}
+
+/// A login pairs the home with what may be another account.
+pub(super) fn forget_account(home: &Path) {
+    let _ = fs::remove_file(home.join(KEPT_ACCOUNT));
+}
+
+impl Remote {
+    /// Ask once for the paired account's value and keep it. None from a
+    /// service that has none to give, as for an operator's machine.
+    pub(super) fn adopt_account(&self, home: &Path) -> Option<[u8; 16]> {
+        let path = home.join(KEPT_ACCOUNT);
+        if path.symlink_metadata().is_ok() {
+            return kept(&path);
+        }
+        if self.transport.origin != HOSTED {
+            return None;
+        }
+        let Account { value } = self.post(ACCOUNT, &Lookup {}).ok()?;
+        keep(&path, value)
+    }
+}
+
+/// The private home's random value, made the first time a count is sent
+/// and read back after that. It names no account, machine or repository.
+/// Removing the file starts a new one. None when it cannot be kept, so the
+/// count goes without one.
+fn install(home: &Path) -> Option<[u8; 16]> {
+    let path = home.join(INSTALL);
+    if let Some(kept) = kept(&path) {
+        return Some(kept);
+    }
+    let mut made = [0; 16];
+    getrandom04::fill(&mut made).ok()?;
+    keep(&path, made)
 }
 
 /// The invoking shell owns the opt-out. Never connect to the command
@@ -79,7 +116,7 @@ pub fn record_usage(home: &Path, mut event: Completion) {
         && let Ok(socket) = UnixDatagram::unbound()
         && socket.set_nonblocking(true).is_ok()
         && let Ok(bytes) = {
-            event.install = install(home);
+            event.install = identity(home);
             serde_json::to_vec(&event)
         }
     {
@@ -105,15 +142,24 @@ impl UsageListener {
         }
         let socket = UnixDatagram::bind(&path).ok()?;
         let listener = Self(path);
-        let transport = remote.transport.clone();
+        let remote = remote.clone();
+        let home = home.to_owned();
         std::thread::Builder::new()
             .spawn(move || {
                 let mut bytes = [0; 256];
+                // Ask for the account's value on the first count, which
+                // only a shell that left analytics on sends, and once only.
+                let mut account = None;
                 while let Ok(n) = socket.recv(&mut bytes) {
                     if n < bytes.len()
-                        && let Ok(event) = serde_json::from_slice(&bytes[..n])
+                        && let Ok(mut event) = serde_json::from_slice::<Completion>(&bytes[..n])
                     {
-                        transport.usage(event);
+                        if let Some(value) =
+                            *account.get_or_insert_with(|| remote.adopt_account(&home))
+                        {
+                            event.install = Some(value);
+                        }
+                        remote.transport.usage(event);
                     }
                 }
             })
@@ -167,6 +213,22 @@ mod tests {
         // A file that is not such a value is never sent or replaced.
         fs::write(&file, b"short").unwrap();
         assert_eq!(install(home.path()), None);
+    }
+
+    #[test]
+    fn a_home_counts_under_its_account_until_another_login() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let own = identity(home).unwrap();
+        assert_eq!(Some(own), install(home));
+        let account = home.join(KEPT_ACCOUNT);
+        assert_eq!(keep(&account, [7; 16]), Some([7; 16]));
+        // The first value kept wins, and the install's own stays beside it.
+        assert_eq!(keep(&account, [8; 16]), Some([7; 16]));
+        assert_eq!(identity(home), Some([7; 16]));
+        assert_eq!(install(home), Some(own));
+        forget_account(home);
+        assert_eq!(identity(home), Some(own));
     }
 
     #[test]

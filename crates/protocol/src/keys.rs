@@ -169,7 +169,7 @@ fn within_depth(value: &serde_json::Value, remaining: usize) -> bool {
     }
 }
 
-fn validate_value(value: &serde_json::Value) -> Result<(), &'static str> {
+pub(crate) fn validate_value(value: &serde_json::Value) -> Result<(), &'static str> {
     if value.is_null() {
         return Err("use delete instead of null");
     }

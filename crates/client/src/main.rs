@@ -5,10 +5,13 @@ mod daemon;
 mod discovery;
 mod git_setup;
 mod groups;
+mod hints;
 mod identity;
 mod live;
 mod local_groups;
 mod public;
+mod roles;
+mod routing;
 mod runtime;
 mod skills;
 mod state;
@@ -35,6 +38,19 @@ Substate
   substate start                   Watch this checkout, using its own session
       With no pairing or configured service, work stays in memory on this machine.
       In a paired repository, report tracked paths, ranges and Git metadata.
+  substate coverage [apply|--uncovered] [--json] [--session NAME]
+  substate presence [--json] [--session NAME]
+  substate hints edit [--no-open]   Edit instructions in this checkout
+  substate hints list
+  substate hints show|validate|history role/NAME|event/NAME
+  substate role templates|list
+  substate role create NAME --from TEMPLATE
+  substate role show|validate|remove NAME
+  substate role join|leave|members|claim|watch NAME --session SESSION
+  substate role renew|complete|release NAME TOKEN --session SESSION
+  substate routing watch|unwatch|mute|unmute SOURCE PATTERN --session NAME
+  substate routing list --session NAME
+  substate why SOURCE KEY --session NAME
   substate discover [--json]       Inspect Actions jobs and package scripts at HEAD
   substate discover --propose [--json]   Suggest status reports from committed publishers
   substate discover --review [--json]    Validate the plan JSON on stdin against HEAD
@@ -53,7 +69,7 @@ Substate
   substate discover --downstream ID [--json]
       Trace dependencies or dependents using a node ID from discover --json.
   substate read                    Show pending advice for this checkout
-  substate wait                    Wait for advice or a regular wake
+  substate watch                   Watch for advice or a regular wake
   substate end                     Retire this checkout’s default session
   substate login                   Pair this Git worktree with your personal workspace
   substate login --local PORT --cert FILE
@@ -88,8 +104,8 @@ Substate
       A title is optional. Your local session name stays on this machine.
       Repeat start to edit labels. Omit a flag to keep its value or pass \"\" to
       clear it. An empty repository name also disables automatic naming.
-  substate wait [KEY ...] --session NAME
-      Wait for a status change or a regular wake.
+  substate watch [KEY ...] --session NAME
+      Watch for a status change or a regular wake. Exits after one.
   substate peek --session NAME     Print its position without consuming the wake
   substate read --session NAME     Print pending wakes now, or exit silently
   substate read KEY --session NAME --json
@@ -102,7 +118,8 @@ Substate
       Read checks for one exact revision. With --watch print the initial
       snapshot and changes as JSON Lines. Requires a configured workspace.
   substate watch KEY --session NAME --json
-      Follow one status or app/ value in a registered worktree. Print the current
+      With --json, follow one status or app/ value without changing what the
+      session watches. Print the current
       value (null if absent) and newer versions as JSON Lines. Reads poll
       independently of advice. Intermediate versions can be skipped.
   substate watch-file RELPATH [--session NAME] --json
@@ -113,7 +130,7 @@ Substate
       GitHub reports branch/BRANCH/health and push/SHA when available.
   substate set KEY STATUS [--commit ID] [--if-version N] [--detail TEXT]
       [--link URL] [--paths PATH,...] [--session NAME]
-      Create or update a named status other sessions can wait for.
+      Create or update a named status other sessions can watch.
       Use running, ready, failed or a custom value. Supply a hexadecimal
       commit ID or omit it to clear the association. GitHub checks are read-only.
   substate create-resource NAME [--slots N] [--detail TEXT] --session NAME
@@ -129,7 +146,7 @@ Substate
   substate public mute HANDLE|report HANDLE --session NAME
       Preview sharing for this registered worktree before joining. Public
       matches are advisory. Watch them separately from private wakes.
-  substate end --session NAME      Retire the registration and cancel its wait
+  substate end --session NAME      Retire the registration and cancel its watch
   substate fixture advance         Observe the next edit in the shared fixture
   substate codex watch|receive|dismiss --session NAME
   substate daemon status|stop|restart|diagnostics
@@ -148,14 +165,14 @@ At login, confirm the repository in the browser or create one. A short
 name from the remote may be suggested. Linked worktrees share a pairing.
 
 Hosted login, start and end send the command name, success or failure and
-a random install ID to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0
+an ID that names no account to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0
 to opt out.
 Local diagnostics stay on this computer.
 
 For a scripted run, set SUBSTATE_FIXTURE=login and point SUBSTATE_HOME
 to a new private absolute directory.
 Start login, billing and expiry, then run fixture advance three times.
-Wait once each for login and expiry. Advance again and wait for expiry
+Watch once each for login and expiry. Advance again and watch for expiry
 to see the clearance. No Git checkout or external service is used.";
 
 // Private socket commands. Registration and advice stay in the shared types.
@@ -174,6 +191,12 @@ enum Action {
 
 #[derive(Serialize, Deserialize)]
 enum Request {
+    Observe {
+        graph: bool,
+        id: SessionId,
+        guard: SessionId,
+        checkout: (PathBuf, substate_protocol::RepositoryId),
+    },
     LocalStatus {
         id: SessionId,
         guard: SessionId,
@@ -407,6 +430,10 @@ fn run(args: &[&str]) -> io::Result<()> {
     let request = match args {
         [] | ["-h" | "--help"] => return writeln!(io::stdout(), "{HELP}"),
         ["--version"] => return writeln!(io::stdout(), "substate {}", env!("CARGO_PKG_VERSION")),
+        ["coverage" | "presence", ..] => return roles::coverage(args),
+        ["hints", words @ ..] => return hints::run(words),
+        ["role", words @ ..] => return roles::run(words),
+        ["routing" | "why", ..] => return routing::run(args),
         ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
         ["--update-protocol"] => return writeln!(io::stdout(), "{}", update::PROTOCOL),
@@ -433,7 +460,9 @@ fn run(args: &[&str]) -> io::Result<()> {
                 "usage: substate write|delete app/KEY [--if-version N] --session NAME --json",
             ));
         }
-        ["watch" | "watch-file" | "checks", ..] => return watch_command(args),
+        ["watch-file" | "checks", ..] => return watch_command(args),
+        // With --json a watch only reads. Without it, it is the session's listener.
+        ["watch", ..] if args.contains(&"--json") => return watch_command(args),
         ["public", words @ .., "--session", name] => return public::run(words, name),
         ["--serve-local"] => {
             rustix::process::setsid()?;
@@ -445,7 +474,7 @@ fn run(args: &[&str]) -> io::Result<()> {
             rustix::process::setsid()?;
             return daemon::run(Home::base()?);
         }
-        ["start" | "set", ..] | ["read" | "wait" | "end"] | [.., "--session", _] => {
+        ["start" | "set", ..] | ["read" | "watch" | "end"] | [.., "--session", _] => {
             let (action, id) = args::session(args)?;
             let fixture = fixture_mode()?;
             if fixture {
@@ -471,7 +500,7 @@ fn run(args: &[&str]) -> io::Result<()> {
 fn send_request(args: &[&str], request: Request) -> io::Result<()> {
     let bare = args == ["start"];
     let home = Home::select(bare)?;
-    let checkout_command = matches!(args, ["read" | "wait" | "end"])
+    let checkout_command = matches!(args, ["read" | "watch" | "end"])
         || matches!(args, ["set", ..]) && !args.contains(&"--session");
     if checkout_command && !home.is_embedded() && !substate_client::remote::configured(home.path())?
     {
@@ -547,7 +576,7 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "Use substate read for advice, substate wait to listen, or substate end to finish."
+        "Use substate read for advice, substate watch to listen, or substate end to finish."
     )?;
     if let Ok(dir) = std::env::current_dir()
         && let Ok((root, _)) = git_setup::discover(&dir)

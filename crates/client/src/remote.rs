@@ -5,8 +5,10 @@ pub use analytics::{UsageListener, record_usage};
 mod events;
 mod groups;
 mod login;
+mod snapshots;
 pub use events::EventStream;
 pub use login::pair;
+pub use snapshots::Update;
 
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -131,10 +133,18 @@ impl Transport {
             // A 403 can be scoped to one operation. Only a rejected paired
             // credential stops observation across linked worktrees.
             ureq::Error::StatusCode(401)
-                if matches!(endpoint, pairing::EXCHANGE | pairing::STREAM) =>
+                if matches!(
+                    endpoint,
+                    pairing::EXCHANGE | pairing::STREAM | pairing::SNAPSHOTS
+                ) =>
             {
                 self.denied.store(true, Ordering::Relaxed);
                 PAIRING_DENIED
+            }
+            ureq::Error::StatusCode(404 | 405 | 501)
+                if matches!(endpoint, pairing::SNAPSHOTS | wire::SNAPSHOTS) =>
+            {
+                "stream_unsupported"
             }
             ureq::Error::StatusCode(429) => "too many requests. Try again later",
             ureq::Error::StatusCode(403) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
@@ -191,9 +201,11 @@ impl Transport {
             endpoint,
             public::ENDPOINT
                 | pairing::START
+                | substate_protocol::analytics::ACCOUNT
                 | pairing::POLL
                 | pairing::EXCHANGE
                 | pairing::STREAM
+                | pairing::SNAPSHOTS
                 | GROUPS_PAIRED
         ) {
             request = request.header("X-Substate", "1");
@@ -203,7 +215,14 @@ impl Transport {
             // A silent socket misses several server keepalives before retry.
             let setup = Some(Duration::from_secs(3));
             request = request
-                .header("Accept", "text/event-stream")
+                .header(
+                    "Accept",
+                    if matches!(endpoint, pairing::SNAPSHOTS | wire::SNAPSHOTS) {
+                        wire::NDJSON
+                    } else {
+                        "text/event-stream"
+                    },
+                )
                 .config()
                 .timeout_global(None)
                 .timeout_resolve(setup)
@@ -357,6 +376,18 @@ impl Remote {
         Ok(response)
     }
 
+    pub fn routing(
+        &self,
+        id: &SessionId,
+        operation: substate_protocol::routing::Operation,
+    ) -> Result<substate_protocol::routing::Preferences, &'static str> {
+        operation.validate()?;
+        match self.exchange(id, Request::Routing { operation })? {
+            Response::Routing { preferences } => Ok(preferences),
+            _ => Err("invalid routing response"),
+        }
+    }
+
     /// A check result can only describe the exact commit requested.
     pub fn check_snapshot(
         &self,
@@ -370,6 +401,13 @@ impl Remote {
         let Response::Checks { snapshot } = self.exchange(id, request)? else {
             return Err("invalid checks response");
         };
+        Self::validate_checks(commit, snapshot)
+    }
+
+    fn validate_checks(
+        commit: &str,
+        snapshot: checks::Snapshot,
+    ) -> Result<checks::Snapshot, &'static str> {
         let expected = checks::Snapshot::new(commit, snapshot.position, snapshot.checks)?;
         if snapshot.commit != commit || expected.status != snapshot.status {
             return Err("invalid checks response");
@@ -403,10 +441,17 @@ impl Remote {
             _ => return Err("expected an exact key"),
         };
         operation.validate()?;
-        let mut records = self.key_request(id, operation.clone())?;
+        Self::validate_status(key, reading, self.key_request(id, operation.clone())?)
+    }
+
+    fn validate_status(
+        key: &str,
+        reading: bool,
+        mut records: Vec<keys::Record>,
+    ) -> Result<Option<keys::Record>, &'static str> {
         match records.as_slice() {
             [] if reading => Ok(None),
-            [record] if &record.key == key && record.version > 0 => Ok(records.pop()),
+            [record] if record.key == key && record.version > 0 => Ok(records.pop()),
             _ => Err("invalid status response"),
         }
     }

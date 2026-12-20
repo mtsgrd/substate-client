@@ -24,7 +24,7 @@ pub(super) fn unique_id() -> Result<String, &'static str> {
 #[derive(Serialize, Deserialize)]
 pub struct Binding {
     pub actor: Registration,
-    root: PathBuf,
+    pub(super) root: PathBuf,
     ending: Option<ReportId>,
     #[serde(default)]
     labels: Labels,
@@ -347,6 +347,12 @@ impl Live {
         let work = tree.last.as_ref()?;
         (tree.failure.is_none() && binding.run.published.as_ref() == Some(binding.report_id(work)))
             .then_some((binding, work))
+    }
+
+    pub fn changed(&self, root: &Path) -> bool {
+        self.trees
+            .get(root)
+            .is_some_and(|tree| tree.changed || tree.gap)
     }
 
     pub fn file_view(

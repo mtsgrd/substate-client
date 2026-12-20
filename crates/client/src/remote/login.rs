@@ -28,8 +28,12 @@ fn fresh(home: &Path) -> Result<(), &'static str> {
         {
             continue;
         }
-        // The install value outlives a failed or repeated login: it is no credential.
-        if name != "daemon.lock" && name != "startup.lock" && name != super::analytics::INSTALL {
+        // The counting values outlive a failed or repeated login: neither is a credential.
+        if name != "daemon.lock"
+            && name != "startup.lock"
+            && name != super::analytics::INSTALL
+            && name != super::analytics::KEPT_ACCOUNT
+        {
             return Err(HOME);
         }
     }
@@ -125,12 +129,18 @@ pub fn pair(
         choose_repository: true,
         repository_name: substate_observation::repository_name(root),
     };
+    super::analytics::forget_account(home);
     let result = finish(home, repository, endpoint, &transport, &request, out);
     if super::analytics::analytics_enabled() {
+        if result.is_ok()
+            && let Ok(remote) = super::Remote::open(home)
+        {
+            remote.adopt_account(home);
+        }
         transport.usage(substate_protocol::analytics::Completion {
             command: substate_protocol::analytics::Command::Login,
             success: result.is_ok(),
-            install: super::analytics::install(home),
+            install: super::analytics::identity(home),
         });
     }
     result

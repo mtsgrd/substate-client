@@ -249,24 +249,28 @@ applies to each invocation without restarting the daemon. The CLI also
 honours `DO_NOT_TRACK`.
 
 - Hosted `login`, `start` and `end` report the command, whether it
-  succeeded and a random install ID. `read` and `wait` are not reported.
-  The CLI makes the ID once and keeps it in the private home as
-  `analytics-id`, so counts from one install can be told from another's.
-  It names no account, machine or repository, and the service forwards
-  only a digest of it. Delete the file to start a new one. Clients
-  before this change sent a new random ID with each event. Local services,
+  succeeded and an ID. `read` and `watch` are not reported. A machine
+  paired with a personal account asks the service once for a value derived
+  one way from that account and keeps it in the private home as
+  `analytics-account`, so a person's installs and browsers count as one.
+  Until then the ID is a random one the CLI makes once and keeps as
+  `analytics-id`. Neither names an account, machine or repository, and
+  the service forwards only a digest. Delete `analytics-id` to start a
+  new random one. A new login replaces `analytics-account`. Clients
+  before this change sent a random ID only. Local services,
   offline commands, fixtures and diagnostic reports never send analytics.
 - On substate.dev, use the **Website analytics** switch under **Questions**
   or **Personal → Setup**. Turning it off saves the preference for this
-  browser and removes its random ID. Do Not Track and Global Privacy
+  browser and removes its ID. Do Not Track and Global Privacy
   Control also disable collection. Clearing site data removes the preference.
 - Website counts cover landing and dashboard loads, sign-in clicks and
   device approvals. A random ID kept in the browser's storage for
-  substate.dev links its tabs and visits, so one browser counts once. It
-  names no account, and clearing site data removes it. Website and CLI
-  actions have no shared identifier.
+  substate.dev links its tabs and visits, so one browser counts once.
+  After a sign-in, pages loaded in that browser use the account's derived
+  value instead, the same one the CLI sends, and keep it after sign-out.
+  Neither names an account, and clearing site data removes it.
 
-The service forwards only these events. Analytics exclude account details,
+The service forwards only these events. Analytics exclude account names and IDs,
 repository names, paths, command arguments, error text, codes, URLs, source,
 prompts and diagnostics. There is no session replay.
 
@@ -375,8 +379,8 @@ history, fresh edits and independent commits with identical bytes can still warn
 
 ## Supported tools
 
-- **Terminal and agent shells** can run `substate wait --session login` and reissue it after each wake. Use `read` for a nonblocking check.
-- **Claude Code** can run the same wait as a background Bash task in its registered checkout.
+- **Terminal and agent shells** can run `substate watch --session login` and reissue it after each wake. Use `read` for a nonblocking check.
+- **Claude Code** can run the same watch as a background Bash task in its registered checkout.
 - **Codex Desktop** can run one background listener per session. See the steps below.
 - **GitHub App** access is optional for branch health and check results. Signing in with GitHub alone does not grant repository access.
 

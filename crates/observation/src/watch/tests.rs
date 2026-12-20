@@ -12,6 +12,7 @@ use worktrees::{FILE, ORIGINAL, Repo, git};
 
 mod bases;
 mod labels;
+mod landed;
 mod origins;
 #[cfg(unix)]
 mod setup;

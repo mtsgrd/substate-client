@@ -37,6 +37,7 @@ impl TestService {
         *self.pending.lock().unwrap() = Some((
             id.clone(),
             Batch {
+                routes: vec![],
                 position,
                 keys: vec![keys::Notice {
                     position,
@@ -280,6 +281,7 @@ fn exercise_overlap(
     *service.pending.lock().unwrap() = Some((
         actor.clone(),
         Batch {
+            routes: vec![],
             keys: vec![],
             notices: vec![],
             position: 2,
@@ -599,6 +601,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         lines: None,
     };
     let mut batch = Batch {
+        routes: vec![],
         keys: vec![],
         position: 2,
         signals: vec![],
@@ -846,13 +849,14 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
     seed_deployment(&service, key);
     verify_custom_listing(&service, key, &run);
     thread::scope(|scope| {
-        let waiter = scope.spawn(|| run(&["wait", key, "test/build"]));
+        let waiter = scope.spawn(|| run(&["watch", key, "test/build"]));
         wait_for_call(&service, |op| {
             matches!(op, keys::Operation::Subscribe { .. })
         });
         *service.pending.lock().unwrap() = Some((
             actor.clone(),
             Batch {
+                routes: vec![],
                 keys: vec![keys::Notice {
                     position: 8,
                     kind: keys::Kind::Changed,
@@ -1259,6 +1263,7 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
         *service.pending.lock().unwrap() = Some((
             actor,
             Batch {
+                routes: vec![],
                 position: 11,
                 keys: vec![keys::Notice {
                     position: 11,

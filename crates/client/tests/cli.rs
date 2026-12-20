@@ -192,7 +192,7 @@ fn refuses_permissive_or_symlinked_home_and_preserves_a_non_socket() {
 #[test]
 fn observation_outlives_the_wait_and_a_second_session_sees_the_edit() {
     let run = Run::new();
-    let login = run.start(&["wait", "--session", "login"]);
+    let login = run.start(&["watch", "--session", "login"]);
     run.until("active=1 waits=1");
     run.cli(&ADVANCE);
     for id in ["billing", "expiry"] {
@@ -201,10 +201,10 @@ fn observation_outlives_the_wait_and_a_second_session_sees_the_edit() {
     }
     assert!(success(finish(login)).contains("Continue"));
     assert!(
-        run.cli(&["wait", "--session", "expiry"])
+        run.cli(&["watch", "--session", "expiry"])
             .contains("precedence")
     );
-    let expiry = run.start(&["wait", "--session", "expiry"]);
+    let expiry = run.start(&["watch", "--session", "expiry"]);
     run.until("active=3 waits=1");
     run.cli(&ADVANCE);
     let output = success(finish(expiry));
@@ -227,10 +227,10 @@ fn observation_outlives_the_wait_and_a_second_session_sees_the_edit() {
 #[test]
 fn cancelled_wait_keeps_observation_until_explicit_end() {
     let run = Run::new();
-    let mut child = run.start(&["wait", "--session", "login"]);
+    let mut child = run.start(&["watch", "--session", "login"]);
     run.until("waits=1");
     assert!(
-        !finish(run.start(&["wait", "--session", "login"]))
+        !finish(run.start(&["watch", "--session", "login"]))
             .status
             .success()
     );
@@ -238,7 +238,7 @@ fn cancelled_wait_keeps_observation_until_explicit_end() {
     child.wait().unwrap();
     run.until("active=1 waits=0");
     run.cli(&ADVANCE);
-    let wait = run.start(&["wait", "--session", "login"]);
+    let wait = run.start(&["watch", "--session", "login"]);
     run.until("waits=1");
     run.cli(&["end", "--session", "login"]);
     assert!(!finish(wait).status.success());
@@ -253,7 +253,7 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     run.until("running");
     run.collision();
     assert!(
-        run.cli(&["wait", "--session", "login"])
+        run.cli(&["watch", "--session", "login"])
             .contains("Continue")
     );
     let (reader, writer) = UnixStream::pair().unwrap();
@@ -269,15 +269,15 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     daemon.wait().unwrap();
     assert!(run.home.join("daemon.sock").exists());
 
-    let replay = run.cli(&["wait", "--session", "expiry"]);
+    let replay = run.cli(&["watch", "--session", "expiry"]);
     assert!(replay.contains("Replaying") && replay.contains("precedence"));
     assert!(run.diagnostics().contains(&Event::Recovered));
     run.cli(&ADVANCE);
     run.cli(&["daemon", "restart"]);
-    let resume = run.cli(&["wait", "--session", "expiry"]);
+    let resume = run.cli(&["watch", "--session", "expiry"]);
     assert!(resume.contains("resume"));
     assert_eq!(resume.lines().count(), 1);
-    let login = run.start(&["wait", "--session", "login"]);
+    let login = run.start(&["watch", "--session", "login"]);
     run.until("waits=1");
     run.cli(&["daemon", "stop"]);
     assert!(!finish(login).status.success());
@@ -289,7 +289,7 @@ fn wait_cancels_when_its_caller_exits() {
     let mut caller = Command::new("sh")
         .args([
             "-c",
-            r#""$1" wait --session login & read -r line"#,
+            r#""$1" watch --session login & read -r line"#,
             "caller",
         ])
         .arg(cli_path())
@@ -431,7 +431,7 @@ fn terminal_wait_and_codex_watch_share_a_collision_and_rearm() {
     let run = Run::new();
     run.cli(&["start", "--session", "expiry"]);
     let tool = codex(&run);
-    let terminal = run.start(&["wait", "--session", "login"]);
+    let terminal = run.start(&["watch", "--session", "login"]);
     let watch = tool("watch").spawn().unwrap();
     run.until("active=2 waits=2");
     run.collision();
@@ -790,7 +790,12 @@ fn status_watch_requires_one_named_key_and_a_registered_live_session() {
             .contains("watch KEY --session NAME --json")
     );
     for (args, reason) in [
-        (&["watch", "test/login", "--session", "login"][..], "usage:"),
+        // The old verb is refused with the help that names the new one.
+        (
+            &["wait", "test/login", "--session", "login"][..],
+            "substate watch [KEY ...] --session NAME",
+        ),
+        (&["watch", "--json", "--session", "login"], "usage:"),
         (
             &["watch", "test/*", "--session", "login", "--json"],
             "invalid key",

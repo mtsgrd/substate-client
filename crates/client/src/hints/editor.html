@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Substate · Agent hints</title>
+<link rel="stylesheet" href="/editor.css">
+<script defer src="/editor.js"></script>
+<body>
+<header>
+<div class="brand">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="32" height="32" fill="#1855ed">
+  <rect width="16" height="16" rx="3.5"/>
+  <rect x="3" y="3" width="10" height="4" rx="2" fill="white"/>
+  <rect x="3" y="9" width="10" height="4" rx="2" fill="white" opacity=".64"/>
+  <circle cx="11" cy="5" r="1"/>
+  <circle cx="5" cy="11" r="1"/></svg>
+ Substate</div>
+<span class="slash">/</span>
+<strong id="repo"></strong>
+<span class="crumb muted">/ &nbsp; Repository settings</span>
+<div class="grow"></div>
+<span class="badge demo">Local checkout</span></header>
+<main class="shell">
+<div class="intro space">
+<div>
+<h1>Agent hints</h1>
+<p class="muted">Choose what agents are told when they wake up in this repository.</p></div>
+<span class="badge demo" id="branch">Git</span></div>
+<p role="status" id="notice"></p>
+<div class="grid">
+<aside id="menu"></aside>
+<article id="main">
+<div class="space">
+<h2 id="title"></h2>
+<span id="kind" class="badge"></span></div>
+<div id="path" class="mono path"></div>
+<div class="tabs" id="tabs"></div>
+<div id="panel"></div></article>
+<section class="preview" id="preview">
+<div class="space">
+<div class="eyebrow">Wake preview</div>
+<select id="example" aria-label="Sample event"></select></div>
+<div class="sheet">
+<div class="event">
+<div class="space">
+<span class="badge" id="tag"></span>
+<span class="live" id="live">Sample</span></div>
+<h3 id="subject"></h3>
+<div id="facts" class="mono"></div></div>
+<div class="body">
+<div class="eyebrow">Instructions</div>
+<p id="output"></p></div>
+<details class="system">
+<summary id="syslabel">Assignment controls</summary>
+<p id="system"></p></details></div>
+<div class="hint">Sample data only. Hints change guidance. They cannot grant permissions or change who receives a wake.</div></section></div>
+<div class="footer space">
+<small>Changes are saved in this worktree. Review and commit them with Git to share with others.</small>
+<button id="reload">Reload from disk</button></div></main>
+<dialog id="modal"></dialog></body></html>

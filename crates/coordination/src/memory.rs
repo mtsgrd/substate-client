@@ -75,13 +75,16 @@ pub fn batch(
     signals: Vec<Signal>,
     notices: Vec<github::Notice>,
     keys: Vec<keys::Notice>,
+    routes: Vec<substate_protocol::routing::Notice>,
 ) -> Option<Batch> {
     let mut signals = substate_protocol::delivery::coalesce(signals);
     signals.sort_by_key(|s| s.advice == Advice::Note);
     (!keys.is_empty()
+        || routes.iter().any(|route| route.reason.wakes())
         || notices.iter().any(|notice| notice.wake)
         || signals.first().is_some_and(|s| s.advice != Advice::Note))
     .then_some(Batch {
+        routes,
         position,
         signals,
         notices,
@@ -168,7 +171,7 @@ impl Service for Memory {
             .cloned()
             .collect();
         let keys = stream.keys.notices(&actor.session, after);
-        Ok(batch(stream.position, signals, vec![], keys))
+        Ok(batch(stream.position, signals, vec![], keys, vec![]))
     }
 }
 

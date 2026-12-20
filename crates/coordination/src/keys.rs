@@ -191,6 +191,13 @@ impl Store {
             .collect()
     }
 
+    pub fn statuses(&self) -> impl Iterator<Item = Record> {
+        self.entries
+            .iter()
+            .filter(|(k, _)| !k.starts_with("lease/"))
+            .map(|(k, e)| e.record(k, None))
+    }
+
     pub fn restore_app_record(&mut self, record: Record) {
         self.values.insert(record.key.clone(), record);
     }
@@ -323,14 +330,26 @@ impl Store {
         }
     }
 
+    /// `built` is the branch and commit the sender says its result came from.
+    /// The one session there hears the result without watching the key.
     pub fn webhook(
         &mut self,
         source: &str,
         op: Operation,
+        built: Option<(&str, &str)>,
         ctx: &Context<'_>,
     ) -> Result<Vec<Record>, &'static str> {
         op.validate()?;
-        self.set(ctx.source(Writer::Webhook, source), op, ctx)
+        let owner = built
+            .and_then(|(branch, head)| crate::routing::owner(branch, head, ctx.active))
+            .cloned();
+        let records = self.set(ctx.source(Writer::Webhook, source), op, ctx)?;
+        if let (Some(owner), Some(record)) = (owner, records.first())
+            && let Some(entry) = self.entries.get_mut(&record.key)
+        {
+            entry.changed.insert(owner);
+        }
+        Ok(records)
     }
 
     fn set(

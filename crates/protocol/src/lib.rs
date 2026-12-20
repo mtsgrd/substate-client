@@ -10,6 +10,9 @@ pub mod groups;
 pub mod keys;
 pub mod pairing;
 pub mod public;
+pub mod roles;
+pub mod routing;
+pub mod state;
 pub mod wire;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -185,6 +188,8 @@ pub struct Signal {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<routing::Notice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<keys::Notice>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<github::Notice>,
@@ -194,6 +199,13 @@ pub struct Batch {
 
 /// Synchronous contract for local adapters. The transport authenticates the actor.
 pub trait Service {
+    fn routing(
+        &mut self,
+        _actor: &Registration,
+        _operation: routing::Operation,
+    ) -> Result<routing::Preferences, &'static str> {
+        Err("routing service unavailable")
+    }
     fn checks(
         &mut self,
         _actor: &Registration,

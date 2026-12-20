@@ -1,11 +1,76 @@
 //! Versioned service exchange, independent of the daemon's local IPC.
 //! A transport binds one authorised registration to each exchange.
 //! The caller cannot select a person, audience or machine in a request.
-use crate::{Batch, Registration, Service, WorkingSet};
+use crate::{Batch, Registration, Service, WorkingSet, routing};
 use serde::{Deserialize, Serialize};
 
 /// Operator-only endpoint. Paired machines use `pairing::STREAM`.
 pub const STREAM: &str = "/v1/stream/events";
+
+pub const SNAPSHOTS: &str = "/v1/stream/snapshots";
+pub const NDJSON: &str = "application/x-ndjson";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Viewer {
+    pub session: crate::SessionId,
+    pub selector: Selector,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selector {
+    Status(String),
+    Statuses(Vec<String>),
+    Checks(String),
+}
+
+impl Selector {
+    pub const MAX_STATUSES: usize = 8;
+
+    /// A graph subscription carries only named keys. It neither uploads
+    /// the graph nor authorises listing the rest of the private stream.
+    pub fn requests(&self) -> Result<Vec<Request>, &'static str> {
+        match self {
+            Self::Status(key) => {
+                crate::keys::readable_key(key)?;
+                let operation = if key.starts_with("app/") {
+                    crate::keys::Operation::Get { key: key.clone() }
+                } else {
+                    crate::keys::Operation::State {
+                        key: Some(key.clone()),
+                    }
+                };
+                Ok(vec![Request::Keys { operation }])
+            }
+            Self::Statuses(keys) => {
+                if !(1..=Self::MAX_STATUSES).contains(&keys.len()) {
+                    return Err("expected a bounded list of statuses");
+                }
+                let mut unique = std::collections::BTreeSet::new();
+                keys.iter()
+                    .map(|key| {
+                        crate::keys::named_key(key)?;
+                        if !unique.insert(key) {
+                            return Err("duplicate status key");
+                        }
+                        Ok(Request::Keys {
+                            operation: crate::keys::Operation::State {
+                                key: Some(key.clone()),
+                            },
+                        })
+                    })
+                    .collect()
+            }
+            Self::Checks(commit) => {
+                crate::checks::validate_commit(commit)?;
+                Ok(vec![Request::Checks {
+                    commit: commit.clone(),
+                }])
+            }
+        }
+    }
+}
 
 /// One machine subscribes to its own registrations on a single SSE stream.
 /// Replace the subscription when membership changes. Events are hints only.
@@ -34,6 +99,7 @@ pub enum Frame<T> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Routing { operation: routing::Operation },
     Checks { commit: String },
     Keys { operation: crate::keys::Operation },
     Repository { operation: crate::github::Operation },
@@ -45,6 +111,7 @@ pub enum Request {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    Routing { preferences: routing::Preferences },
     Checks { snapshot: crate::checks::Snapshot },
     Keys { records: Vec<crate::keys::Record> },
     Repository { records: Vec<crate::github::Record> },
@@ -62,6 +129,15 @@ impl Frame<Request> {
     ) -> Result<Frame<Response>, &'static str> {
         let Self::V1(request) = self;
         let reply = match request {
+            Request::Routing { operation } => {
+                operation.validate()?;
+                if !matches!(authenticated.scope.audience, crate::Audience::Personal(_)) {
+                    return Err("routing requires a personal audience");
+                }
+                Response::Routing {
+                    preferences: service.routing(authenticated, operation)?,
+                }
+            }
             Request::Checks { commit } => {
                 crate::checks::validate_commit(&commit)?;
                 if !matches!(authenticated.scope.audience, crate::Audience::Personal(_)) {
@@ -98,5 +174,31 @@ impl Frame<Request> {
             },
         };
         Ok(Frame::V1(reply))
+    }
+}
+
+#[test]
+fn graph_viewers_are_bounded_to_exact_distinct_named_statuses() {
+    use crate::keys::Operation;
+    let valid = (0..Selector::MAX_STATUSES)
+        .map(|index| format!("ci/status-{index}"))
+        .collect::<Vec<_>>();
+    let queries = Selector::Statuses(valid.clone()).requests().unwrap();
+    assert_eq!(queries.len(), valid.len());
+    for (query, expected) in queries.into_iter().zip(&valid) {
+        assert!(
+            matches!(query, Request::Keys { operation: Operation::State { key: Some(key) } } if &key == expected)
+        );
+    }
+    let mut excess = valid;
+    excess.push("ci/excess".into());
+    for invalid in [
+        Vec::new(),
+        excess,
+        vec!["ci/a".into(), "ci/a".into()],
+        vec!["ci/a".into(), "app/private".into()],
+        vec!["work/secret".into()],
+    ] {
+        assert!(Selector::Statuses(invalid).requests().is_err());
     }
 }

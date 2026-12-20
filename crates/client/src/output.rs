@@ -1,5 +1,7 @@
 //! Terminal output shared by direct CLI reads and tool delivery.
+pub mod hints;
 pub mod public;
+use hints::{Lookup, guidance};
 
 use substate_protocol::{
     Advice, Batch, Lines, SessionId, Signal,
@@ -12,8 +14,8 @@ const MAX_CHARS: usize = 240;
 
 // Never let data inject terminal controls, line breaks or direction changes.
 // Count Unicode scalar values so clipping never splits a UTF-8 character.
-fn field(value: &str, limit: usize) -> String {
-    let mut chars = value.chars().map(|c| match c {
+fn safe_char(c: char) -> char {
+    match c {
         '\u{61c}'
         | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}'
@@ -21,7 +23,10 @@ fn field(value: &str, limit: usize) -> String {
         | '\u{feff}' => '�',
         c if c.is_control() => '�',
         c => c,
-    });
+    }
+}
+fn field(value: &str, limit: usize) -> String {
+    let mut chars = value.chars().map(safe_char);
     let mut text: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
         text.pop();
@@ -199,10 +204,18 @@ pub fn state(keys: &[keys::Record], github: &[Record], actor: &SessionId) -> Str
     .0
 }
 
-fn key_notice(n: &keys::Notice) -> String {
+fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
     let key = field(&n.key, 120);
     match n.kind {
-        keys::Kind::Changed => format!("{key} changed to {}. Review the current state.", n.status),
+        keys::Kind::Changed => format!(
+            "{key} changed to {}. {}",
+            n.status,
+            guidance(
+                hints::STATUS,
+                &[("key", &n.key), ("status", &n.status)],
+                lookup
+            )
+        ),
         keys::Kind::Granted => format!("You now hold {key}. Release it when finished."),
         keys::Kind::Lost => format!("You lost {key}. Stop using the resource and check its state."),
     }
@@ -222,14 +235,15 @@ fn location(path: &str, lines: Option<Lines>) -> String {
 
 pub fn render(signal: &Signal) -> String {
     let path = location(&signal.path, signal.lines);
-    instruction(signal.advice, &path)
+    instruction(signal.advice, &path, &signal.path, &|_, _| None)
 }
 
-fn instruction(advice: Advice, path: &str) -> String {
+fn instruction(advice: Advice, path: &str, raw: &str, lookup: &Lookup<'_>) -> String {
     match advice {
         Advice::Continue => format!("You reported {path} first. Continue there."),
         Advice::Yield => format!(
-            "Another session has precedence on {path}. Keep your edits and work elsewhere until it clears."
+            "Another session has precedence on {path}. {}",
+            guidance(hints::OVERLAP, &[("path", raw)], lookup)
         ),
         Advice::Possible => format!("Possible overlap in {path}. No one has precedence."),
         Advice::Note => format!("Another session changed {path}. Carry on."),
@@ -237,7 +251,8 @@ fn instruction(advice: Advice, path: &str) -> String {
     }
 }
 
-fn notice(n: &Notice) -> String {
+fn notice(n: &Notice, lookup: &Lookup<'_>) -> String {
+    let hint = |event| guidance(event, &[("branch", &n.branch), ("commit", &n.head)], lookup);
     let branch = field(&n.branch, 36);
     let head = short_commit(&n.head);
     match n.kind {
@@ -245,13 +260,17 @@ fn notice(n: &Notice) -> String {
             let change = n.path.as_ref().map_or_else(String::new, |path| {
                 format!(" and changed {}", location(path, n.lines))
             });
-            format!("{head} landed on {branch}{change}. Review the new base before continuing.")
+            format!("{head} landed on {branch}{change}. {}", hint(hints::LANDED))
         }
         Kind::Failed => format!(
-            "Checks failed for {head} on {branch}. Inspect the failing checks and reproduce locally."
+            "Checks failed for {head} on {branch}. {}",
+            hint(hints::FAILED)
         ),
         Kind::Passed => {
-            format!("Checks passed for {head} on {branch}. Review the result before merging.")
+            format!(
+                "Checks passed for {head} on {branch}. {}",
+                hint(hints::PASSED)
+            )
         }
         Kind::Red if n.branch == "main" => format!(
             "Checks on main are red at {head}. Check ownership with substate state branch/main/health --session NAME. To volunteer, run substate take branch/main/health --session NAME."
@@ -285,10 +304,15 @@ fn groups_for_display(signals: Vec<Signal>) -> Vec<Item> {
     groups.into_iter().map(Item::Signals).collect()
 }
 
-fn grouped(signals: &[(usize, Signal)]) -> String {
+fn grouped(signals: &[(usize, Signal)], lookup: &Lookup<'_>) -> String {
     let first = &signals[0].1;
     if signals.len() == 1 || first.lines.is_none() {
-        return render(first);
+        return instruction(
+            first.advice,
+            &location(&first.path, first.lines),
+            &first.path,
+            lookup,
+        );
     }
     let ranges: std::collections::BTreeSet<_> = signals
         .iter()
@@ -307,10 +331,11 @@ fn grouped(signals: &[(usize, Signal)]) -> String {
         }
         location.push_str(&span);
     }
-    instruction(first.advice, &location)
+    instruction(first.advice, &location, &first.path, lookup)
 }
 
 enum Item {
+    Route(substate_protocol::routing::Notice),
     Key(keys::Notice),
     Notice(Notice),
     Signals(Vec<(usize, Signal)>),
@@ -319,17 +344,29 @@ enum Item {
 impl Item {
     fn wakes(&self) -> bool {
         match self {
+            Self::Route(n) => n.reason.wakes(),
             Self::Key(_) => true,
             Self::Notice(n) => n.wake,
             Self::Signals(s) => s[0].1.advice != Advice::Note,
         }
     }
 
-    fn line(&self) -> String {
+    fn line(&self, lookup: &Lookup<'_>) -> String {
         match self {
-            Self::Key(n) => key_notice(n),
-            Self::Notice(n) => notice(n),
-            Self::Signals(s) => grouped(s),
+            Self::Route(n) => format!(
+                "{} · {}. {} {}",
+                field(&n.source, 80),
+                field(&n.key, 120),
+                n.reason.explanation(),
+                guidance(
+                    hints::REPORT,
+                    &[("source", &n.source), ("key", &n.key)],
+                    lookup
+                )
+            ),
+            Self::Key(n) => key_notice(n, lookup),
+            Self::Notice(n) => notice(n, lookup),
+            Self::Signals(s) => grouped(s, lookup),
         }
     }
 }
@@ -348,7 +385,11 @@ fn replaces_resume(n: &Notice, signal: &Signal) -> bool {
 
 /// Return the text and only the facts actually shown, retaining the service
 /// cursor. Acknowledgment and behavior tracking still wait for successful I/O.
-pub fn wake(mut batch: Batch, replay: bool) -> Option<(String, Batch)> {
+pub fn wake(batch: Batch, replay: bool) -> Option<(String, Batch)> {
+    wake_with(batch, replay, &|_, _| None)
+}
+
+pub fn wake_with(mut batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<(String, Batch)> {
     batch.signals.retain(|s| {
         s.advice != Advice::Resume || !batch.notices.iter().any(|n| replaces_resume(n, s))
     });
@@ -356,6 +397,7 @@ pub fn wake(mut batch: Batch, replay: bool) -> Option<(String, Batch)> {
         .keys
         .drain(..)
         .map(Item::Key)
+        .chain(batch.routes.drain(..).map(Item::Route))
         .chain(batch.notices.drain(..).map(Item::Notice))
         .chain(groups_for_display(std::mem::take(&mut batch.signals)))
         .collect();
@@ -367,11 +409,20 @@ pub fn wake(mut batch: Batch, replay: bool) -> Option<(String, Batch)> {
         &items,
         replay,
         "Use substate state --session NAME for details.",
-        Item::line,
+        |item| {
+            let line = item.line(lookup);
+            // Never deliver a partial instruction if a substitution grows too long.
+            if line.chars().count() > MAX_CHARS {
+                item.line(&|_, _| None)
+            } else {
+                line
+            }
+        },
     );
     let mut displayed = Vec::new();
     for item in items.into_iter().take(shown) {
         match item {
+            Item::Route(n) => batch.routes.push(n),
             Item::Key(n) => batch.keys.push(n),
             Item::Notice(n) => batch.notices.push(n),
             Item::Signals(s) => displayed.extend(s),

@@ -15,7 +15,7 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     git_bounded(root, args, MAX_BYTES)
 }
 
-pub(super) fn git_bounded(root: &Path, args: &[&str], limit: u64) -> Option<String> {
+pub(crate) fn git_bounded(root: &Path, args: &[&str], limit: u64) -> Option<String> {
     let mut child = Command::new("git")
         .current_dir(root)
         .env_clear()

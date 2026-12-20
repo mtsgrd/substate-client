@@ -114,6 +114,24 @@ fn local_value(dir: &Path, key: &str) -> io::Result<Option<String>> {
     Ok(Some(value.to_owned()))
 }
 
+/// The comparison branch for role instructions, using the observer's remote selection.
+pub fn default_branch(dir: &Path) -> Option<String> {
+    let selection = Comparison::Automatic.resolve(dir).ok()?;
+    if let Some(remote) = selection.remote {
+        let reference =
+            optional_output(dir, &["symbolic-ref", "--quiet", &selection.base]).ok()??;
+        return std::str::from_utf8(&reference)
+            .ok()?
+            .trim_end()
+            .strip_prefix(&format!("refs/remotes/{remote}/"))
+            .map(str::to_owned);
+    }
+    selection
+        .base
+        .strip_prefix("refs/heads/")
+        .map(str::to_owned)
+}
+
 fn selected_remote(dir: &Path) -> io::Result<Option<String>> {
     let names = output(dir, &["remote"])?;
     let mut names = utf8(&names)?.lines();
@@ -128,9 +146,12 @@ fn selected_remote(dir: &Path) -> io::Result<Option<String>> {
 }
 
 impl Selection {
-    pub(super) fn merge_base(&self, dir: &Path, head: &str) -> io::Result<Vec<u8>> {
-        optional_output(dir, &["merge-base", head, "--", &self.base])?
-            .ok_or_else(|| SetupIssue::NoMergeBase.error())
+    pub(super) fn merge_base(&self, dir: &Path, head: &str) -> io::Result<(String, String)> {
+        // Pin both history walks to the same comparison tip across fetches.
+        let tip = commit_at(dir, &self.base)?.ok_or_else(|| super::git_error("merge-base"))?;
+        let base = optional_output(dir, &["merge-base", head, "--", &tip])?
+            .ok_or_else(|| SetupIssue::NoMergeBase.error())?;
+        Ok((utf8(&base)?.trim_end().to_owned(), tip))
     }
 
     pub(super) fn context(

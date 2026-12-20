@@ -1,15 +1,16 @@
 //! Read explicit bindings or opt into checking the suggested set at HEAD.
-//! Each poll reads independent status versions.
+//! Subscribe to independent status versions and guard the local graph revision.
 use super::{Report, scan};
 use crate::{identity, watch};
-use rustix::process::getppid;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::Path;
+use substate_client::remote::Update;
 use substate_protocol::keys::Record;
+use substate_protocol::wire::Selector;
 
-pub(super) const LIMIT: usize = 8;
+pub(super) const LIMIT: usize = Selector::MAX_STATUSES;
 pub(super) const USAGE: &str = "usage: substate discover --check [--watch] [--session NAME] [--json] or substate discover [--bazel PATH] --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] [--json]";
 
 struct Binding<'a> {
@@ -212,7 +213,6 @@ fn emit(
 }
 
 pub(super) fn run(root: &Path, report: &Report, args: &[&str], json: bool) -> io::Result<()> {
-    let caller = getppid();
     let plan = plan(report, args)?;
     if plan.bindings.is_empty() {
         return emit(report, &[], &[], &mut None, json, &mut io::stdout().lock());
@@ -225,40 +225,44 @@ pub(super) fn run(root: &Path, report: &Report, args: &[&str], json: bool) -> io
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let mut previous = None;
-    let mut delay = 1;
-    loop {
-        let records = plan
-            .bindings
-            .iter()
-            .map(|b| reader.status(b.key))
-            .collect::<Result<Vec<_>, _>>();
-        if !reader.active()? {
-            return Err(io::Error::other("session changed during status read"));
-        }
+    let verify = || {
         if scan::head(root).as_ref() != Some(&report.revision) {
             return Err(io::Error::other(
                 "HEAD changed. Rediscover the workflow before watching again",
             ));
         }
-        match records {
-            Err("service unavailable") if plan.follow => delay = (delay * 2).min(16),
-            Err(error) => return Err(io::Error::other(error)),
-            Ok(records) => {
-                emit(
-                    report,
-                    &plan.bindings,
-                    &records,
-                    &mut previous,
-                    json,
-                    &mut out,
-                )?;
-                delay = 1;
-            }
-        }
-        if !plan.follow || !watch::connected(&stdout, caller, delay)? || !reader.active()? {
-            return Ok(());
-        }
+        Ok(())
+    };
+    let mut render = |records: &[Option<Record>]| {
+        emit(
+            report,
+            &plan.bindings,
+            records,
+            &mut previous,
+            json,
+            &mut out,
+        )
+    };
+    if plan.follow {
+        let keys = plan.bindings.iter().map(|b| b.key.to_owned()).collect();
+        return reader.follow_checked(Selector::Statuses(keys), verify, |update| {
+            let Update::Statuses(records) = update else {
+                return Err(io::Error::other("expected named statuses"));
+            };
+            render(&records)
+        });
     }
+    let records = plan
+        .bindings
+        .iter()
+        .map(|b| reader.status(b.key))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    if !reader.active()? {
+        return Err(io::Error::other("session changed during status read"));
+    }
+    verify()?;
+    render(&records)
 }
 
 #[cfg(test)]

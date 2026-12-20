@@ -20,6 +20,8 @@ pub struct State {
     informed: BTreeSet<SessionId>,
     holder: Option<SessionId>,
     health_position: u64,
+    #[serde(default)]
+    health_transition: u64,
 }
 
 impl State {
@@ -49,6 +51,7 @@ impl State {
             position,
             default: branch == &self.default_branch,
         };
+        let previous = self.health();
         let mut deliveries = Vec::new();
         let state = self.branches.entry(branch.clone()).or_default();
         match &fact.change {
@@ -84,6 +87,9 @@ impl State {
         }
 
         if target.default {
+            if matches!(fact.change, Change::Push { .. }) || self.health() != previous {
+                self.health_transition = position;
+            }
             self.health_position = position;
         }
         if let Some((_, push)) = self.branches[branch].current() {
@@ -159,6 +165,24 @@ impl State {
         if self.holder.as_ref() == Some(session) {
             self.holder = None;
         }
+    }
+
+    /// Taking ownership or repeating a failed check does not start a new incident.
+    pub fn health_transition(&self) -> u64 {
+        self.health_transition
+            .max(self.default_head().map_or(0, |(b, _)| b.position))
+    }
+
+    /// Branch names, including any slashes, form one logical selector segment.
+    pub fn heads(&self) -> impl Iterator<Item = (&str, &str, u64, bool)> {
+        self.branches.iter().filter_map(|(name, branch)| {
+            Some((
+                name.as_str(),
+                branch.head.as_deref()?,
+                branch.position,
+                name == &self.default_branch,
+            ))
+        })
     }
 
     fn default_head(&self) -> Option<(&Branch, &str)> {

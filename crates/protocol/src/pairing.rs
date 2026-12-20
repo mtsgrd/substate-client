@@ -1,6 +1,7 @@
 //! Pair a CLI with a browser account. Deliberately omit Debug on secrets.
 use serde::{Deserialize, Serialize};
 
+pub const SNAPSHOTS: &str = "/pair/snapshots";
 pub const STREAM: &str = "/pair/events";
 pub const EXCHANGE: &str = "/pair/exchange";
 

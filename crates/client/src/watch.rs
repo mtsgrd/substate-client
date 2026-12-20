@@ -1,14 +1,16 @@
 //! A viewer owns its network requests and output. Neither a slow service nor
 //! stdout backpressure can stall the daemon or take another reader's advice.
+mod subscription;
 use crate::{Home, fixture_mode, public};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::getppid;
 use serde::Serialize;
 use std::io::{self, Read, Write};
-use substate_client::remote::Remote;
+use substate_client::remote::{Remote, Update};
 use substate_protocol::keys::{
     MAX_APP_BYTES, Operation, Record, Source, readable_key, validate_app_key,
 };
+use substate_protocol::wire::Selector;
 use substate_protocol::{SessionId, checks};
 
 #[derive(Serialize)]
@@ -65,51 +67,30 @@ fn emit_json(value: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-fn poll_snapshots<T>(
-    mut read: impl FnMut() -> Result<T, &'static str>,
-    mut pause: impl FnMut(i64) -> io::Result<bool>,
-    mut accept: impl FnMut(T) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut delay = 1;
-    loop {
-        match read() {
-            Err("service unavailable") => delay = (delay * 2).min(16),
-            Err(error) => return Err(io::Error::other(error)),
-            Ok(value) => {
-                delay = 1;
-                accept(value)?;
-            }
-        }
-        if !pause(delay)? {
-            return Ok(());
-        }
-    }
-}
-
-fn follow(
-    key: &str,
-    read: impl FnMut() -> Result<Option<Record>, &'static str>,
-    pause: impl FnMut(i64) -> io::Result<bool>,
-    out: &mut impl Write,
-) -> io::Result<()> {
+fn status_printer<'a>(
+    key: &'a str,
+    out: &'a mut impl Write,
+) -> impl FnMut(Update) -> io::Result<()> + 'a {
     let mut seen = None;
-    poll_snapshots(read, pause, |record| {
+    move |update| {
+        let Update::Status(record) = update else {
+            return Err(io::Error::other("expected an exact status"));
+        };
         let version = record.as_ref().map_or(0, |r| r.version);
         if seen.is_none_or(|last| version > last) {
-            emit(key, record.as_ref(), out)?;
+            emit(key, record.as_deref(), out)?;
             seen = Some(version);
         }
         Ok(())
-    })
+    }
 }
 
-fn follow_checks(
-    read: impl FnMut() -> Result<checks::Snapshot, &'static str>,
-    pause: impl FnMut(i64) -> io::Result<bool>,
-    out: &mut impl Write,
-) -> io::Result<()> {
+fn checks_printer(out: &mut impl Write) -> impl FnMut(Update) -> io::Result<()> {
     let mut last: Option<checks::Snapshot> = None;
-    poll_snapshots(read, pause, |next| {
+    move |update| {
+        let Update::Checks(next) = update else {
+            return Err(io::Error::other("expected checks"));
+        };
         // The stream also advances on unrelated writes. Remember its high
         // water mark even when the requested checks have not changed.
         if last.as_ref().is_some_and(|s| next.position < s.position) {
@@ -123,7 +104,7 @@ fn follow_checks(
         }
         last = Some(next);
         Ok(())
-    })
+    }
 }
 
 pub(super) use substate_protocol::keys::named_key;
@@ -313,29 +294,11 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     }
 }
 
-fn pause_for<'a>(
-    reader: &'a Reader,
-    stdout: &'a io::Stdout,
-) -> impl Fn(i64) -> io::Result<bool> + 'a {
-    let caller = getppid();
-    move |seconds| {
-        if !connected(stdout, caller, seconds)? {
-            return Ok(false);
-        }
-        // Never follow a local name onto a new registration after end.
-        reader.active()
-    }
-}
-
 pub(super) fn run(key: &str, name: &str) -> io::Result<()> {
     readable_key(key).map_err(io::Error::other)?;
-    let reader = Reader::open(name)?;
-    let stdout = io::stdout();
-    follow(
-        key,
-        || reader.status(key),
-        pause_for(&reader, &stdout),
-        &mut stdout.lock(),
+    Reader::open(name)?.follow(
+        Selector::Status(key.to_owned()),
+        status_printer(key, &mut io::stdout().lock()),
     )
 }
 
@@ -349,7 +312,10 @@ pub(super) fn checks(commit: &str, name: &str, watch: bool) -> io::Result<()> {
     let read = || remote.check_snapshot(&reader.session, commit);
     let stdout = io::stdout();
     if watch {
-        follow_checks(read, pause_for(&reader, &stdout), &mut stdout.lock())
+        reader.follow(
+            Selector::Checks(commit.to_owned()),
+            checks_printer(&mut stdout.lock()),
+        )
     } else {
         emit_json(&read().map_err(io::Error::other)?, &mut stdout.lock())
     }
@@ -401,30 +367,26 @@ mod tests {
             };
             checks::Snapshot::new(&commit, pos, vec![check]).unwrap()
         };
-        let mut reads = [
-            Ok(empty(1)),
-            Err("service unavailable"),
-            Ok(empty(3)),
-            Ok(passed(2, 1)),
-            Ok(passed(4, 1)),
-            Ok(passed(5, 1)),
-            Ok(passed(6, 2)),
-            Ok(empty(7)),
-            Err("machine access denied"),
+        let mut bytes = vec![];
+        [
+            empty(1),
+            empty(3),
+            passed(2, 1),
+            passed(4, 1),
+            passed(5, 1),
+            passed(6, 2),
+            empty(7),
         ]
-        .into_iter();
-        let mut out = vec![];
-        let error = follow_checks(|| reads.next().unwrap(), |_| Ok(true), &mut out).unwrap_err();
-        assert_eq!(error.to_string(), "machine access denied");
-        let snapshots: Vec<checks::Snapshot> = std::str::from_utf8(&out)
+        .into_iter()
+        .map(Update::Checks)
+        .try_for_each(checks_printer(&mut bytes))
+        .unwrap();
+        let snapshots: Vec<checks::Snapshot> = std::str::from_utf8(&bytes)
             .unwrap()
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
         assert_eq!(snapshots, [empty(1), passed(4, 1), passed(6, 2), empty(7)]);
-        out.clear();
-        assert!(follow_checks(|| Err("denied"), |_| unreachable!(), &mut out).is_err());
-        assert!(out.is_empty());
     }
 
     #[test]
@@ -476,31 +438,18 @@ mod tests {
 
     #[test]
     fn absence_then_latest_without_repeating_or_regressing_after_retry() {
-        let mut reads = [
-            Ok(None),
-            Ok(Some(record(1))),
-            Err("service unavailable"),
-            Err("service unavailable"),
-            Ok(Some(record(1))),
-            Ok(Some(record(4))),
-            Ok(Some(record(2))),
-            Err("machine access denied"),
-        ]
-        .into_iter();
-        let mut delays = vec![];
         let mut out = vec![];
-        let error = follow(
-            "test/login",
-            || reads.next().unwrap(),
-            |delay| {
-                delays.push(delay);
-                Ok(true)
-            },
-            &mut out,
-        )
-        .unwrap_err();
-        assert_eq!(error.to_string(), "machine access denied");
-        assert_eq!(delays, [1, 1, 2, 4, 1, 1, 1]);
+        [
+            None,
+            Some(record(1)),
+            Some(record(1)),
+            Some(record(4)),
+            Some(record(2)),
+        ]
+        .into_iter()
+        .map(|r| Update::Status(r.map(Box::new)))
+        .try_for_each(status_printer("test/login", &mut out))
+        .unwrap();
         let snapshots: Vec<serde_json::Value> = std::str::from_utf8(&out)
             .unwrap()
             .lines()
@@ -521,37 +470,5 @@ mod tests {
                 expected(4)
             ]
         );
-    }
-
-    #[test]
-    fn changes_during_first_read_converge_without_another_notification() {
-        let mut version = 1;
-        let mut out = vec![];
-        let mut pauses = 0;
-        follow(
-            "test/login",
-            || {
-                let snapshot = record(version);
-                // Two commits after the read, before the viewer receives the reply.
-                version = 3;
-                Ok(Some(snapshot))
-            },
-            |_| {
-                pauses += 1;
-                Ok(pauses < 2)
-            },
-            &mut out,
-        )
-        .unwrap();
-        let lines = String::from_utf8(out).unwrap();
-        let versions: Vec<_> = lines
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).unwrap()["version"]
-                    .as_u64()
-                    .unwrap()
-            })
-            .collect();
-        assert_eq!(versions, [1, 3]);
     }
 }

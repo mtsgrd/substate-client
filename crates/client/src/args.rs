@@ -34,7 +34,7 @@ fn session_with(
     words: &[&str],
     default: impl FnOnce() -> io::Result<SessionId>,
 ) -> io::Result<(Action, SessionId)> {
-    if matches!(words, ["start" | "read" | "end" | "wait"])
+    if matches!(words, ["start" | "read" | "end" | "watch"])
         || matches!(words, ["set", ..]) && !words.contains(&"--session")
     {
         return Ok((Action::parse(words)?, default()?));
@@ -80,9 +80,9 @@ impl Action {
     pub fn parse(words: &[&str]) -> io::Result<Self> {
         let operation = match words {
             ["start"] => return Ok(Self::Start),
-            ["wait"] => return Ok(Self::Wait),
+            ["watch"] => return Ok(Self::Wait),
             [_, key, ..] if key.starts_with("--") => return Err(io::Error::other(HELP)),
-            ["wait", keys @ ..] => Operation::Subscribe {
+            ["watch", keys @ ..] => Operation::Subscribe {
                 keys: keys.iter().map(|s| (*s).into()).collect(),
             },
             ["read"] => return Ok(Self::Read),
@@ -283,7 +283,7 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         Ok(Action::Keys(Operation::Take{key,wait:true,term:Some(42),slots:None})) if key=="build")
     );
     assert!(
-        matches!(Action::parse(&["wait","deploy/web","lease/build"]),
+        matches!(Action::parse(&["watch","deploy/web","lease/build"]),
         Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","lease/build"])
     );
     for args in [
@@ -298,7 +298,9 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         &["set", "lease/build", "ok"],
         &["set", "deploy", "ready", "--detail", "a", "--detail", "b"],
         &["set", "deploy", "ok", "--if-version", "-1"],
-        &["wait", "deploy", "other//path"],
+        &["watch", "deploy", "other//path"],
+        &["wait"],
+        &["wait", "deploy/web"],
     ] {
         assert!(Action::parse(args).is_err(), "{args:?}");
     }
@@ -306,7 +308,7 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
 
 #[test]
 fn only_bare_checkout_commands_resolve_a_default_session() {
-    for verb in ["start", "read", "wait", "end"] {
+    for verb in ["start", "read", "watch", "end"] {
         let expected = Action::parse(&[verb]).unwrap();
         let (action, name) =
             session_with(&[verb], || Ok(SessionId("auto-example".into()))).unwrap();
@@ -320,7 +322,7 @@ fn only_bare_checkout_commands_resolve_a_default_session() {
     for args in [
         &["peek"][..],
         &["state"],
-        &["wait", "test/login"],
+        &["watch", "test/login"],
         &["start", "--title", "Login"],
         &["read", "--session"],
     ] {

@@ -2,7 +2,7 @@ mod bases;
 mod context;
 mod origins;
 pub(crate) use context::Comparison;
-pub use context::{SetupIssue, repository_name, setup_issue};
+pub use context::{SetupIssue, default_branch, repository_name, setup_issue};
 
 use crate::Fingerprints;
 use std::collections::BTreeMap;
@@ -21,6 +21,7 @@ pub(crate) struct Checkout {
     #[cfg(unix)]
     git_dir_handle: std::fs::File,
     history: origins::History,
+    landing: origins::Landing,
     bases: bases::Bases,
 }
 
@@ -93,6 +94,7 @@ impl Checkout {
             #[cfg(unix)]
             git_dir_handle: std::fs::File::open(git_dir)?,
             history: origins::History::default(),
+            landing: origins::Landing::default(),
             bases: bases::Bases::default(),
         })
     }
@@ -158,18 +160,19 @@ impl Checkout {
         let state = self.state()?;
         let selected = comparison.resolve(&self.root)?;
         let git = selected.context(&self.root, &state)?;
-        let base = selected.merge_base(&self.root, &state.head)?;
-        let base = utf8(&base)?.trim_end();
+        let (base, tip) = selected.merge_base(&self.root, &state.head)?;
+        let (base, copies) = self.landing.resolve(&self.root, &base, &state.head, &tip);
         // A staged edit remains live even when the file on disk has been
         // restored to its base contents. Both views use base coordinates.
         let mut insertions = BTreeMap::new();
-        let mut files = self.tracked(
+        let mut files = Self::tracked(
+            &self.root,
             base,
             false,
             fingerprints.as_deref_mut(),
             Some(&mut insertions),
         )?;
-        for (path, staged) in self.tracked(base, true, None, None)? {
+        for (path, staged) in Self::tracked(&self.root, base, true, None, None)? {
             let current = files.entry(path).or_default();
             if let Some(staged) = staged {
                 merge_lines(current.get_or_insert_default(), staged);
@@ -177,7 +180,14 @@ impl Checkout {
         }
         // Never consider paths contributed only by the untracked scan.
         let evidence = self.history.clean(&self.root, base, &state.head, &files);
-        let bases = self.bases.of(&self.root, base, &files);
+        let mut bases = self.bases.of(&self.root, base, &files);
+        // Peers based on the published copy use its commit ID for the
+        // same line coordinates. Never substitute the entire upstream tree.
+        for id in bases.values_mut() {
+            if let Some(published) = copies.get(id) {
+                id.clone_from(published);
+            }
+        }
         if let Some(fingerprints) = fingerprints {
             fingerprints.mark_dirty(&evidence.dirty);
         }
@@ -191,6 +201,7 @@ impl Checkout {
             }
         }
 
+        let base = base.to_owned();
         // A checkout or rebase may have crossed the two diffs. Discard
         // the whole scan, including fingerprints, and let the existing
         // event-driven recovery path retry on the new branch.
@@ -206,7 +217,7 @@ impl Checkout {
             origins: evidence.origins,
             bases,
             report: crate::new_report_id()?,
-            base: base.to_owned(),
+            base,
             insertions,
             files,
         };
@@ -216,13 +227,13 @@ impl Checkout {
     }
 
     fn tracked(
-        &self,
+        root: &Path,
         base: &str,
         cached: bool,
         fingerprints: Option<&mut Fingerprints>,
         insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
     ) -> io::Result<Files> {
-        let mut cmd = git(&self.root);
+        let mut cmd = git(root);
         // Even with --no-optional-locks Git can refresh its stat cache
         // on every diff of a staged edit restored to base on disk.
         cmd.args(["-c", "diff.autoRefreshIndex=false", "diff"]);

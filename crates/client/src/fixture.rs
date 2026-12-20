@@ -135,6 +135,7 @@ impl Service for FakeService<'_> {
             .collect();
         let signals = substate_protocol::delivery::coalesce(signals);
         Ok((!signals.is_empty()).then_some(Batch {
+            routes: vec![],
             keys: vec![],
             notices: vec![],
             position: self.accepted as u64,

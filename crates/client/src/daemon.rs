@@ -27,6 +27,15 @@ struct Peer {
     input: Vec<u8>,
     deadline: Option<Duration>,
     subscription: Option<Subscription>,
+    // Passive viewers never bind an advice cursor, renew a session or hold
+    // a lease. Closing this fd also cancels a remote viewer after local end.
+    viewer: Option<Viewer>,
+}
+
+struct Viewer {
+    id: SessionId,
+    guard: SessionId,
+    graph_root: Option<PathBuf>,
 }
 
 struct Subscription {
@@ -51,7 +60,18 @@ impl Peer {
             input: vec![],
             deadline: Some(now + REQUEST_TIMEOUT),
             subscription: None,
+            viewer: None,
         })
+    }
+
+    fn notify(&self) -> bool {
+        use std::io::Write;
+        // A full socket already contains an unconsumed invalidation.
+        match (&self.stream).write(&[1]) {
+            Ok(1) => true,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => true,
+            _ => false,
+        }
     }
 
     // One read per readiness notification. A partial frame must not block
@@ -215,6 +235,14 @@ impl<S: Service> Daemon<'_, S> {
             .ok_or("session ended")?;
         session.cursor = batch.position;
         session.unconfirmed = false;
+        for route in &batch.routes {
+            if !route.reason.wakes() {
+                self.trace
+                    .event(Event::Note, now, Some(&sub.id), route.position);
+            }
+            self.trace
+                .event(Event::Printed, now, Some(&sub.id), route.position);
+        }
         for key in &batch.keys {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
@@ -438,6 +466,58 @@ impl<S: Service> Daemon<'_, S> {
         Ok(())
     }
 
+    fn subscription_command(
+        &mut self,
+        sub: &mut Subscription,
+        deadline: &mut Option<Duration>,
+        request: Request,
+        now: Duration,
+    ) -> Result<Option<Reply>, &'static str> {
+        if sub.checking && matches!(request, Request::Active) {
+            let session = self
+                .state
+                .sessions
+                .get_mut(&sub.id)
+                .ok_or("session ended")?;
+            let binding = session
+                .binding
+                .as_mut()
+                .filter(|b| !b.ending())
+                .ok_or("session ended")?;
+            binding.renew(&mut self.service, now, &session.taking);
+            sub.checking = false;
+            *deadline = None;
+            return Ok(None);
+        }
+        self.acknowledge(sub, request, now)
+    }
+
+    fn observe(
+        &self,
+        peer: &mut Peer,
+        id: SessionId,
+        guard: SessionId,
+        checkout: (PathBuf, substate_protocol::RepositoryId),
+        graph: bool,
+    ) -> Result<Option<Reply>, &'static str> {
+        if crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard {
+            return Err("session changed");
+        }
+        peer.stream
+            .set_nonblocking(true)
+            .map_err(|_| "cannot register viewer")?;
+        peer.viewer = Some(Viewer {
+            id,
+            guard,
+            graph_root: graph.then_some(checkout.0),
+        });
+        peer.deadline = None;
+        if !peer.notify() {
+            return Err("viewer disconnected");
+        }
+        Ok(None)
+    }
+
     fn command(
         &mut self,
         peer: &mut Peer,
@@ -445,25 +525,17 @@ impl<S: Service> Daemon<'_, S> {
         now: Duration,
     ) -> Result<Option<Reply>, &'static str> {
         if let Some(sub) = &mut peer.subscription {
-            if sub.checking && matches!(request, Request::Active) {
-                let session = self
-                    .state
-                    .sessions
-                    .get_mut(&sub.id)
-                    .ok_or("session ended")?;
-                let binding = session
-                    .binding
-                    .as_mut()
-                    .filter(|b| !b.ending())
-                    .ok_or("session ended")?;
-                binding.renew(&mut self.service, now, &session.taking);
-                sub.checking = false;
-                peer.deadline = None;
-                return Ok(None);
-            }
-            return self.acknowledge(sub, request, now);
+            return self.subscription_command(sub, &mut peer.deadline, request, now);
         }
         match request {
+            Request::Observe {
+                graph,
+                id,
+                guard,
+                checkout,
+            } => {
+                return self.observe(peer, id, guard, checkout, graph);
+            }
             Request::LocalStatus {
                 id,
                 guard,
@@ -543,6 +615,11 @@ impl<S: Service> Daemon<'_, S> {
     }
 
     fn deliver(&mut self, peer: &mut Peer, now: Duration) -> io::Result<bool> {
+        if let Some(viewer) = &peer.viewer {
+            return Ok(self
+                .watch_status(&viewer.id)
+                .is_some_and(|s| s.registration == viewer.guard));
+        }
         let Some(sub) = &mut peer.subscription else {
             return Ok(true);
         };
@@ -682,7 +759,13 @@ impl<S: Service> Daemon<'_, S> {
             }
         };
         let replay = session.unconfirmed;
-        let Some((text, batch)) = batch.and_then(|b| output::wake(b, replay)) else {
+        let lookup = |event, values: output::hints::Values<'_>| {
+            if matches!(sub.action, Action::Peek | Action::Codex) {
+                return None;
+            }
+            crate::hints::event_text(&session.binding.as_ref()?.root, event, values)
+        };
+        let Some((text, batch)) = batch.and_then(|b| output::wake_with(b, replay, &lookup)) else {
             if sub.action == Action::Read {
                 self.trace
                     .event(Event::Silent, now, Some(id), session.cursor);
@@ -830,6 +913,8 @@ fn restore<'a, S: Service>(
 }
 
 trait Connection: Service {
+    fn notify_viewers(&mut self, _peers: &[Peer]) {}
+
     fn take_changes(&mut self) -> bool {
         false
     }
@@ -937,6 +1022,16 @@ fn tick(
     ) {
         daemon.save()?;
     }
+    // Graph viewers must rediscover after HEAD moves even when no
+    // publisher changes a status. Reuse this registration's Git observer.
+    for peer in peers.iter() {
+        if let Some(root) = peer.viewer.as_ref().and_then(|v| v.graph_root.as_ref())
+            && daemon.live.changed(root)
+        {
+            peer.notify();
+        }
+    }
+    daemon.service.notify_viewers(peers);
     if daemon.service.take_changes() {
         events::invalidate(peers);
     }
@@ -1022,6 +1117,10 @@ fn serve<S: Connection>(
             continue;
         }
         let mut peer = peers.swap_remove(index);
+        // Passive sockets only carry daemon-to-viewer invalidations.
+        if peer.viewer.is_some() {
+            continue;
+        }
         let reply = match peer.read() {
             Ok(Some(Request::Stop)) if peer.subscription.is_none() => {
                 daemon.save()?;
