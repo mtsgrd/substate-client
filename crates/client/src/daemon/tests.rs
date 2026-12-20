@@ -439,6 +439,67 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
 }
 
 #[test]
+fn losing_the_print_confirmation_does_not_repeat_a_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let repo = Repo::new();
+    let (service, _reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service);
+    server.session(Action::Start, "login", &repo.main).unwrap();
+    let request = Request::Session {
+        id: SessionId("login".into()),
+        dir: repo.main.clone(),
+        action: Action::Wait,
+        fixture: false,
+        guard: None,
+    };
+    // Drop the reply socket just after Printed, with the original
+    // registration still available for an accidental second subscription.
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
+    send(&peer, &Reply::Wake("ready".into())).unwrap();
+    assert!(matches!(replies.next().unwrap(), Some(Reply::Wake(_))));
+    replies.printed().unwrap();
+    drop(peer);
+    assert!(replies.next().is_err());
+    assert!(server.send(Request::Status).unwrap().contains("waits=0"));
+}
+
+#[test]
+fn a_disconnected_terminal_cannot_follow_a_reused_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let repo = Repo::new();
+    let (mut service, _reports) = TestService::new();
+    let (reads, cursors) = mpsc::channel();
+    service.reads = Some(reads);
+    let server = Server::start(home.path(), &home, service.clone());
+    server.session(Action::Start, "login", &repo.main).unwrap();
+    let request = Request::Session {
+        id: SessionId("login".into()),
+        dir: repo.main.clone(),
+        action: Action::Wait,
+        fixture: false,
+        guard: None,
+    };
+    let stream = home.client(false).unwrap().unwrap();
+    let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
+    cursors.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    drop(server);
+
+    // Let retirement and reuse win the race with the old listener's next read.
+    let next = Server::start(home.path(), &home, service);
+    next.session(Action::End, "login", &repo.main).unwrap();
+    next.session(Action::Start, "login", &repo.main).unwrap();
+    assert!(replies.next().is_err());
+    assert!(
+        next.send(Request::Status)
+            .unwrap()
+            .contains("active=1 waits=0")
+    );
+}
+
+#[test]
 fn live_registration_tracks_edits_recovers_cursors_and_clears_work() {
     let dir = tempfile::tempdir().unwrap();
     let location = dir.path().join("home");

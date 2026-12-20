@@ -7,6 +7,7 @@ mod git_setup;
 mod groups;
 mod hints;
 mod identity;
+mod listener;
 mod live;
 mod local_groups;
 mod public;
@@ -24,7 +25,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::getppid;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -106,6 +107,7 @@ Substate
       clear it. An empty repository name also disables automatic naming.
   substate watch [KEY ...] --session NAME
       Watch for a status change or a regular wake. Exits after one.
+      Older scripts can still use wait as a temporary alias for this listener.
   substate peek --session NAME     Print its position without consuming the wake
   substate read --session NAME     Print pending wakes now, or exit silently
   substate read KEY --session NAME --json
@@ -263,23 +265,31 @@ fn read_reply(reader: &mut impl BufRead) -> io::Result<Reply> {
     let mut frame = vec![];
     reader.take(1024 * 1024).read_until(b'\n', &mut frame)?;
     if !frame.ends_with(b"\n") {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
             "daemon disconnected before completing the request",
         ));
     }
     Ok(serde_json::from_slice(&frame)?)
 }
 
-fn exchange(stream: UnixStream, request: Request, mut out: impl Write) -> io::Result<()> {
+fn exchange(stream: UnixStream, request: Request, out: impl Write) -> io::Result<()> {
+    communicate(stream, request, None, out)
+}
+
+fn communicate(
+    stream: UnixStream,
+    request: Request,
+    home: Option<&Home>,
+    mut out: impl Write,
+) -> io::Result<()> {
     let caller = getppid();
-    send(&stream, &request)?;
-    let blocking = matches!(request, Request::Session { action, .. } if action.blocks());
-    let mut reader = BufReader::new(&stream);
+    let mut replies = listener::Replies::open(stream, request, home)?;
     loop {
-        if blocking {
+        if replies.blocking && !replies.buffered() {
             // A tool can disappear without killing its wait subprocess. Close
             // the subscription on reparenting, even if no wake ever arrives.
-            let mut fds = [PollFd::new(&stream, PollFlags::IN)];
+            let mut fds = [PollFd::new(replies.stream(), PollFlags::IN)];
             let timeout = Timespec {
                 tv_sec: 1,
                 tv_nsec: 0,
@@ -294,10 +304,13 @@ fn exchange(stream: UnixStream, request: Request, mut out: impl Write) -> io::Re
                 }
             }
         }
-        match read_reply(&mut reader)? {
+        let Some(reply) = replies.next()? else {
+            continue;
+        };
+        match reply {
             Reply::FileView(_) => return Err(io::Error::other("unexpected file view")),
             Reply::Advice(_) => return Err(io::Error::other("unexpected advice position")),
-            Reply::CheckActivity if blocking => send(&stream, &Request::Active)?,
+            Reply::CheckActivity if replies.blocking => continue,
             Reply::CheckActivity => return Err(io::Error::other("unexpected activity check")),
             Reply::Done => return Ok(()),
             Reply::Error(message) => return Err(io::Error::other(message)),
@@ -305,7 +318,7 @@ fn exchange(stream: UnixStream, request: Request, mut out: impl Write) -> io::Re
             Reply::Wake(text) => {
                 out.write_all(text.as_bytes())?;
                 out.flush()?;
-                send(&stream, &Request::Printed)?;
+                replies.printed()?;
             }
         }
     }
@@ -508,15 +521,10 @@ fn send_request(args: &[&str], request: Request) -> io::Result<()> {
             "run substate start in this checkout first",
         ));
     }
-    let restart = args == ["daemon", "restart"];
-    if restart && let Some(stream) = home.client(false)? {
-        exchange(stream, Request::Stop, io::sink())?;
-    }
-    let start = restart
-        || !matches!(
-            request,
-            Request::Status | Request::Stop | Request::Diagnostics
-        );
+    let start = !matches!(
+        request,
+        Request::Status | Request::Stop | Request::Diagnostics
+    );
     let command = match &request {
         Request::Session {
             fixture: false,
@@ -529,13 +537,18 @@ fn send_request(args: &[&str], request: Request) -> io::Result<()> {
         },
         _ => None,
     };
-    match home.client(start && !(checkout_command && home.is_embedded()))? {
+    let client = if args == ["daemon", "restart"] {
+        home.restart()?
+    } else {
+        home.client(start && !(checkout_command && home.is_embedded()))?
+    };
+    match client {
         Some(stream) => {
             let session = match &request {
                 Request::Session { id, .. } if bare => Some(id.clone()),
                 _ => None,
             };
-            let result = exchange(stream, request, io::stdout().lock());
+            let result = communicate(stream, request, Some(&home), io::stdout().lock());
             if !home.is_embedded()
                 && let Some(command) = command
             {
@@ -610,7 +623,7 @@ fn dispatch() -> io::Result<i32> {
     } else {
         (&args[..], &[][..])
     };
-    let words = options
+    let mut words = options
         .iter()
         .map(|arg| {
             arg.to_str()
@@ -620,6 +633,11 @@ fn dispatch() -> io::Result<i32> {
     if let ["run", flags @ ..] = words.as_slice() {
         let _job = update::job()?;
         return groups::run(flags, command);
+    }
+    // Keep pre-0.4 agent instructions working without changing JSON viewers,
+    // key names, or the arguments passed to child commands.
+    if words.first() == Some(&"wait") && !words.contains(&"--json") {
+        words[0] = "watch";
     }
     run(&words).map(|()| 0)
 }

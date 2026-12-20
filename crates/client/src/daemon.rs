@@ -359,14 +359,14 @@ impl<S: Service> Daemon<'_, S> {
 
     // A name can be reused after End. Only the original registration may
     // receive its reminder. Looking it up never creates or refreshes it.
-    fn watch_status(&self, id: &SessionId) -> Option<crate::codex::Status> {
+    fn watch_status(&self, id: &SessionId) -> Option<crate::listener::Status> {
         let session = self.state.sessions.get(id)?;
         let registration = match &session.binding {
             Some(binding) if !binding.ending() => binding.actor.session.clone(),
             None if self.scenario.is_some() => id.clone(),
             _ => return None,
         };
-        Some(crate::codex::Status {
+        Some(crate::listener::Status {
             registration,
             cursor: session.cursor,
             printing: session.printing,

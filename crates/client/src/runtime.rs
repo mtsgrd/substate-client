@@ -197,11 +197,27 @@ impl Home {
     // Serialize the cold start across CLI processes. This lock is never held
     // while waiting for delivery. The separate owner lock survives the CLI.
     pub fn client(&self, start: bool) -> io::Result<Option<UnixStream>> {
+        self.open_client(start, false)
+    }
+
+    pub fn restart(&self) -> io::Result<Option<UnixStream>> {
+        self.open_client(true, true)
+    }
+
+    fn open_client(&self, start: bool, restart: bool) -> io::Result<Option<UnixStream>> {
         let startup = self.lock_file("startup.lock")?;
         startup.lock()?;
-        let existing = self.connect()?;
-        if existing.is_some() || !start {
-            return Ok(existing);
+        // Keep the lock across both halves of a restart. Disconnected
+        // listeners wait here for the new socket without starting a daemon
+        // themselves or racing the upgraded executable.
+        if let Some(stream) = self.connect()? {
+            if !restart {
+                return Ok(Some(stream));
+            }
+            crate::exchange(stream, crate::Request::Stop, io::sink())?;
+        }
+        if !start {
+            return Ok(None);
         }
         if !self.is_embedded() && !crate::fixture_mode()? {
             substate_client::remote::require_machine(self.path())?;

@@ -143,7 +143,7 @@ impl Reader {
     }
 
     pub(super) fn active(&self) -> io::Result<bool> {
-        Ok(crate::codex::status(&self.home, &self.name)?
+        Ok(crate::listener::status(&self.home, &self.name)?
             .is_some_and(|s| s.registration == self.session))
     }
 

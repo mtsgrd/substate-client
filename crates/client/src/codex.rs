@@ -2,19 +2,15 @@
 //! Keep the pending flag across turns. Ordinary reads must not unlock it.
 mod turn;
 use crate::{Action, Request, exchange, fixture_mode, runtime::Home};
-use crate::{Reply, read_reply, send};
+use crate::{
+    Reply,
+    listener::{Replies, status},
+};
 use serde::{Deserialize, Serialize};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::process::{Command, Stdio};
 use std::{env, fs, io};
 use substate_protocol::{SessionId, delivery::WakeQueue, diagnostics::Event};
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Status {
-    pub registration: SessionId,
-    pub cursor: u64,
-    pub printing: bool,
-}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Pending {
@@ -32,19 +28,6 @@ fn valid(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-}
-
-pub(super) fn status(home: &Home, session: &str) -> io::Result<Option<Status>> {
-    let Some(stream) = home.client(false)? else {
-        return Ok(None);
-    };
-    let mut body = Vec::new();
-    exchange(
-        stream,
-        Request::WatchStatus(SessionId(session.into())),
-        &mut body,
-    )?;
-    Ok(serde_json::from_slice(&body)?)
 }
 
 fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result<Request> {
@@ -194,34 +177,34 @@ fn wait_and_queue(
     let Some(stream) = home.client(false)? else {
         return Ok(None);
     };
-    send(
-        &stream,
-        &guarded(session, registration.clone(), Action::Codex)?,
-    )?;
-    let mut reader = BufReader::new(&stream);
+    let request = guarded(session, registration.clone(), Action::Codex)?;
+    let mut replies = Replies::open(stream, request, Some(home))?;
     let mut pending: Option<turn::Pending> = None;
     let mut rejected_turn = None;
     loop {
-        if !reader.buffer().is_empty()
+        if replies.buffered()
             || match &pending {
                 None => true,
-                Some(wake) => !wake.changed(&stream)?,
+                Some(wake) => !wake.changed(replies.stream())?,
             }
         {
-            match read_reply(&mut reader)? {
+            let Some(reply) = replies.next()? else {
+                // The old turn watcher held the old socket. The replacement
+                // daemon will announce any advice that is still unread.
+                pending = None;
+                continue;
+            };
+            match reply {
                 Reply::Done => return Ok(None),
                 Reply::Error(message) => return Err(io::Error::other(message)),
-                Reply::CheckActivity => {
-                    send(&stream, &Request::Active)?;
-                    continue;
-                }
+                Reply::CheckActivity => continue,
                 Reply::Advice(None) => {
                     pending = None;
                     continue;
                 }
                 Reply::Advice(Some(pos)) => {
                     // Subscribe before checking to cover completion during setup.
-                    pending = Some(turn::Pending::subscribe(thread, &stream, pos)?);
+                    pending = Some(turn::Pending::subscribe(thread, replies.stream(), pos)?);
                 }
                 _ => return Err(io::Error::other("unexpected watch response")),
             }

@@ -148,6 +148,21 @@ The updater checks the selected home and its repository pairings. If
 you run several separate homes with one installation, use the manual
 procedure. Updating does not install skills or ask you to sign in again.
 
+### Restart with agents listening
+
+In a paired workspace, `substate daemon restart` lets registered
+`substate watch` and `substate codex watch` listeners reconnect to the
+same sessions. Keyed listeners keep their keys. Check `substate daemon status`
+before and after. The count of waits can briefly drop while listeners reconnect.
+
+**For the first upgrade**, listeners started with 0.4.0 or earlier still
+run the old code. Let each agent rearm with the updated CLI before restarting
+the daemon. Older scripts can temporarily use `substate wait` as an alias
+for the one-shot listener. Use `substate watch` for new instructions.
+
+An explicit `daemon stop` ends listeners. Local-only sessions live in
+memory and are lost on restart. Start them again in their worktrees.
+
 ### Manual switch
 
 Clients without the update command can rerun the installer to stage a

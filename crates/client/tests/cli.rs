@@ -455,6 +455,49 @@ fn terminal_wait_and_codex_watch_share_a_collision_and_rearm() {
 }
 
 #[test]
+fn terminal_and_codex_follow_restarts_without_duplicate_delivery() {
+    let run = Run::new();
+    for session in ["login", "expiry"] {
+        run.cli(&["start", "--session", session]);
+    }
+    let tool = codex(&run);
+    let terminal = run.start(&["wait", "--session", "login"]);
+    let desktop = tool("watch").spawn().unwrap();
+    run.until("active=2 waits=2");
+    for _ in 0..2 {
+        run.cli(&["daemon", "restart"]);
+        run.until("active=2 waits=2");
+    }
+    run.collision();
+    assert_eq!(success(finish(terminal)).matches("Continue").count(), 1);
+    success(finish(desktop));
+    assert!(success(finish(tool("receive").spawn().unwrap())).contains("precedence"));
+    assert!(run.cli(&["read", "--session", "login"]).is_empty());
+    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+    assert_eq!(
+        fs::read_to_string(run.home.join("queue"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn restart_rechecks_unread_advice_during_a_busy_turn() {
+    let run = Run::new();
+    let watch = busy_watch(&run);
+    run.cli(&["daemon", "restart"]);
+    run.until("waits=1");
+    assert!(!run.home.join("queue").exists());
+    let _writer = finish_turn(&run);
+    success(finish(watch));
+    let tool = codex(&run);
+    assert!(success(finish(tool("receive").spawn().unwrap())).contains("precedence"));
+    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+}
+
+#[test]
 fn ending_an_idle_watch_exits_without_a_reminder() {
     let run = Run::new();
     run.cli(&["start", "--session", "expiry"]);
@@ -790,9 +833,9 @@ fn status_watch_requires_one_named_key_and_a_registered_live_session() {
             .contains("watch KEY --session NAME --json")
     );
     for (args, reason) in [
-        // The old verb is refused with the help that names the new one.
+        // The old listener spelling must not turn into a JSON viewer.
         (
-            &["wait", "test/login", "--session", "login"][..],
+            &["wait", "test/login", "--session", "login", "--json"][..],
             "substate watch [KEY ...] --session NAME",
         ),
         (&["watch", "--json", "--session", "login"], "usage:"),
