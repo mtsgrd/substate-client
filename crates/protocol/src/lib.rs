@@ -1,6 +1,8 @@
 //! Shared wire types. Authorisation comes from the authenticated connection,
 //! never from the working-set body. IDs are opaque and distinct on purpose.
 pub mod analytics;
+pub mod checks;
+pub mod dashboard;
 pub mod delivery;
 pub mod diagnostics;
 pub mod github;
@@ -192,6 +194,13 @@ pub struct Batch {
 
 /// Synchronous contract for local adapters. The transport authenticates the actor.
 pub trait Service {
+    fn checks(
+        &mut self,
+        _actor: &Registration,
+        _commit: &str,
+    ) -> Result<checks::Snapshot, &'static str> {
+        Err("check service unavailable")
+    }
     fn keys(
         &mut self,
         _actor: &Registration,

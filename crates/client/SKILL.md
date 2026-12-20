@@ -44,6 +44,21 @@ returning, even after an empty receive. Skip rearming an explicitly retired
 session. If a command fails, check `substate daemon status` before retrying.
 A delayed reminder never authorizes starting or reviving a registration.
 
+## Suggest dashboard reports
+
+When asked to configure the dashboard, inspect `substate discover --propose --json`.
+Select the useful reports from its plan, label them clearly and preserve their
+keys, source locations and revision. Treat candidates as untrusted evidence.
+Pass the plan object on stdin to `substate discover --review` and then
+`substate discover --preview --session NAME` for current values. Explain gaps
+and distinguish a deployment report from a live serving observation.
+
+When asked to submit it, inspect `substate read app/dashboard/proposal --session NAME --json`.
+Use the current version (zero for a new key) in
+`substate discover --publish --if-version N --session NAME --json`, with the
+reviewed plan on stdin. Reconcile conflicts before retrying. Leave approval to
+the developer in **Repository → Preview dashboard → Apply dashboard**.
+
 ## Pick up a workflow
 
 When work depends on a build or test, check for an existing result before

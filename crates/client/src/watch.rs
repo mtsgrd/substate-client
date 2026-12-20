@@ -6,10 +6,10 @@ use rustix::process::getppid;
 use serde::Serialize;
 use std::io::{self, Read, Write};
 use substate_client::remote::Remote;
-use substate_protocol::SessionId;
 use substate_protocol::keys::{
-    MAX_APP_BYTES, Operation, Record, Source, validate_app_key, validate_key,
+    MAX_APP_BYTES, Operation, Record, Source, readable_key, validate_app_key,
 };
+use substate_protocol::{SessionId, checks};
 
 #[derive(Serialize)]
 pub(super) struct Snapshot<'a> {
@@ -56,30 +56,28 @@ pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> io::Resul
 }
 
 fn emit(key: &str, record: Option<&Record>, out: &mut impl Write) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, &project(key, record)?)?;
+    emit_json(&project(key, record)?, out)
+}
+
+fn emit_json(value: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, value)?;
     writeln!(out)?;
     out.flush()
 }
 
-fn follow(
-    key: &str,
-    mut read: impl FnMut() -> Result<Option<Record>, &'static str>,
+fn poll_snapshots<T>(
+    mut read: impl FnMut() -> Result<T, &'static str>,
     mut pause: impl FnMut(i64) -> io::Result<bool>,
-    out: &mut impl Write,
+    mut accept: impl FnMut(T) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut seen = None;
     let mut delay = 1;
     loop {
         match read() {
             Err("service unavailable") => delay = (delay * 2).min(16),
             Err(error) => return Err(io::Error::other(error)),
-            Ok(record) => {
+            Ok(value) => {
                 delay = 1;
-                let version = record.as_ref().map_or(0, |r| r.version);
-                if seen.is_none_or(|last| version > last) {
-                    emit(key, record.as_ref(), out)?;
-                    seen = Some(version);
-                }
+                accept(value)?;
             }
         }
         if !pause(delay)? {
@@ -88,24 +86,47 @@ fn follow(
     }
 }
 
-fn readable_key(key: &str) -> Result<(), &'static str> {
-    validate_key(key)?;
-    if matches!(
-        key.split('/').next(),
-        Some("branch" | "lease" | "push" | "work")
-    ) {
-        return Err("expected a named status");
-    }
-    Ok(())
+fn follow(
+    key: &str,
+    read: impl FnMut() -> Result<Option<Record>, &'static str>,
+    pause: impl FnMut(i64) -> io::Result<bool>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut seen = None;
+    poll_snapshots(read, pause, |record| {
+        let version = record.as_ref().map_or(0, |r| r.version);
+        if seen.is_none_or(|last| version > last) {
+            emit(key, record.as_ref(), out)?;
+            seen = Some(version);
+        }
+        Ok(())
+    })
 }
 
-pub(super) fn named_key(key: &str) -> Result<(), &'static str> {
-    readable_key(key)?;
-    if key.starts_with("app/") {
-        return Err("expected a named status");
-    }
-    Ok(())
+fn follow_checks(
+    read: impl FnMut() -> Result<checks::Snapshot, &'static str>,
+    pause: impl FnMut(i64) -> io::Result<bool>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let mut last: Option<checks::Snapshot> = None;
+    poll_snapshots(read, pause, |next| {
+        // The stream also advances on unrelated writes. Remember its high
+        // water mark even when the requested checks have not changed.
+        if last.as_ref().is_some_and(|s| next.position < s.position) {
+            return Ok(());
+        }
+        if last
+            .as_ref()
+            .is_none_or(|s| s.status != next.status || s.checks != next.checks)
+        {
+            emit_json(&next, out)?;
+        }
+        last = Some(next);
+        Ok(())
+    })
 }
+
+pub(super) use substate_protocol::keys::named_key;
 
 // Resolve the registration once. A reused session name must never redirect
 // a viewer to another registration. Remote reads stay outside the daemon.
@@ -211,6 +232,10 @@ fn mutation(verb: &str, key: &str, flags: &[&str], input: impl Read) -> io::Resu
 
 pub(super) fn change(verb: &str, key: &str, flags: &[&str], name: &str) -> io::Result<()> {
     let operation = mutation(verb, key, flags, io::stdin().lock())?;
+    write_application(key, operation, name)
+}
+
+pub(super) fn write_application(key: &str, operation: Operation, name: &str) -> io::Result<()> {
     let reader = Reader::open(name)?;
     let remote = reader
         .remote
@@ -288,20 +313,46 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     }
 }
 
-pub(super) fn run(key: &str, name: &str) -> io::Result<()> {
+fn pause_for<'a>(
+    reader: &'a Reader,
+    stdout: &'a io::Stdout,
+) -> impl Fn(i64) -> io::Result<bool> + 'a {
     let caller = getppid();
-    readable_key(key).map_err(io::Error::other)?;
-    let reader = Reader::open(name)?;
-    let stdout = io::stdout();
-    // A closed pipe reports HUP/ERR even when no new version causes a write.
-    let pause = |seconds| {
-        if !connected(&stdout, caller, seconds)? {
+    move |seconds| {
+        if !connected(stdout, caller, seconds)? {
             return Ok(false);
         }
         // Never follow a local name onto a new registration after end.
         reader.active()
-    };
-    follow(key, || reader.status(key), pause, &mut stdout.lock())
+    }
+}
+
+pub(super) fn run(key: &str, name: &str) -> io::Result<()> {
+    readable_key(key).map_err(io::Error::other)?;
+    let reader = Reader::open(name)?;
+    let stdout = io::stdout();
+    follow(
+        key,
+        || reader.status(key),
+        pause_for(&reader, &stdout),
+        &mut stdout.lock(),
+    )
+}
+
+pub(super) fn checks(commit: &str, name: &str, watch: bool) -> io::Result<()> {
+    checks::validate_commit(commit).map_err(io::Error::other)?;
+    let reader = Reader::open(name)?;
+    let remote = reader
+        .remote
+        .as_ref()
+        .ok_or_else(|| io::Error::other("checks require a configured workspace"))?;
+    let read = || remote.check_snapshot(&reader.session, commit);
+    let stdout = io::stdout();
+    if watch {
+        follow_checks(read, pause_for(&reader, &stdout), &mut stdout.lock())
+    } else {
+        emit_json(&read().map_err(io::Error::other)?, &mut stdout.lock())
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +383,48 @@ mod tests {
                 at: 7,
             },
         }
+    }
+
+    #[test]
+    fn checks_ignore_unrelated_positions_but_report_retries_and_removals() {
+        let commit = "a".repeat(40);
+        let empty = |pos| checks::Snapshot::new(&commit, pos, vec![]).unwrap();
+        let passed = |pos, attempt| {
+            let check = checks::Check {
+                name: "test".into(),
+                publisher: "ci".into(),
+                key: "land/topic".into(),
+                status: checks::Status::Passed,
+                version: None,
+                attempt: Some(attempt),
+                link: None,
+            };
+            checks::Snapshot::new(&commit, pos, vec![check]).unwrap()
+        };
+        let mut reads = [
+            Ok(empty(1)),
+            Err("service unavailable"),
+            Ok(empty(3)),
+            Ok(passed(2, 1)),
+            Ok(passed(4, 1)),
+            Ok(passed(5, 1)),
+            Ok(passed(6, 2)),
+            Ok(empty(7)),
+            Err("machine access denied"),
+        ]
+        .into_iter();
+        let mut out = vec![];
+        let error = follow_checks(|| reads.next().unwrap(), |_| Ok(true), &mut out).unwrap_err();
+        assert_eq!(error.to_string(), "machine access denied");
+        let snapshots: Vec<checks::Snapshot> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(snapshots, [empty(1), passed(4, 1), passed(6, 2), empty(7)]);
+        out.clear();
+        assert!(follow_checks(|| Err("denied"), |_| unreachable!(), &mut out).is_err());
+        assert!(out.is_empty());
     }
 
     #[test]

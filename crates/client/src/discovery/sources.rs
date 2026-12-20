@@ -1,0 +1,189 @@
+//! Local evidence for a review, never proof that a job ran. Only retain
+//! locations, recognized kinds and literal keys, never arguments or values.
+use super::{commands, scan::git_bounded};
+use crate::watch::named_key;
+use serde::Serialize;
+use std::{io, path::Path};
+
+#[derive(Clone, Serialize, Debug, Eq, PartialEq)]
+pub(super) struct Candidate {
+    pub(super) path: String,
+    pub(super) line: usize,
+    pub(super) kind: String,
+    pub(super) key: Option<String>,
+}
+
+fn eligible(path: &str) -> bool {
+    if path.len() > 256
+        || !path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/_-.".contains(&c))
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    ![
+        "secret",
+        "credential",
+        "token",
+        "password",
+        "private",
+        "fixture",
+        "vendor/",
+    ]
+    .iter()
+    .any(|name| lower.contains(name))
+        && !lower
+            .split('/')
+            .any(|part| part.starts_with('.') || matches!(part, "test" | "tests"))
+        && ((path.ends_with(".sh") && !path.ends_with("_test.sh"))
+            || matches!(
+                path.rsplit('/').next(),
+                Some("service.yaml" | "deployment.yaml" | "service.yml" | "deployment.yml")
+            ))
+}
+
+fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
+    let webhook = path.ends_with(".sh") && body.contains("SUBSTATE_WEBHOOK_URL");
+    for (index, raw) in body.lines().enumerate() {
+        let line = raw.trim();
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        let mut add = |kind: &str, key: Option<String>| {
+            result.push(Candidate {
+                path: path.into(),
+                line: index + 1,
+                kind: kind.into(),
+                key,
+            });
+        };
+        if !path.ends_with(".sh") {
+            if let Some(key) = line
+                .strip_prefix("- {name: SUBSTATE_SERVING_KEY, value: ")
+                .and_then(|s| s.strip_suffix('}'))
+                && key.starts_with("deploy/")
+                && named_key(key).is_ok()
+            {
+                add("serving", Some(key.into()));
+            }
+            continue;
+        }
+        if webhook && line.starts_with("--data ") && line.contains("${SUBSTATE_WEBHOOK_URL") {
+            add("webhook", None);
+        } else if webhook && line.contains("status \"land/$") {
+            add("landing", None);
+        } else if webhook && line.starts_with("status \"deploy/$") {
+            add("deployment", None);
+        } else if let Some(args) = line
+            .strip_prefix("ops/say.sh state ")
+            .or_else(|| line.strip_prefix("status ").filter(|_| webhook))
+        {
+            let key = args
+                .split_ascii_whitespace()
+                .next()
+                .filter(|s| named_key(s).is_ok());
+            add("status", key.map(String::from));
+        } else if let Some((prefix, args)) = line.split_once(" ops/say.sh ")
+            && prefix.starts_with("ZIRC_")
+        {
+            if args.starts_with("\"$channel\" landing ") {
+                add("landing", None);
+            } else if args.starts_with("\"$(agents)\" deploy ") {
+                add("deployment", None);
+            }
+        } else if line.contains("substate set ") {
+            for key in commands::inspect(line).keys {
+                add("status", Some(key));
+            }
+        }
+    }
+}
+
+fn oid(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
+    let unavailable =
+        || io::Error::other("cannot inspect committed publisher sources within limits");
+    if !oid(revision) {
+        return Err(unavailable());
+    }
+    let tree = git_bounded(root, &["ls-tree", "-rlz", revision], 4 * 1024 * 1024)
+        .ok_or_else(unavailable)?;
+    let mut result = Vec::new();
+    let mut budget = 8 * 1024 * 1024_usize;
+    let mut files = 0;
+    for entry in tree.split_terminator('\0') {
+        let (header, path) = entry.split_once('\t').ok_or_else(unavailable)?;
+        if !eligible(path) {
+            continue;
+        }
+        let mut fields = header.split_ascii_whitespace();
+        if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob") {
+            continue;
+        }
+        let id = fields.next().filter(|id| oid(id)).ok_or_else(unavailable)?;
+        let size = fields
+            .next()
+            .and_then(|n| n.parse::<usize>().ok())
+            .ok_or_else(unavailable)?;
+        if size > 512 * 1024 {
+            continue;
+        }
+        files += 1;
+        if files > 512 {
+            return Err(unavailable());
+        }
+        budget = budget.checked_sub(size).ok_or_else(unavailable)?;
+        let body =
+            git_bounded(root, &["cat-file", "blob", id], size as u64).ok_or_else(unavailable)?;
+        inspect(path, &body, &mut result);
+        if result.len() > 128 {
+            return Err(unavailable());
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_only_literal_keys_and_locations() {
+        let mut found = Vec::new();
+        inspect(
+            "ci/run.sh",
+            "# substate set x ok\nsubstate set ci passed\nops/say.sh state \"$branch\" broken",
+            &mut found,
+        );
+        inspect(
+            "deploy/service.yaml",
+            "- {name: SUBSTATE_SERVING_KEY, value: deploy/web}\n- {name: SUBSTATE_SERVING_KEY, value: deploy/$app}",
+            &mut found,
+        );
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].line, 2);
+        assert_eq!(found[0].key.as_deref(), Some("ci"));
+        assert!(found[1].key.is_none());
+        assert_eq!(found[2].key.as_deref(), Some("deploy/web"));
+    }
+
+    #[test]
+    fn skips_sensitive_and_unrelated_paths() {
+        for path in [
+            "ci/secrets.sh",
+            "deploy/password/service.yaml",
+            "ci/run_test.sh",
+            "test/run.sh",
+            ".env",
+            "README.md",
+            "ci/bad\nname.sh",
+        ] {
+            assert!(!eligible(path));
+        }
+        assert!(eligible("ops/land.sh"));
+    }
+}

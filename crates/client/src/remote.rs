@@ -15,7 +15,7 @@ use std::sync::{
 };
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use substate_protocol::{
-    Batch, Registration, RepositoryId, Service, SessionId, WorkingSet,
+    Batch, Registration, RepositoryId, Service, SessionId, WorkingSet, checks,
     github::{Operation, Record},
     groups::{OPERATOR, PAIRED as GROUPS_PAIRED},
     keys, pairing, public,
@@ -142,6 +142,7 @@ impl Transport {
             }
             ureq::Error::StatusCode(401 | 403) => "machine access denied",
             ureq::Error::StatusCode(400) => "request rejected",
+            ureq::Error::StatusCode(413) => "request exceeds service limits",
             ureq::Error::StatusCode(404) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
                 "unknown workspace group or job. Use substate groups --workspace to check names and substate create-group to create a group"
             }
@@ -356,6 +357,26 @@ impl Remote {
         Ok(response)
     }
 
+    /// A check result can only describe the exact commit requested.
+    pub fn check_snapshot(
+        &self,
+        id: &SessionId,
+        commit: &str,
+    ) -> Result<checks::Snapshot, &'static str> {
+        checks::validate_commit(commit)?;
+        let request = Request::Checks {
+            commit: commit.into(),
+        };
+        let Response::Checks { snapshot } = self.exchange(id, request)? else {
+            return Err("invalid checks response");
+        };
+        let expected = checks::Snapshot::new(commit, snapshot.position, snapshot.checks)?;
+        if snapshot.commit != commit || expected.status != snapshot.status {
+            return Err("invalid checks response");
+        }
+        Ok(expected)
+    }
+
     /// Independent, read-only status lookup for a locally registered session.
     pub fn status(&self, id: &SessionId, key: &str) -> Result<Option<keys::Record>, &'static str> {
         let operation = if key.starts_with("app/") {
@@ -407,6 +428,14 @@ impl Remote {
 }
 
 impl Service for Remote {
+    fn checks(
+        &mut self,
+        actor: &Registration,
+        commit: &str,
+    ) -> Result<checks::Snapshot, &'static str> {
+        self.check_snapshot(&actor.session, commit)
+    }
+
     fn keys(
         &mut self,
         actor: &Registration,

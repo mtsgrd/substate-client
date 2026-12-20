@@ -34,6 +34,7 @@ pub enum Frame<T> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    Checks { commit: String },
     Keys { operation: crate::keys::Operation },
     Repository { operation: crate::github::Operation },
     Report { work: WorkingSet },
@@ -44,6 +45,7 @@ pub enum Request {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
+    Checks { snapshot: crate::checks::Snapshot },
     Keys { records: Vec<crate::keys::Record> },
     Repository { records: Vec<crate::github::Record> },
     Report { position: u64 },
@@ -60,6 +62,15 @@ impl Frame<Request> {
     ) -> Result<Frame<Response>, &'static str> {
         let Self::V1(request) = self;
         let reply = match request {
+            Request::Checks { commit } => {
+                crate::checks::validate_commit(&commit)?;
+                if !matches!(authenticated.scope.audience, crate::Audience::Personal(_)) {
+                    return Err("checks require a personal audience");
+                }
+                Response::Checks {
+                    snapshot: service.checks(authenticated, &commit)?,
+                }
+            }
             Request::Keys { operation } => {
                 operation.validate()?;
                 Response::Keys {

@@ -36,6 +36,12 @@ Substate
       With no pairing or configured service, work stays in memory on this machine.
       In a paired repository, report tracked paths, ranges and Git metadata.
   substate discover [--json]       Inspect Actions jobs and package scripts at HEAD
+  substate discover --propose [--json]   Suggest status reports from committed publishers
+  substate discover --review [--json]    Validate the plan JSON on stdin against HEAD
+  substate discover --publish --if-version N --session NAME --json
+      Submit the reviewed plan on stdin for dashboard approval. Use 0 for a new proposal.
+  substate discover --preview --session NAME [--json]
+      Read live statuses for the plan on stdin. No changes or subscriptions.
   substate discover --bazel PATH [--json]
       Run Bazel query in a trusted checkout. List test targets affected by a repo-relative file.
       Add --bind NODE KEY to read a result for an affected node. Use --watch to follow it.
@@ -92,6 +98,9 @@ Substate
       Read one non-null JSON value from stdin. Use version 0 for creation.
   substate delete app/KEY [--if-version N] --session NAME --json
       Remove a value and retain its version. Recreate using the returned version.
+  substate checks FULL_SHA [--watch] --json --session NAME
+      Read checks for one exact revision. With --watch print the initial
+      snapshot and changes as JSON Lines. Requires a configured workspace.
   substate watch KEY --session NAME --json
       Follow one status or app/ value in a registered worktree. Print the current
       value (null if absent) and newer versions as JSON Lines. Reads poll
@@ -371,6 +380,15 @@ fn login(words: &[&str]) -> io::Result<()> {
 
 fn watch_command(args: &[&str]) -> io::Result<()> {
     match args {
+        ["checks", commit, flags @ .., "--json", "--session", name]
+        | ["checks", commit, flags @ .., "--session", name, "--json"]
+            if matches!(flags, [] | ["--watch"]) =>
+        {
+            watch::checks(commit, name, !flags.is_empty())
+        }
+        ["checks", ..] => Err(io::Error::other(
+            "usage: substate checks FULL_SHA [--watch] --json --session NAME",
+        )),
         ["watch-file", path, "--json"] => watch::file(path, &identity::default_session()?.0),
         ["watch-file", path, "--session", name, "--json"]
         | ["watch-file", path, "--json", "--session", name] => watch::file(path, name),
@@ -415,7 +433,7 @@ fn run(args: &[&str]) -> io::Result<()> {
                 "usage: substate write|delete app/KEY [--if-version N] --session NAME --json",
             ));
         }
-        ["watch" | "watch-file", ..] => return watch_command(args),
+        ["watch" | "watch-file" | "checks", ..] => return watch_command(args),
         ["public", words @ .., "--session", name] => return public::run(words, name),
         ["--serve-local"] => {
             rustix::process::setsid()?;

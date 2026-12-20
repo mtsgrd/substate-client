@@ -12,6 +12,10 @@ const MAX_CALLS: usize = 64;
 const MAX_PUBLISHERS: usize = 64;
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
+    git_bounded(root, args, MAX_BYTES)
+}
+
+pub(super) fn git_bounded(root: &Path, args: &[&str], limit: u64) -> Option<String> {
     let mut child = Command::new("git")
         .current_dir(root)
         .env_clear()
@@ -31,9 +35,9 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     let result = child
         .stdout
         .take()?
-        .take(MAX_BYTES + 1)
+        .take(limit + 1)
         .read_to_string(&mut output);
-    if child.wait().ok()?.success() && result.ok()? as u64 <= MAX_BYTES {
+    if child.wait().ok()?.success() && result.ok()? as u64 <= limit {
         Some(output)
     } else {
         None

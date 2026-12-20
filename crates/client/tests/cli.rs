@@ -1338,3 +1338,32 @@ fn login_routes_linked_worktrees_without_replacing_the_first_pairing() {
     assert!(login(&second.linked).contains("fresh private"));
     assert_eq!(fs::read(home.join("paired.json")).unwrap(), primary);
 }
+
+#[test]
+fn checks_validate_revision_and_require_live_registration_before_output() {
+    let run = Run::new();
+    let sha = "a".repeat(40);
+    for (args, reason) in [
+        (
+            vec!["checks", "abc", "--json", "--session", "tester"],
+            "full lowercase commit",
+        ),
+        (
+            vec!["checks", &sha, "--session", "tester", "--json"],
+            "live worktree",
+        ),
+        (
+            vec!["checks", &sha, "--watch", "--json", "--session", "tester"],
+            "live worktree",
+        ),
+        (
+            vec!["checks", &sha, "--watch", "--json"],
+            "usage: substate checks",
+        ),
+    ] {
+        let result = finish(run.start(&args));
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+    }
+}

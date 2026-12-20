@@ -3,9 +3,12 @@ mod actions;
 mod bazel;
 mod bound;
 mod commands;
+mod config;
 mod parse;
+mod review;
 mod scan;
 mod scripts;
+mod sources;
 mod suggest;
 
 use scan::scan;
@@ -114,6 +117,14 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
         false
     };
     let args = options.as_slice();
+    if matches!(
+        args,
+        ["--propose" | "--review" | "--preview" | "--publish", ..]
+    ) {
+        let (root, _) =
+            crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+        return config::run(&root, args, json);
+    }
     let (path, args) = match args {
         ["--bazel", path, rest @ ..]
             if !path.starts_with("--") && matches!(rest, [] | ["--bind", ..]) =>

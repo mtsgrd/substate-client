@@ -125,6 +125,25 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+pub fn readable_key(key: &str) -> Result<(), &'static str> {
+    validate_key(key)?;
+    if matches!(
+        key.split('/').next(),
+        Some("branch" | "lease" | "push" | "work")
+    ) {
+        return Err("expected a named status");
+    }
+    Ok(())
+}
+
+pub fn named_key(key: &str) -> Result<(), &'static str> {
+    readable_key(key)?;
+    if key.starts_with("app/") {
+        return Err("expected a named status");
+    }
+    Ok(())
+}
+
 pub type AppValue = serde_json::Value;
 
 pub const MAX_APP_BYTES: usize = 16 * 1024;
