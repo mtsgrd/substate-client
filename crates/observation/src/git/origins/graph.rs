@@ -18,6 +18,8 @@ struct Parent<'a> {
 #[derive(PartialEq, Eq)]
 struct Entry<'a> {
     raw: &'a str,
+    old_mode: &'a str,
+    old_object: &'a str,
     mode: &'a str,
     object: &'a str,
 }
@@ -67,7 +69,25 @@ pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
 /// Verify both sides of every changed entry, including mode and deletion.
 /// A matching subject, patch-id or final file alone cannot prove a copy.
 pub(super) fn equivalent(root: &Path, pairs: &BTreeMap<&str, &str>) -> Option<super::Origins> {
-    let ids: BTreeSet<_> = pairs.iter().flat_map(|(&a, &b)| [a, b]).collect();
+    let ids = pairs.iter().flat_map(|(&a, &b)| [a, b]).collect();
+    let (edges, raw) = comparisons(root, ids)?;
+    let graph = parse(utf8(&raw).ok()?, &edges)?;
+    let mut verified = super::Origins::new();
+    for (&picked, &source) in pairs {
+        if let (Some([copy]), Some([original])) = (
+            graph.get(picked).map(Vec::as_slice),
+            graph.get(source).map(Vec::as_slice),
+        ) && !copy.changed.is_empty()
+            && copy.changed == original.changed
+            && !pairs.contains_key(source)
+        {
+            verified.insert(picked.into(), source.into());
+        }
+    }
+    Some(verified)
+}
+
+fn comparisons(root: &Path, ids: BTreeSet<&str>) -> Option<(String, Vec<u8>)> {
     if ids.is_empty() {
         return None;
     }
@@ -83,20 +103,84 @@ pub(super) fn equivalent(root: &Path, pairs: &BTreeMap<&str, &str>) -> Option<su
         .map(|row| format!("{row}\n"))
         .collect();
     let raw = compare(root, &edges)?;
+    Some((edges, raw))
+}
+
+/// Advance through fully verified commits, then keep the verified paths
+/// of the first partial commit. Never skip past unresolved local changes.
+pub(super) fn landing(root: &Path, pairs: &[(&str, &str)]) -> Option<super::picks::Published> {
+    let ids = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let (edges, raw) = comparisons(root, ids)?;
     let graph = parse(utf8(&raw).ok()?, &edges)?;
-    let mut verified = super::Origins::new();
-    for (&picked, &source) in pairs {
-        if let (Some([copy]), Some([original])) = (
-            graph.get(picked).map(Vec::as_slice),
-            graph.get(source).map(Vec::as_slice),
-        ) && !copy.changed.is_empty()
-            && copy.changed == original.changed
-            && !pairs.contains_key(source)
-        {
-            verified.insert(picked.into(), source.into());
+    let mut result = super::picks::Published::default();
+    let mut budget = 32;
+    for &(local, upstream) in pairs {
+        let (Some([topic]), Some([main])) = (
+            graph.get(local).map(Vec::as_slice),
+            graph.get(upstream).map(Vec::as_slice),
+        ) else {
+            break;
+        };
+        let mut verified = BTreeSet::new();
+        for (&path, change) in &topic.changed {
+            let coordinate = match main.changed.get(path) {
+                Some(other) if change == other => upstream,
+                // A clean replay proves publication, but line numbers in
+                // the local file may differ from the published version.
+                Some(other) if replayed(root, change, other, &mut budget) => local,
+                _ => continue,
+            };
+            verified.insert(path.to_owned());
+            result.paths.insert(path.into(), coordinate.into());
         }
+        if verified.len() != topic.changed.len() {
+            if !verified.is_empty() {
+                result.partial = Some((local.into(), verified));
+            }
+            break;
+        }
+        result.end = Some(local.into());
     }
-    Some(verified)
+    (!result.paths.is_empty()).then_some(result)
+}
+
+// Only ordinary text modifications with unchanged modes are eligible.
+// stdout keeps replay read-only. Conflicts, unsupported Git, large output
+// and missing objects all leave this path visible.
+fn replayed(root: &Path, local: &Entry, main: &Entry, budget: &mut usize) -> bool {
+    if *budget == 0
+        || !matches!(local.mode, "100644" | "100755")
+        || local.mode != main.mode
+        || local.old_mode != local.mode
+        || main.old_mode != main.mode
+        || local.old_object == main.old_object
+    {
+        return false;
+    }
+    *budget -= 1;
+    let merge = |ours: &str, ancestor: &str, theirs: &str, expected: &str| {
+        let merged = bounded(
+            git(root).args([
+                "--no-replace-objects",
+                "merge-file",
+                "--object-id",
+                "-p",
+                ours,
+                ancestor,
+                theirs,
+            ]),
+            "",
+        )?;
+        let published = bounded(
+            git(root).args(["--no-replace-objects", "cat-file", "blob", expected]),
+            "",
+        )?;
+        Some(merged == published)
+    };
+    // Undoing the topic must also reproduce the upstream parent. This
+    // excludes changes already present on both sides before the replay.
+    merge(local.object, local.old_object, main.old_object, main.object) == Some(true)
+        && merge(main.object, local.object, local.old_object, main.old_object) == Some(true)
 }
 
 fn compare(root: &Path, edges: &str) -> Option<Vec<u8>> {
@@ -164,12 +248,16 @@ fn parse<'a>(raw: &'a str, edges: &str) -> Option<Graph<'a>> {
                 .trim_start()
                 .strip_prefix(':')?
                 .split_ascii_whitespace();
-            let mode = attrs.nth(1)?;
-            let object = attrs.nth(1)?;
+            let old_mode = attrs.next()?;
+            let mode = attrs.next()?;
+            let old_object = attrs.next()?;
+            let object = attrs.next()?;
             changed.insert(
                 fields.next()?,
                 Entry {
                     raw: record.trim_start(),
+                    old_mode,
+                    old_object,
                     mode,
                     object,
                 },

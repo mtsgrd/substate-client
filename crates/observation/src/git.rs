@@ -161,31 +161,39 @@ impl Checkout {
         let selected = comparison.resolve(&self.root)?;
         let git = selected.context(&self.root, &state)?;
         let (base, tip) = selected.merge_base(&self.root, &state.head)?;
-        let (base, copies) = self.landing.resolve(&self.root, &base, &state.head, &tip);
-        // A staged edit remains live even when the file on disk has been
-        // restored to its base contents. Both views use base coordinates.
+        let landed = self.landing.resolve(&self.root, &base, &state.head, &tip);
+        // A partial landing advances only its verified paths. Compare
+        // both index and disk to detect even a return to the fork.
+        let base = landed.end.as_deref().unwrap_or(&base);
         let mut insertions = BTreeMap::new();
-        let mut files = Self::tracked(
+        let mut files = Self::changes(
             &self.root,
             base,
-            false,
-            fingerprints.as_deref_mut(),
-            Some(&mut insertions),
+            fingerprints.as_deref_mut().map(|fp| (base, fp)),
+            &mut insertions,
+            |path| {
+                landed
+                    .partial
+                    .as_ref()
+                    .is_none_or(|(_, paths)| !paths.contains(path))
+            },
         )?;
-        for (path, staged) in Self::tracked(&self.root, base, true, None, None)? {
-            let current = files.entry(path).or_default();
-            if let Some(staged) = staged {
-                merge_lines(current.get_or_insert_default(), staged);
-            }
+        if let Some((end, paths)) = &landed.partial {
+            files.extend(Self::changes(
+                &self.root,
+                end,
+                fingerprints.as_deref_mut().map(|fp| (base, fp)),
+                &mut insertions,
+                |path| paths.contains(path),
+            )?);
         }
-        // Never consider paths contributed only by the untracked scan.
         let evidence = self.history.clean(&self.root, base, &state.head, &files);
         let mut bases = self.bases.of(&self.root, base, &files);
-        // Peers based on the published copy use its commit ID for the
-        // same line coordinates. Never substitute the entire upstream tree.
-        for id in bases.values_mut() {
-            if let Some(published) = copies.get(id) {
-                id.clone_from(published);
+        for (path, lines) in &files {
+            if lines.is_some()
+                && let Some(id) = landed.paths.get(path)
+            {
+                bases.insert(path.clone(), id.clone());
             }
         }
         if let Some(fingerprints) = fingerprints {
@@ -226,12 +234,30 @@ impl Checkout {
         Ok(work)
     }
 
+    fn changes(
+        root: &Path,
+        base: &str,
+        fingerprints: Option<(&str, &mut Fingerprints)>,
+        insertions: &mut BTreeMap<String, Vec<Lines>>,
+        include: impl Fn(&str) -> bool,
+    ) -> io::Result<Files> {
+        let mut files = Self::tracked(root, base, false, fingerprints, Some(insertions), &include)?;
+        for (path, staged) in Self::tracked(root, base, true, None, None, &include)? {
+            let current = files.entry(path).or_default();
+            if let Some(staged) = staged {
+                merge_lines(current.get_or_insert_default(), staged);
+            }
+        }
+        Ok(files)
+    }
+
     fn tracked(
         root: &Path,
         base: &str,
         cached: bool,
-        fingerprints: Option<&mut Fingerprints>,
+        fingerprints: Option<(&str, &mut Fingerprints)>,
         insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
+        include: &dyn Fn(&str) -> bool,
     ) -> io::Result<Files> {
         let mut cmd = git(root);
         // Even with --no-optional-locks Git can refresh its stat cache
@@ -260,9 +286,9 @@ impl Checkout {
             .spawn()?;
         let files = parse_diff(
             BufReader::new(child.stdout.take().unwrap()),
-            base,
             fingerprints,
             insertions,
+            include,
         );
         let status = child.wait()?;
         if !status.success() {
@@ -339,9 +365,9 @@ fn merge_lines(current: &mut Vec<Lines>, staged: Vec<Lines>) {
 // actual patch order. Both name paths verbatim with NUL delimiters.
 fn parse_diff(
     mut input: impl BufRead,
-    base: &str,
-    mut fingerprints: Option<&mut Fingerprints>,
+    mut fingerprints: Option<(&str, &mut Fingerprints)>,
     mut insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
+    include: &dyn Fn(&str) -> bool,
 ) -> io::Result<Files> {
     let mut files = Files::new();
     let mut modes = BTreeMap::new();
@@ -369,8 +395,11 @@ fn parse_diff(
             .ok_or_else(invalid_git_output)?;
         let (regular, type_change) = modes.remove(path).ok_or_else(invalid_git_output)?;
         let path = utf8(path)?.to_owned();
-        files.insert(path.clone(), None);
-        records.push(regular.then_some(path));
+        let selected = include(&path);
+        if selected {
+            files.insert(path.clone(), None);
+        }
+        records.push((selected && regular).then_some(path));
         // Git prints a type change as separate deletion and addition patches.
         if type_change {
             records.push(None);
@@ -408,7 +437,7 @@ fn parse_diff(
             };
             let ranges = files.get_mut(path).ok_or_else(invalid_git_output)?;
             ranges.get_or_insert_with(Vec::new).push(lines);
-            if let Some(evidence) = &mut fingerprints {
+            if let Some((base, evidence)) = &mut fingerprints {
                 evidence.record(base, path, lines, &mut input)?;
             }
         }

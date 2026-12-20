@@ -116,3 +116,71 @@ fn two_matching_starts_leave_the_branch_visible() {
     assert_eq!(work.base, repo.base);
     assert!(work.files.contains_key(FILE));
 }
+
+#[test]
+fn independent_edits_in_the_same_file_survive_a_rebase_without_stale_warnings() {
+    let repo = Repo::new();
+    let local = ORIGINAL.replace("six", "six changed");
+    repo.write(FILE, &local);
+    repo.write("old", "also landed\n");
+    repo.git(&["commit", "-am", "both paths"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    fs::write(repo.main.join(FILE), format!("extra\n{ORIGINAL}")).unwrap();
+    let published = land(&repo);
+    let mut observer = repo.observe();
+    assert!(observer.rescan().unwrap().files.is_empty());
+
+    repo.write(FILE, ORIGINAL);
+    repo.write("old", "old\n");
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.files[FILE], Some(vec![lines(6, 6)]));
+    // The upstream insertion shifts line numbers. Only the exact sibling
+    // can safely share its published line coordinates.
+    assert_eq!(work.bases[FILE], head);
+    assert_eq!(work.bases["old"], published);
+}
+
+#[test]
+fn a_conflicting_file_does_not_bring_back_its_landed_sibling() {
+    let repo = Repo::new();
+    repo.write(FILE, &ORIGINAL.replace("two", "topic"));
+    repo.write("old", "published\n");
+    repo.git(&["commit", "-am", "two files"]);
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "upstream")).unwrap();
+    git(&repo.main, &["commit", "-am", "overlapping edit"]);
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "resolution")).unwrap();
+    fs::write(repo.main.join("old"), "published\n").unwrap();
+    git(&repo.main, &["commit", "-a", "-C", "topic"]);
+    let mut observer = repo.observe();
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.files.len(), 1);
+    assert_eq!(work.files[FILE], Some(vec![lines(2, 2)]));
+    assert_eq!(work.bases[FILE], repo.base);
+
+    // Reverting the verified sibling to the fork is still new work.
+    repo.write("old", "old\n");
+    repo.git(&["add", "old"]);
+    repo.write("old", "published\n");
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.files.len(), 2);
+    assert_eq!(work.bases["old"], repo.git(&["rev-parse", "main"]));
+    assert!(!work.origins.contains_key("old"));
+}
+
+#[test]
+fn an_edit_already_in_the_parent_does_not_prove_the_whole_patch_landed() {
+    let repo = Repo::new();
+    let shared = ORIGINAL.replace("two", "shared");
+    let local = shared.replace("six", "topic");
+    repo.write(FILE, &local);
+    repo.git(&["commit", "-am", "both changes"]);
+    fs::write(repo.main.join(FILE), shared).unwrap();
+    git(&repo.main, &["commit", "-am", "independent first change"]);
+    fs::write(repo.main.join(FILE), local).unwrap();
+    git(&repo.main, &["commit", "-a", "-C", "topic"]);
+
+    // A forward merge alone gives the same final bytes. Undoing the
+    // topic would also undo the independently published first change.
+    let work = repo.observe().rescan().unwrap();
+    assert_eq!(work.files[FILE], Some(vec![lines(2, 2), lines(6, 6)]));
+}

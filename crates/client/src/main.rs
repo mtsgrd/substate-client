@@ -87,7 +87,9 @@ Substate
       Create a workspace group before using it. Plain names are personal.
       Only the organisation owner can create a shared group such as
       org/123/name. Replace 123 with the organisation ID.
-  substate run --workspace NAME -- CMD [ARG ...]
+  substate run --workspace NAME --repository OWNER/REPO --personal -- CMD [ARG ...]
+  substate run --workspace org/ID/NAME --repository OWNER/REPO -- CMD [ARG ...]
+      Match the tracking remote or origin. Ask if either scope is unclear.
       Wait for a slot, then run CMD locally. Command arguments stay private.
       Accepted members can run jobs using the full name, e.g. org/123/name.
   substate groups --local

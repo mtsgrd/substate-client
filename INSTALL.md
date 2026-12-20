@@ -284,10 +284,18 @@ honours `DO_NOT_TRACK`.
   After a sign-in, pages loaded in that browser use the account's derived
   value instead, the same one the CLI sends, and keep it after sign-out.
   Neither names an account, and clearing site data removes it.
+- On the homepage and dashboard, PostHog's browser SDK also records page
+  views and clicks under the same ID and the same switch. substate.dev
+  serves the script itself, and the browser sends its events straight to
+  PostHog EU, which therefore receives the IP address. They carry the
+  page's address, which on the dashboard includes a repository's ID, the
+  referring site, the browser, and the text of what was clicked, which can
+  include repository and file names. The SDK never records typed values,
+  sets no cookie and keeps nothing in the browser.
 
-The service forwards only these events. Analytics exclude account names and IDs,
-repository names, paths, command arguments, error text, codes, URLs, source,
-prompts and diagnostics. There is no session replay.
+The relayed counts exclude account names and IDs, repository names, paths,
+command arguments, error text, codes, URLs, source, prompts and
+diagnostics. There is no session replay.
 
 ## Pair a worktree with a personal workspace
 

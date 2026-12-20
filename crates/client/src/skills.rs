@@ -13,6 +13,10 @@ const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 // a version string or a marker alongside a potentially edited guide.
 const PREVIOUS: &[(u64, &str)] = &[
     (
+        8438,
+        "8439211b194fa52bdfda0322ede9bdb0b6e68e612c6f870fdb301730c4d7f8b9",
+    ),
+    (
         3372,
         "9a24e51af0e6c31398be1f77da4340a0a372453df0506611d727ff52c59e367e",
     ),

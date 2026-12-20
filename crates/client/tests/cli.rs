@@ -821,8 +821,15 @@ fn group_commands_require_a_scope_and_never_fall_back_to_local_execution() {
         .output()
         .unwrap();
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("substate login"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("--repository"));
     assert!(!marker.exists() && !run.home.join("daemon.sock").exists());
+    let offline = run
+        .command(&["groups", "--workspace"])
+        .env_remove("SUBSTATE_FIXTURE")
+        .output()
+        .unwrap();
+    assert!(!offline.status.success());
+    assert!(String::from_utf8_lossy(&offline.stderr).contains("substate login"));
 }
 
 #[test]

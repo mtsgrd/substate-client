@@ -141,7 +141,18 @@ Use the exact status key agreed with the other sessions.
   the session’s advice subscription. Regular advice can also wake it.
   Read the current status after waking.
 
-Use concurrency groups to limit how many commands run at once.
+## Workspace runs
+
+Confirm the repository and queue independently before running a command.
+If several repositories share a name, ask for the owner. If several
+organisations share a queue name, ask which organisation. Neither the
+current checkout nor a matching organisation name resolves the other
+choice. Stop and ask when either choice is unclear, including after a
+scope error. Never retry by guessing.
+
+Use `substate groups --workspace` to check the exact name. For a personal
+queue use `substate run --workspace NAME --repository OWNER/REPO --personal -- CMD`.
+For a shared queue use `substate run --workspace org/ID/NAME --repository OWNER/REPO -- CMD`.
 
 ## Work and retirement
 

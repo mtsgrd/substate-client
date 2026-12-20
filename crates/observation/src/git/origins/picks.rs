@@ -120,42 +120,42 @@ fn trailer(message: &str) -> Option<&str> {
         .strip_suffix(')')
 }
 
-/// Cache only immutable commit evidence. The index and disk are still
-/// compared against the local end of the landed prefix on every scan.
+#[derive(Default)]
+pub(in crate::git) struct Published {
+    pub end: Option<String>,
+    pub paths: Origins,
+    pub partial: Option<(String, BTreeSet<String>)>,
+}
+
+/// Cache immutable evidence only. Always scan the current index and disk.
 #[derive(Default)]
 pub(in crate::git) struct Landing {
     head: String,
     tip: String,
     base: String,
-    end: String,
-    copies: Origins,
+    published: Published,
 }
 
 impl Landing {
-    pub(in crate::git) fn resolve<'a>(
-        &'a mut self,
+    pub(in crate::git) fn resolve(
+        &mut self,
         root: &Path,
         base: &str,
         head: &str,
         tip: &str,
-    ) -> (&'a str, &'a Origins) {
+    ) -> &Published {
         if self.head != head || self.tip != tip || self.base != base {
+            let published = (head != base && tip != base)
+                .then(|| landed_prefix(root, base, head, tip))
+                .flatten();
             *self = Self {
                 head: head.into(),
                 tip: tip.into(),
                 base: base.into(),
-                end: base.into(),
-                copies: Origins::new(),
+                published: published.unwrap_or_default(),
             };
-            if head != base
-                && tip != base
-                && let Some((end, copies)) = landed_prefix(root, base, head, tip)
-            {
-                self.copies = copies;
-                self.end = end;
-            }
         }
-        (&self.end, &self.copies)
+        &self.published
     }
 }
 
@@ -194,7 +194,7 @@ fn upstream_window(root: &Path, range: &str, topic: &[Commit<'_>]) -> Option<Vec
     )
 }
 
-fn landed_prefix(root: &Path, base: &str, head: &str, tip: &str) -> Option<(String, Origins)> {
+fn landed_prefix(root: &Path, base: &str, head: &str, tip: &str) -> Option<Published> {
     let local = graph::bounded(
         log(root, FORMAT).args(["--first-parent", "-n129", &format!("{base}..{head}"), "--"]),
         "",
@@ -213,22 +213,12 @@ fn landed_prefix(root: &Path, base: &str, head: &str, tip: &str) -> Option<(Stri
     if starts.next().is_some() {
         return None;
     }
-    // A rebase preserves author, date and message. Require an unbroken
-    // sequence of exact parent-to-child changes too, never just patch IDs.
-    let pairs = topic
+    // Metadata selects candidates only. Verify each path against Git.
+    let pairs: Vec<_> = topic
         .iter()
         .zip(main[..=start].iter().rev())
         .take_while(|(a, b)| matches(a, b))
         .map(|(a, b)| (a.id, b.id))
         .collect();
-    let mut copies = graph::equivalent(root, &pairs)?;
-    let count = topic
-        .iter()
-        .take_while(|c| copies.contains_key(c.id))
-        .count();
-    let end = topic.get(count.checked_sub(1)?)?;
-    for c in &topic[count..] {
-        copies.remove(c.id);
-    }
-    Some((end.id.into(), copies))
+    graph::landing(root, &pairs)
 }

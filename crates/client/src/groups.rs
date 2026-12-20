@@ -53,6 +53,29 @@ pub fn manage(words: &[&str]) -> io::Result<()> {
     write!(io::stdout().lock(), "{}", output::groups(&records))
 }
 
+const SCOPE: &str = concat!(
+    "Supply --repository OWNER/REPO and either --personal for a plain queue ",
+    "or the full org/ID/NAME for a shared queue. ",
+    "If a repository name has several owners, ask which owner. ",
+    "If several organisations have that queue, ask which organisation. ",
+    "Do not guess from the current checkout or use one choice to infer the other."
+);
+
+fn check_scope(name: &str, options: &[&str]) -> io::Result<()> {
+    let repository = match options {
+        ["--repository", repo, "--personal"] if !name.starts_with("org/") => *repo,
+        ["--repository", repo] if name.starts_with("org/") => *repo,
+        _ => return Err(io::Error::other(SCOPE)),
+    };
+    let checkout = substate_observation::repository_name(&std::env::current_dir()?);
+    if checkout.as_deref() != Some(repository) {
+        return Err(io::Error::other(format!(
+            "cannot verify --repository against this checkout's tracking remote or origin. {SCOPE}"
+        )));
+    }
+    Ok(())
+}
+
 pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
     if command.first().is_none_or(|arg| arg.is_empty()) {
         return Err(io::Error::other("expected a command after --"));
@@ -66,8 +89,9 @@ pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
             }
             local_groups::run(name, limit, command).map_err(io::Error::other)
         }
-        ["--workspace", name] => {
+        ["--workspace", name, options @ ..] => {
             groups::validate_name(name).map_err(io::Error::other)?;
+            check_scope(name, options)?;
             let job = unique_id().map_err(io::Error::other)?;
             let remote = workspace()?;
             let _stream = remote.admit(name, &job)?;
