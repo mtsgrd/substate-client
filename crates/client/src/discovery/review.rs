@@ -15,7 +15,7 @@ pub(super) fn validate(plan: &Plan, revision: &str, candidates: &[Candidate]) ->
                 && source.key.as_deref() == Some(report.key.as_str())
         }) {
             return Err(io::Error::other(
-                "no matching literal publisher at the proposed path and line",
+                "no matching publisher evidence at the proposed path and line",
             ));
         }
     }

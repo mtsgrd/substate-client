@@ -169,11 +169,11 @@ fn render(
         }
     }
     if plan.reports.is_empty() {
-        writeln!(out, "No literal status keys found.")?;
+        writeln!(out, "No status keys resolved.")?;
     }
     writeln!(
         out,
-        "{} source locations. Inspect --json for evidence and unresolved keys.",
+        "{} source candidates. Inspect --json for evidence and unresolved keys.",
         count
     )
 }

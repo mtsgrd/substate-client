@@ -1,5 +1,8 @@
 //! Local evidence for a review, never proof that a job ran. Only retain
-//! locations, recognized kinds and literal keys, never arguments or values.
+//! locations, recognized kinds and resolved keys, never arguments or values.
+mod loops;
+mod zirc;
+
 use super::{commands, scan::git_bounded};
 use crate::watch::named_key;
 use serde::Serialize;
@@ -13,6 +16,13 @@ pub(super) struct Candidate {
     pub(super) key: Option<String>,
 }
 
+fn sensitive(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    ["secret", "credential", "token", "password", "private"]
+        .iter()
+        .any(|name| lower.contains(name))
+}
+
 fn eligible(path: &str) -> bool {
     if path.len() > 256
         || !path
@@ -22,17 +32,9 @@ fn eligible(path: &str) -> bool {
         return false;
     }
     let lower = path.to_ascii_lowercase();
-    ![
-        "secret",
-        "credential",
-        "token",
-        "password",
-        "private",
-        "fixture",
-        "vendor/",
-    ]
-    .iter()
-    .any(|name| lower.contains(name))
+    !sensitive(&lower)
+        && !lower.contains("fixture")
+        && !lower.contains("vendor/")
         && !lower
             .split('/')
             .any(|part| part.starts_with('.') || matches!(part, "test" | "tests"))
@@ -113,6 +115,9 @@ pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
     let tree = git_bounded(root, &["ls-tree", "-rlz", revision], 4 * 1024 * 1024)
         .ok_or_else(unavailable)?;
     let mut result = Vec::new();
+    // Retain only the three bounded blobs needed for cross-file evidence.
+    let (mut land, mut lib, mut say) = (String::new(), String::new(), String::new());
+    let mut generated = Vec::new();
     let mut budget = 8 * 1024 * 1024_usize;
     let mut files = 0;
     for entry in tree.split_terminator('\0') {
@@ -140,11 +145,50 @@ pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
         let body =
             git_bounded(root, &["cat-file", "blob", id], size as u64).ok_or_else(unavailable)?;
         inspect(path, &body, &mut result);
-        if result.len() > 128 {
+        if path.ends_with(".sh") {
+            generated.extend(resolved(path, "status", loops::resolve(&body)));
+        }
+        match path {
+            "ops/land.sh" => land = body,
+            "ops/lib.sh" => lib = body,
+            "ops/say.sh" => say = body,
+            _ => (),
+        }
+        if result.len() + generated.len() > 128 {
             return Err(unavailable());
         }
     }
+    // Prefer direct evidence for duplicate keys and for limited dashboard slots.
+    result.extend(resolved(
+        "ops/land.sh",
+        "status",
+        zirc::outages(&land, &say),
+    ));
+    result.extend(generated);
+    result.extend(resolved(
+        "ops/lib.sh",
+        "deployment",
+        zirc::deployments(&lib, &say),
+    ));
+    if result.len() > 128 {
+        return Err(unavailable());
+    }
     Ok(result)
+}
+
+fn resolved<'a>(
+    path: &'a str,
+    kind: &'a str,
+    rows: Vec<(usize, String)>,
+) -> impl Iterator<Item = Candidate> + 'a {
+    rows.into_iter()
+        .filter(|(_, key)| !sensitive(key) && named_key(key).is_ok())
+        .map(move |(line, key)| Candidate {
+            path: path.into(),
+            line,
+            kind: kind.into(),
+            key: Some(key),
+        })
 }
 
 #[cfg(test)]
