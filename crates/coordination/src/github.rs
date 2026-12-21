@@ -6,7 +6,7 @@ mod notices;
 use checks::Branch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use substate_protocol::github::{Change, Fact, Kind, Notice, Operation, Record, Status};
+use substate_protocol::github::{Change, Fact, Notice, Operation, Record, Status};
 use substate_protocol::{SessionId, WorkingSet, keys::BUILT_IN};
 
 type Active = BTreeMap<SessionId, WorkingSet>;
@@ -16,7 +16,7 @@ type Deliveries = Vec<(SessionId, Notice)>;
 pub struct State {
     default_branch: String,
     branches: BTreeMap<String, Branch>,
-    since_green: BTreeSet<String>,
+    /// Sessions told the default branch is red, to be told when it recovers.
     informed: BTreeSet<SessionId>,
     health_position: u64,
     #[serde(default)]
@@ -67,9 +67,20 @@ impl State {
                         self.reset_health();
                     }
                     if !deleted {
-                        self.since_green.extend(files.keys().cloned());
                         deliveries.extend(target.landed(active, before, files));
                     }
+                } else if self.health() == Status::Red
+                    && let Some((_, head)) = self.default_head()
+                {
+                    let (branch, head) = (self.default_branch.clone(), head.to_owned());
+                    let red = notices::Target {
+                        slug: &fact.slug,
+                        branch: &branch,
+                        head: &head,
+                        position,
+                        default: true,
+                    };
+                    deliveries.extend(target.builds_on_red(active, &red, &mut self.informed));
                 }
             }
             Change::Check {
@@ -92,18 +103,12 @@ impl State {
             self.health_position = position;
         }
         if let Some((_, push)) = self.branches[branch].current() {
-            deliveries.extend(target.checks(
-                active,
-                push.status(),
-                &self.since_green,
-                &mut self.informed,
-            ));
+            deliveries.extend(target.checks(active, push.status(), &mut self.informed));
         }
         deliveries
     }
 
     fn reset_health(&mut self) {
-        self.since_green.clear();
         self.informed.clear();
     }
 
@@ -180,6 +185,7 @@ impl State {
                 let built_in = substate_protocol::keys::BuiltIn {
                     value: word.into(),
                     commit: Some(head.into()),
+                    about: None,
                 };
                 (check_word(name), built_in)
             })
@@ -197,6 +203,7 @@ impl State {
                     .or_insert_with(|| substate_protocol::keys::BuiltIn {
                         value: sha.into(),
                         commit: Some(sha.into()),
+                        about: None,
                     });
             }
         }
@@ -219,10 +226,14 @@ impl State {
                 Status::Unknown => "unknown",
             };
             if word.len() <= 160 {
+                // A result wakes the one session sitting on that head; a
+                // push, still pending, wakes no one.
+                let result = matches!(health, "red" | "green");
                 keys.entry(word)
                     .or_insert_with(|| substate_protocol::keys::BuiltIn {
                         value: health.into(),
                         commit: Some(head.into()),
+                        about: result.then(|| (name.clone(), head.to_owned())),
                     });
             }
         }
@@ -236,7 +247,7 @@ impl State {
         };
         vec![
             Record {
-                key: format!("{BUILT_IN}/{HEADS}/{}", branch_words(&self.default_branch)),
+                key: head_key(&self.default_branch),
                 head: head.into(),
                 status: Status::Unknown,
                 position: branch.position,
@@ -311,32 +322,6 @@ impl State {
             .filter(|record| key.is_none_or(|key| record.key == key))
             .collect()
     }
-
-    /// Filter one recipient's pending history without consuming deferred notes.
-    pub fn current(&self, mut notices: Vec<Notice>) -> Vec<Notice> {
-        notices.retain(|notice| {
-            let Some(branch) = self.branches.get(&notice.branch) else {
-                return false;
-            };
-            let Some((head, push)) = branch.current() else {
-                return false;
-            };
-            if head != notice.head {
-                return false;
-            }
-            let default = notice.branch == self.default_branch;
-            let current = push.position == Some(notice.position);
-            match notice.kind {
-                Kind::Landed => default && branch.position == notice.position,
-                Kind::Red => current && default && push.health() == Status::Red,
-                Kind::Green => current && default && push.health() == Status::Green,
-                Kind::Failed => current && push.status() == Status::Failed,
-                Kind::Passed => current && push.status() == Status::Passed,
-            }
-        });
-        notices.sort_by_key(|notice| !notice.wake);
-        notices
-    }
 }
 
 fn push_record(head: &str, position: u64, status: Status) -> Record {
@@ -356,7 +341,13 @@ pub const CHECKS: &str = "checks";
 /// The family of built-in keys for each branch's head commit.
 pub const HEADS: &str = "heads";
 /// The family of built-in keys for the default branch's health.
-pub const HEALTH: &str = "health";
+pub use substate_protocol::keys::HEALTH;
+
+/// The built-in key holding a branch's head commit, as clients read it.
+#[must_use]
+pub fn head_key(branch: &str) -> String {
+    format!("{BUILT_IN}/{HEADS}/{}", branch_words(branch))
+}
 
 /// A branch name as key words: each part between slashes as a check's name
 /// is made one. `Topic/Login Fix` is `topic/login-fix`.

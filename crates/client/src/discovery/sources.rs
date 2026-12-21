@@ -4,7 +4,7 @@ mod loops;
 mod zirc;
 
 use super::{commands, scan::git_bounded};
-use crate::watch::named_key;
+use crate::watch::validate_key;
 use serde::Serialize;
 use std::{io, path::Path};
 
@@ -65,7 +65,7 @@ fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
                 .strip_prefix("- {name: SUBSTATE_SERVING_KEY, value: ")
                 .and_then(|s| s.strip_suffix('}'))
                 && key.starts_with("deploy/")
-                && named_key(key).is_ok()
+                && validate_key(key).is_ok()
             {
                 add("serving", Some(key.into()));
             }
@@ -84,7 +84,7 @@ fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
             let key = args
                 .split_ascii_whitespace()
                 .next()
-                .filter(|s| named_key(s).is_ok());
+                .filter(|s| validate_key(s).is_ok());
             add("status", key.map(String::from));
         } else if let Some((prefix, args)) = line.split_once(" ops/say.sh ")
             && prefix.starts_with("ZIRC_")
@@ -182,7 +182,7 @@ fn resolved<'a>(
     rows: Vec<(usize, String)>,
 ) -> impl Iterator<Item = Candidate> + 'a {
     rows.into_iter()
-        .filter(|(_, key)| !sensitive(key) && named_key(key).is_ok())
+        .filter(|(_, key)| !sensitive(key) && validate_key(key).is_ok())
         .map(move |(line, key)| Candidate {
             path: path.into(),
             line,

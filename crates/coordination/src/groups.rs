@@ -63,6 +63,7 @@ impl Workspace {
                     BuiltIn {
                         value,
                         commit: None,
+                        about: None,
                     },
                 )
             })

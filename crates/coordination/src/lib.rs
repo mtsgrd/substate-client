@@ -258,7 +258,7 @@ struct Change<'a> {
     peers: Vec<(&'a SessionId, &'a File)>,
 }
 
-// The leader is set on yields only.
+// The other session: on yields the leader, on path-wide advice the peer.
 type Entries<'a> = Vec<(Advice, Option<Lines>, Option<&'a SessionId>)>;
 type Decisions<'a> = BTreeMap<&'a SessionId, Entries<'a>>;
 
@@ -271,13 +271,13 @@ fn on_path(
 ) -> impl Iterator<Item = Signal> {
     entries
         .into_iter()
-        .map(move |(advice, lines, leader)| Signal {
+        .map(move |(advice, lines, other)| Signal {
             position,
             report: report.clone(),
             advice,
             path: path.into(),
             lines,
-            leader: leader.and_then(|id| names.get(id)).cloned(),
+            other: other.and_then(|id| names.get(id)).cloned(),
         })
 }
 
@@ -331,9 +331,15 @@ impl<'a> Change<'a> {
                     }
                     warned.insert(to);
                 }
+                // Name the session on the other side: the first one, as
+                // path-wide advice is one line however many there are.
+                let other = if to == self.session { id } else { self.session };
                 let entries = decisions.entry(to).or_default();
-                if !entries.contains(&(advice, None, None)) {
-                    entries.push((advice, None, None));
+                if !entries
+                    .iter()
+                    .any(|&(a, lines, _)| a == advice && lines.is_none())
+                {
+                    entries.push((advice, None, Some(other)));
                 }
             }
         }

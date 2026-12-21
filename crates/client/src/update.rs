@@ -142,18 +142,30 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
 }
 
+/// Where this client is installed: the folder it runs from, wherever the
+/// installer put it, unless `SUBSTATE_INSTALL_DIR` names another.
 fn installation() -> io::Result<PathBuf> {
-    let dir = env::var_os("SUBSTATE_INSTALL_DIR")
-        .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".local/bin")))
-        .filter(|dir| dir.is_absolute())
-        .ok_or_else(|| io::Error::other("expected an absolute install directory"))?;
+    let running = env::current_exe()?;
+    let dir = match env::var_os("SUBSTATE_INSTALL_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => running
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| io::Error::other("expected an install directory"))?,
+    };
+    if !dir.is_absolute() {
+        return Err(io::Error::other("expected an absolute install directory"));
+    }
     let path = dir.join("substate");
     let managed = || {
         io::Error::other(
-            "use your package manager or set SUBSTATE_INSTALL_DIR to the directory containing your installed client",
+            "a package manager or another tool installed this copy of substate: update it with that",
         )
     };
+    // Homebrew and Nix own their copies, however writable they look.
+    if packaged(&running) {
+        return Err(managed());
+    }
     let folder = dir.symlink_metadata().map_err(|_| managed())?;
     let file = path.symlink_metadata().map_err(|_| managed())?;
     if !folder.is_dir()
@@ -165,6 +177,10 @@ fn installation() -> io::Result<PathBuf> {
         return Err(managed());
     }
     Ok(path)
+}
+
+fn packaged(path: &Path) -> bool {
+    path.starts_with("/nix/store") || path.components().any(|part| part.as_os_str() == "Cellar")
 }
 
 fn daemons(base: &Path) -> io::Result<BTreeSet<String>> {
@@ -302,7 +318,7 @@ fn show_daemons(running: BTreeSet<String>, target: &str) {
             println!("Running daemon {v} keeps listeners.");
         } else {
             println!(
-                "Running daemon {v} keeps listeners. Version {target} starts on next daemon launch."
+                "Running daemon {v} keeps listeners. Run substate daemon restart to use {target} now; listeners reconnect."
             );
         }
     }

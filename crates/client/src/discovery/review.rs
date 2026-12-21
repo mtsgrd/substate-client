@@ -89,7 +89,7 @@ mod tests {
         plan.version = 2;
         assert!(validate(&plan, HEAD, &sources).is_err());
         plan.version = 1;
-        for key in ["lease/build", "bad key"] {
+        for key in ["Lease/build", "bad key"] {
             plan.reports[0].key = key.into();
             sources[0].key = Some(key.into());
             assert!(validate(&plan, HEAD, &sources).is_err());

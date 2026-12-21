@@ -33,7 +33,7 @@ impl Selector {
     pub fn requests(&self) -> Result<Vec<Request>, &'static str> {
         match self {
             Self::Status(key) => {
-                crate::keys::named_key(key)?;
+                crate::keys::validate_key(key)?;
                 let operation = crate::keys::Operation::State {
                     key: Some(key.clone()),
                 };
@@ -46,7 +46,7 @@ impl Selector {
                 let mut unique = std::collections::BTreeSet::new();
                 keys.iter()
                     .map(|key| {
-                        crate::keys::named_key(key)?;
+                        crate::keys::validate_key(key)?;
                         if !unique.insert(key) {
                             return Err("duplicate status key");
                         }
@@ -192,7 +192,7 @@ fn graph_viewers_are_bounded_to_exact_distinct_named_statuses() {
         Vec::new(),
         excess,
         vec!["ci/a".into(), "ci/a".into()],
-        vec!["work/secret".into()],
+        vec!["ci//secret".into()],
     ] {
         assert!(Selector::Statuses(invalid).requests().is_err());
     }

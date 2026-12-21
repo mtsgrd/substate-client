@@ -631,21 +631,18 @@ fn yields_name_the_leader_only_when_it_reported_a_name() {
         signals
             .iter()
             .find(|(id, _)| id.0 == to)
-            .map(|(_, s)| (s.advice, s.leader.clone()))
+            .map(|(_, s)| (s.advice, s.other.clone()))
     };
     // The name is the session key's word. Continue names nobody.
     assert_eq!(leader("second"), Some((Yield, Some("expiry".into()))));
     assert_eq!(leader("first"), Some((Continue, None)));
-    assert_eq!(
-        c.current(&id("second"))[0].leader.as_deref(),
-        Some("expiry")
-    );
+    assert_eq!(c.current(&id("second"))[0].other.as_deref(), Some("expiry"));
 
     // An unnamed leader stays unnamed, and the name leaves with its session.
     c.expire(&id("first"), 3, ReportId("3".into()));
     let signals = c.apply(&id("third"), 4, named(Some("late"), "4"));
     assert!(
-        signals.iter().all(|(_, s)| s.leader.is_none()),
+        signals.iter().all(|(_, s)| s.other.is_none()),
         "{signals:?}"
     );
 }

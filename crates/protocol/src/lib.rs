@@ -183,22 +183,124 @@ pub struct Signal {
     pub advice: Advice,
     pub path: String,
     pub lines: Option<Lines>,
-    /// On yield advice, the session that goes first, by the name in its
-    /// `substate/sessions/` key. None when it reported no name.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub leader: Option<String>,
+    /// The other session, by the name in its `substate/sessions/` key: on
+    /// yield advice the one that goes first, on a possible overlap or a note
+    /// the one on the other side. None when it reported no name. Clients up
+    /// to 0.5.0 read it as `leader`, on yields only.
+    #[serde(default, rename = "leader", skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
 }
 
+/// One thing Substate told a session, kept in its `substate/sessions/NAME/advice`
+/// or `notes` key: overlap advice, or what GitHub said about a branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Told {
+    Advice(Signal),
+    GitHub(github::Notice),
+}
+
+impl Told {
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        match self {
+            Self::Advice(signal) => signal.position,
+            Self::GitHub(notice) => notice.position,
+        }
+    }
+
+    /// What an advice or notes key holds, oldest first.
+    #[must_use]
+    pub fn list(value: &keys::Json) -> Vec<Self> {
+        serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+
+    /// The value an advice or notes key holds for this list.
+    #[must_use]
+    pub fn value(list: &[Self]) -> keys::Json {
+        serde_json::to_value(list).unwrap_or_default()
+    }
+
+    /// An advice or notes key's status: the newest entry's word, such as
+    /// `yield` or `landed`.
+    #[must_use]
+    pub fn status(list: &[Self]) -> String {
+        let word = match list.last() {
+            Some(Self::Advice(signal)) => serde_json::to_value(signal.advice),
+            Some(Self::GitHub(notice)) => serde_json::to_value(notice.kind),
+            None => return String::new(),
+        };
+        word.ok()
+            .and_then(|word| word.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// A note rides along with the session's next wake; the rest wakes it.
+    #[must_use]
+    pub fn wakes(&self) -> bool {
+        match self {
+            Self::Advice(signal) => signal.advice != Advice::Note,
+            Self::GitHub(notice) => notice.kind == github::Kind::Landed,
+        }
+    }
+}
+
+/// A wake: the keys that changed for a session since its cursor. It wakes
+/// when one of them is a change; notes ride along.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub routes: Vec<routing::Notice>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<keys::Notice>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub notices: Vec<github::Notice>,
     pub position: u64,
-    pub signals: Vec<Signal>,
+}
+
+impl Batch {
+    /// A wake carrying what one session was told: advice in its advice key,
+    /// notes in its notes key, as the service sends them.
+    #[must_use]
+    pub fn told(name: &str, position: u64, told: Vec<Told>) -> Self {
+        let (advice, notes): (Vec<_>, Vec<_>) = told.into_iter().partition(Told::wakes);
+        let keys = [
+            ("notes", notes, keys::Kind::Noted),
+            ("advice", advice, keys::Kind::Changed),
+        ]
+        .into_iter()
+        .filter(|(_, told, _)| !told.is_empty())
+        .map(|(family, told, kind)| keys::Notice {
+            position: told.iter().map(Told::position).max().unwrap_or(position),
+            key: format!("{}/sessions/{name}/{family}", keys::BUILT_IN),
+            status: Told::status(&told),
+            kind,
+            commit: None,
+            told,
+        })
+        .collect();
+        Self { keys, position }
+    }
+
+    #[must_use]
+    pub fn wakes(&self) -> bool {
+        self.keys.iter().any(|key| key.kind == keys::Kind::Changed)
+    }
+
+    /// The overlap advice its session's advice and notes keys told.
+    pub fn signals(&self) -> impl Iterator<Item = &Signal> {
+        self.entries().filter_map(|told| match told {
+            Told::Advice(signal) => Some(signal),
+            Told::GitHub(_) => None,
+        })
+    }
+
+    /// What GitHub told the session about branches, through the same keys.
+    pub fn notices(&self) -> impl Iterator<Item = &github::Notice> {
+        self.entries().filter_map(|told| match told {
+            Told::GitHub(notice) => Some(notice),
+            Told::Advice(_) => None,
+        })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Told> {
+        self.keys.iter().flat_map(|key| &key.told)
+    }
 }
 
 /// Synchronous contract for local adapters. The transport authenticates the actor.

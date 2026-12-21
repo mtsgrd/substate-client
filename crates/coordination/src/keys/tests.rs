@@ -147,11 +147,11 @@ fn only_changing_the_commit_publishes_a_new_version_and_wakes_interested_session
     assert_eq!(previous.commit, Some(first));
     assert_eq!(updated.commit, Some(next));
     assert_eq!((updated.version, updated.position), (2, 13));
-    for name in ["b", "d"] {
-        let changes = store.notices(&id(name), previous.position);
-        assert_eq!(changes.len(), 1);
-        assert_eq!(changes[0].position, updated.position);
-    }
+    let changes = store.notices(&id("d"), previous.position);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].position, updated.position);
+    // b edits a path the key names; a key's paths are data and wake no one.
+    assert!(store.events("b").is_empty());
     assert!(store.events("a").is_empty());
     assert!(store.events("c").is_empty());
     store.rejected("a", set("ready", Some(1)), 4);
@@ -173,7 +173,8 @@ fn webhook_commits_survive_history_and_omission_clears_the_current_value() {
     let saved = serde_json::to_string(&history).unwrap();
     let cleared = store.one("a", set("ready", Some(1)), 3);
     assert_eq!((cleared.version, cleared.commit.as_deref()), (2, None));
-    assert_eq!(store.events("b"), [(13, Kind::Changed)]);
+    // Nobody watches the key, and its paths pick no one.
+    assert!(store.events("b").is_empty());
     store.restore();
     assert_eq!(store.one("b", state(KEY), 4), cleared);
     let prior: Vec<Record> = serde_json::from_str(&saved).unwrap();
@@ -216,7 +217,9 @@ fn exact_paths_and_subscriptions_coalesce_without_own_echoes() {
                 key: KEY.into(),
                 status: "passed".into(),
                 position: 16,
-                kind: Kind::Changed
+                kind: Kind::Changed,
+                commit: None,
+                told: vec![],
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -235,7 +238,7 @@ fn webhook_cannot_set_a_reserved_key_or_impersonate_a_session() {
     let ctx = context(5, &active);
     let mut reserved = set("passed", None);
     if let Operation::Set { key, .. } = &mut reserved {
-        *key = LEASE.into();
+        *key = "substate/health/main".into();
     }
     assert!(store.webhook("a", reserved, None, &ctx).is_err());
     assert_eq!(store.position(), 0);
@@ -250,7 +253,7 @@ fn webhook_cannot_set_a_reserved_key_or_impersonate_a_session() {
             at: 5
         }
     );
-    assert_eq!(store.events("a"), [(15, Kind::Changed)]);
+    assert!(store.events("a").is_empty());
     assert!(
         store
             .webhook("a", set("stale", Some(0)), None, &context(6, &active))
@@ -386,12 +389,12 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
         keys: keys.iter().map(|key| (*key).into()).collect(),
     };
     // A late watcher hears the current value once, at the position it began.
-    store.run("b", watch(&["deploy/"]), 3);
+    store.run("b", watch(&["deploy/**"]), 3);
     assert_eq!(store.events("b"), [(13, Kind::Changed)]);
     assert_eq!(store.notices(&id("b"), 13), []);
     // Watching the same names again repeats nothing. The writer hears nothing.
-    store.run("b", watch(&["deploy/"]), 4);
-    store.run("a", watch(&["deploy/"]), 5);
+    store.run("b", watch(&["deploy/**"]), 4);
+    store.run("a", watch(&["deploy/**"]), 5);
     assert_eq!(store.notices(&id("b"), 13), []);
     assert_eq!(store.events("a"), []);
     // A later change under the prefix wakes it. A neighbouring name does not.
@@ -403,6 +406,16 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
         .map(|n| n.key)
         .collect();
     assert_eq!(told, ["deploy/api"]);
+    // Watching another key adds it. The first stays watched.
+    store.run("b", watch(&["release/**"]), 8);
+    store.one("a", named("deploy/web", "failed"), 9);
+    store.one("a", named("release/web", "cut"), 10);
+    let told: Vec<_> = store
+        .notices(&id("b"), 17)
+        .into_iter()
+        .map(|n| n.key)
+        .collect();
+    assert_eq!(told, ["deploy/web", "release/web"]);
 }
 
 const READY: &str = "release/ready";
@@ -431,7 +444,7 @@ fn rule(all: &[&str]) -> Operation {
 fn ready() -> Store {
     let mut store = Store::default();
     store.run("b", subscribe(READY), 1);
-    store.one("a", rule(&["checks/", "deploy/web"]), 2);
+    store.one("a", rule(&["checks/**", "deploy/web"]), 2);
     store.one("a", check("checks/unit", "passed", "a"), 4);
     store.one("a", check("checks/e2e", "passed", "a"), 5);
     store.one("a", check("deploy/web", "passed", "a"), 6);
@@ -447,14 +460,14 @@ fn answer(store: &Store) -> (Option<serde_json::Value>, u64) {
 fn a_rule_is_true_once_every_input_holds_the_value_for_one_commit() {
     let mut store = Store::default();
     // Nothing is set yet, so the answer starts as false.
-    let made = store.one("a", rule(&["checks/", "deploy/web"]), 2);
+    let made = store.one("a", rule(&["checks/**", "deploy/web"]), 2);
     assert_eq!(
         (made.value, made.source.kind),
         (Some(false.into()), Writer::Service)
     );
     assert_eq!(
         made.detail.as_deref(),
-        Some("True while checks/, deploy/web are all passed for the same commit.")
+        Some("True while checks/**, deploy/web are all passed for the same commit.")
     );
     assert_eq!(
         store.rejected("a", check(READY, "passed", "a"), 3),
@@ -487,7 +500,7 @@ fn a_rule_turns_false_on_any_disagreement_and_is_removed_with_its_key() {
     assert_eq!(store.one("a", rule(&[]), 11).value, None);
     assert_eq!(store.rejected("a", rule(&[]), 12), "no rule for this key");
     store.one("a", check(READY, "passed", "a"), 13);
-    for all in [&["release/"][..], &[READY], &["lease/build"], &["bad key"]] {
+    for all in [&["release/**"][..], &[READY], &["deploy/"], &["bad key"]] {
         store.rejected("a", rule(all), 14);
     }
 }
@@ -498,15 +511,13 @@ fn sessions_are_keys_that_say_where_they_overlap_and_clear_when_they_end() {
     let mut active = active();
     active.get_mut(&id("b")).unwrap().session_name = Some("Login".into());
     active.get_mut(&id("c")).unwrap().session_name = Some("login".into());
-    store.run("d", subscribe("substate/sessions/"), 1);
+    store.run("d", subscribe("substate/sessions/**"), 1);
     store.reflect_sessions(&context(2, &active));
     let login = store.status("substate/sessions/login").remove(0);
     assert_eq!(login.source.id, "substate");
     let value = login.value.unwrap();
-    assert_eq!(
-        (&value["id"], &value["state"]),
-        (&"b".into(), &"active".into())
-    );
+    assert_eq!(value["id"], "b");
+    assert!(value.get("state").is_none());
     assert_eq!(
         value["overlaps"],
         serde_json::json!([{"path": "src/a", "with": ["a"]}])
@@ -548,7 +559,6 @@ fn a_reservation_stored_before_they_were_removed_stays_stored_and_unread() {
     assert!(store.status(LEASE).is_empty());
     assert!(store.run("a", Operation::State { key: None }, 5).is_empty());
     assert!(store.notices(&id("b"), 0).is_empty());
-    assert!(store.run("a", Operation::Renew, 6).is_empty());
     store.run("a", set("ready", None), 7);
     let saved = serde_json::to_string(&store).unwrap();
     assert!(saved.contains(r#""Lease":{"#) && saved.contains(r#""holders":["a"]"#));
@@ -566,9 +576,38 @@ fn a_read_ending_in_a_slash_lists_every_key_under_it() {
             .map(|r| r.key)
             .collect()
     };
-    assert_eq!(listed(&mut store, "deploy/"), [KEY]);
-    let sessions = listed(&mut store, "substate/sessions/");
+    assert_eq!(listed(&mut store, "deploy/**"), [KEY]);
+    let sessions = listed(&mut store, "substate/sessions/**");
     assert_eq!(sessions.len(), 5);
-    assert!(listed(&mut store, "nothing/").is_empty());
+    assert!(listed(&mut store, "nothing/**").is_empty());
     assert_eq!(store.run("a", Operation::State { key: None }, 3).len(), 1);
+}
+
+#[test]
+fn reflecting_a_family_clears_only_what_substate_wrote() {
+    let built = |value: Json| BuiltIn {
+        value,
+        commit: None,
+        about: None,
+    };
+    let mut store = Store::default();
+    let sessions = active();
+    // A role key from before 0.5.0, which Substate wrote itself.
+    let old = BTreeMap::from([("old".to_owned(), built(serde_json::json!({"key": "a"})))]);
+    store.reflect("roles", old, &context(1, &sessions));
+    let mut role = set("ready", None);
+    if let Operation::Set { key, value, .. } = &mut role {
+        *key = "substate/roles/fixer".into();
+        *value = serde_json::json!({"key": "substate/health/main", "is": "red"});
+    }
+    store.one("a", role, 2);
+    let work = BTreeMap::from([(
+        "fixer/work".to_owned(),
+        built(serde_json::json!({"work": []})),
+    )]);
+    store.reflect("roles", work, &context(3, &sessions));
+    let held = |store: &mut Store, key: &str| store.one("a", state(key), 4).value;
+    assert_eq!(held(&mut store, "substate/roles/old"), None);
+    assert!(held(&mut store, "substate/roles/fixer").is_some());
+    assert!(held(&mut store, "substate/roles/fixer/work").is_some());
 }

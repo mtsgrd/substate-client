@@ -1,6 +1,6 @@
 //! Recognize the committed Zirc app table and deploy publisher together.
 //! This describes possible reports only. No shell is evaluated.
-use super::named_key;
+use super::validate_key;
 use std::collections::BTreeSet;
 
 const SEND: &str = r#"ZIRC_STATE=passed ZIRC_DEPLOYED=$(printf '%s\n' $1 | paste -sd ' ' -) ops/say.sh "$(agents)" deploy "#;
@@ -75,7 +75,7 @@ pub(super) fn deployments(lib: &str, say: &str) -> Vec<(usize, String)> {
             return vec![];
         };
         let key = format!("deploy/{name}");
-        if !seen.insert(name) || named_key(&key).is_err() {
+        if !seen.insert(name) || validate_key(&key).is_err() {
             return vec![];
         }
         reports.push((index + 1, key));
@@ -117,7 +117,7 @@ pub(super) fn outages(land: &str, say: &str) -> Vec<(usize, String)> {
             let mut args = line.split_ascii_whitespace();
             if args.next() == Some(name)
                 && let Some(key) = args.next()
-                && named_key(key).is_ok()
+                && validate_key(key).is_ok()
                 && args.next().is_some()
             {
                 rows.push((i + 1, key.to_owned()));

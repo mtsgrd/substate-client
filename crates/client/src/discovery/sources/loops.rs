@@ -56,7 +56,7 @@ fn parse(body: &str) -> Option<Vec<(usize, String)>> {
                 return None;
             }
             let key = format!("{prefix}/{value}");
-            if super::named_key(&key).is_err()
+            if super::validate_key(&key).is_err()
                 || commands::inspect(&format!("substate set {key} {status}"))
                     .keys
                     .is_empty()
@@ -104,7 +104,7 @@ done"#;
             format!("cat <<END\n{body}\nEND"),
             body.replace("web api", &"web ".repeat(MAX_KEYS + 1)),
             body.replace("$app", "$other"),
-            body.replace("deploy", "branch"),
+            body.replace("deploy", "Deploy"),
             body.replace("substate", "app=web\nsubstate"),
             body.replace("ready", "ready && echo dangerous"),
             body.replace("done", ""),

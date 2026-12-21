@@ -1,48 +1,20 @@
-//! A role is a key in the store: `substate role` defines it and
-//! `substate watch --role` waits for its work. Instructions stay with the agent.
+//! A role is a key in the store: `substate set substate/roles/NAME` defines
+//! it and `substate watch --role` waits for its work. Instructions stay with
+//! the agent.
 use crate::{Home, registration};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use substate_client::remote::{EventStream, Remote};
 use substate_protocol::{
     SessionId,
-    roles::{Action, Reply, Selector},
+    roles::{Action, Reply},
     routing::Operation,
 };
 
-pub(super) fn run(args: &[&str]) -> io::Result<()> {
-    match args {
-        ["release", name, "--session", session] => {
-            ask(name, Action::Release, session)?;
-            writeln!(io::stdout(), "released {name}")
-        }
-        [name, "--remove", "--session", session] => {
-            ask(name, Action::Define { when: None }, session).map(drop)
-        }
-        [name, flags @ .., "--session", session] => {
-            let when = selector(flags)?;
-            ask(name, Action::Define { when: Some(when) }, session).map(drop)
-        }
-        _ => Err(io::Error::other(crate::HELP)),
-    }
-}
-
-fn selector(flags: &[&str]) -> io::Result<Selector> {
-    let mut when = Selector {
-        key: String::new(),
-        equals: None,
-    };
-    for pair in flags.chunks(2) {
-        match pair {
-            ["--key", key] => when.key = (*key).into(),
-            ["--is", value] => when.equals = Some((*value).into()),
-            _ => return Err(io::Error::other(crate::HELP)),
-        }
-    }
-    if when.key.is_empty() {
-        return Err(io::Error::other("expected --key KEY"));
-    }
-    Ok(when)
+/// Hand back the work this session holds for the role.
+pub(super) fn release(name: &str, session: &str) -> io::Result<()> {
+    ask(name, Action::Release, session)?;
+    writeln!(io::stdout(), "released {name}")
 }
 
 fn connect(session: &str) -> io::Result<(Remote, SessionId)> {

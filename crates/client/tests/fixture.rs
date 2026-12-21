@@ -24,8 +24,9 @@ fn retrying_a_scripted_wake_after_recovery_preserves_its_position() {
     for (id, advice) in expected {
         let recipient = scenario.actor(id).unwrap();
         let wake = service.wait(&recipient, position - 1).unwrap().unwrap();
-        assert_eq!(wake.signals.len(), 1);
-        assert_eq!(wake.signals[0].advice, *advice);
+        let signals: Vec<_> = wake.signals().collect();
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].advice, *advice);
         assert!(service.wait(&recipient, position).unwrap().is_none());
     }
     assert!(scenario.actor(&SessionId("unknown".into())).is_err());

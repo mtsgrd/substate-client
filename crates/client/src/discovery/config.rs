@@ -15,7 +15,7 @@ fn propose(revision: &str, candidates: &[sources::Candidate]) -> review::Plan {
         .iter()
         .filter_map(|source| {
             let key = source.key.as_ref()?;
-            if watch::named_key(key).is_err() || !keys.insert(key) {
+            if watch::validate_key(key).is_err() || !keys.insert(key) {
                 return None;
             }
             let label = key

@@ -114,7 +114,7 @@ impl Service for FakeService<'_> {
                     advice,
                     path,
                     lines,
-                    leader: None,
+                    other: None,
                 });
             }
             self.accepted += 1;
@@ -135,12 +135,10 @@ impl Service for FakeService<'_> {
             .cloned()
             .collect();
         let signals = substate_protocol::delivery::coalesce(signals);
-        Ok((!signals.is_empty()).then_some(Batch {
-            routes: vec![],
-            keys: vec![],
-            notices: vec![],
-            position: self.accepted as u64,
-            signals,
-        }))
+        // The scripted advice arrives as the service sends it: in the
+        // session's advice and notes keys.
+        let told = signals.into_iter().map(substate_protocol::Told::Advice);
+        let batch = Batch::told(&actor.session.0, self.accepted as u64, told.collect());
+        Ok(batch.wakes().then_some(batch))
     }
 }

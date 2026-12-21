@@ -116,7 +116,7 @@ impl Write {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
-        keys::named_key(&self.key)?;
+        keys::validate_key(&self.key)?;
         if self.id.is_empty()
             || self.id.len() > 128
             || !self.id.bytes().all(|b| b.is_ascii_graphic())
@@ -249,7 +249,6 @@ mod tests {
             r#"{"key":"a","value":false,"ifVersion":0,"id":"x","from":"elsewhere"}"#,
             r#"{"key":"a","key":"b","value":3,"ifVersion":0,"id":"x"}"#,
             r#"{"key":"a","value":[{"n":1,"\u006e":2}],"ifVersion":0,"id":"x"}"#,
-            r#"{"key":"work/mine","value":3,"ifVersion":0,"id":"x"}"#,
             r#"{"key":"lab","value":null,"ifVersion":0,"id":"x"}"#,
             r#"{"key":"lab","value":3,"ifVersion":0,"id":"x","remove":true}"#,
             r#"{"key":"lab","value":3,"ifVersion":0,"id":"x","evidence":{"paths":["../bad"]}}"#,

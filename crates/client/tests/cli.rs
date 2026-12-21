@@ -723,9 +723,9 @@ fn watch_without_a_codex_cli_falls_back_to_exiting_on_advice() {
 #[test]
 fn a_queue_is_one_run_command_and_never_falls_back_to_local_execution() {
     let run = Run::new();
-    let help = run.cli(&["--help"]);
-    assert!(help.contains("substate run --queue NAME --limit N -- CMD [ARG ...]"));
-    assert!(help.contains("substate run --queue NAME --clear JOB"));
+    let help = run.cli(&["help", "run"]);
+    assert!(help.contains("--queue <NAME>") && help.contains("[CMD]..."));
+    assert!(help.contains("--clear <JOB>"));
     assert!(help.contains("substate/queues/NAME"));
     for gone in [
         "run --local",
@@ -780,13 +780,15 @@ fn a_queue_is_one_run_command_and_never_falls_back_to_local_execution() {
 fn watch_takes_keys_and_prefixes_and_wait_is_no_longer_a_command() {
     let run = Run::new();
     assert!(
-        run.cli(&["--help"])
-            .contains("substate watch [KEY ...] --session NAME [--json]")
+        run.cli(&["help", "watch"])
+            .contains("Usage: substate watch [OPTIONS] [KEY]...")
     );
     for args in [
         &["wait", "--session", "login"][..],
         &["wait", "test/login", "--session", "login", "--json"],
-        &["watch", "test/*", "--session", "login", "--json"],
+        // Patterns take * and **; a trailing slash and ** mid-way do not.
+        &["watch", "test/", "--session", "login", "--json"],
+        &["watch", "test/**/x", "--session", "login", "--json"],
         &["watch", "test//", "--session", "login"],
     ] {
         let output = finish(run.start(args));
@@ -798,8 +800,8 @@ fn watch_takes_keys_and_prefixes_and_wait_is_no_longer_a_command() {
 #[test]
 fn set_commit_rejects_bad_ids_and_duplicates_before_daemon_start() {
     let run = Run::new();
-    let help = run.cli(&["--help"]);
-    assert!(help.contains("substate set KEY VALUE [--commit ID]"));
+    let help = run.cli(&["help", "set"]);
+    assert!(help.contains("Usage: substate set [OPTIONS] <KEY> <VALUE>"));
     let id = "a".repeat(40);
     for flags in [
         &["--commit"][..],
@@ -865,7 +867,7 @@ fn login_validates_the_worktree_and_fresh_home_before_contacting_a_service() {
     };
     let local = ["--local", "8443", "--cert", "missing.pem"];
     assert!(run.cli(&["--help"]).contains("substate login"));
-    assert!(login(&["--local", "8443"]).contains("usage"));
+    assert!(login(&["--local", "8443"]).contains("--cert <FILE>"));
     let error = login(&local);
     assert!(error.contains("Git worktree") && error.contains("git status"));
     assert!(!error.contains(dir.to_str().unwrap()));
@@ -948,7 +950,7 @@ const UNINSTALL: [&str; 2] = ["skills", "uninstall"];
 fn skills_are_opt_in_and_skip_unconfigured_tools() {
     let run = Run::new();
     let user = run.parent.path();
-    assert!(run.cli(&["--help"]).contains("substate skills install"));
+    assert!(run.cli(&["help", "skills"]).contains("install"));
     assert!(
         !finish(run.start(&["skills", "install", "extra"]))
             .status
@@ -1074,8 +1076,8 @@ fn skills_reject_ambiguous_destinations_before_writing_either_guide() {
 #[test]
 fn start_accepts_optional_personal_labels_in_any_order_and_rejects_bad_values() {
     let run = Run::new();
-    let help = run.cli(&["--help"]);
-    assert!(help.contains("--title TEXT") && help.contains("--repository-name LABEL"));
+    let help = run.cli(&["help", "start"]);
+    assert!(help.contains("--title <TEXT>") && help.contains("--repository-name <LABEL>"));
     for flags in [
         &["--title"][..],
         &["--title", "first", "--title", "second"],
@@ -1291,4 +1293,20 @@ fn init_repo(dir: &std::path::Path) {
             .unwrap()
             .success()
     );
+}
+
+#[test]
+fn help_lists_the_core_commands_and_all_lists_the_rest() {
+    let run = Run::new();
+    let help = run.cli(&["--help"]);
+    assert_eq!(help, run.cli(&[]), "bare substate prints help");
+    for core in ["  watch ", "  set ", "  run ", "substate login"] {
+        assert!(help.contains(core), "{core}");
+    }
+    let all = run.cli(&["help", "--all"]);
+    for more in ["  discover ", "  watch-file ", "  fixture "] {
+        assert!(!help.contains(more) && all.contains(more), "{more}");
+    }
+    let typo = finish(run.start(&["wtach"]));
+    assert!(String::from_utf8_lossy(&typo.stderr).contains("'watch'"));
 }

@@ -24,7 +24,7 @@ pub(crate) fn word(name: &str) -> String {
 
 /// One key word per session: the name it was started with, lower-cased, or
 /// its ID. A second session with the same name gets `-2`, in ID order.
-fn names(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<&SessionId, String> {
+pub(crate) fn names(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<&SessionId, String> {
     let mut wanted: Vec<_> = active
         .iter()
         // An actor with no base is the dashboard itself, not a worktree.
@@ -86,7 +86,6 @@ pub fn project(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<String, Bui
                 .collect();
             let value = object([
                 ("id", id.0.clone().into()),
-                ("state", "active".into()),
                 ("title", work.task_title.clone().into()),
                 ("files", files.into()),
                 (
@@ -100,6 +99,7 @@ pub fn project(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<String, Bui
                 BuiltIn {
                     value,
                     commit: None,
+                    about: None,
                 },
             )
         })

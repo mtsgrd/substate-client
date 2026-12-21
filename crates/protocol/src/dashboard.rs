@@ -1,5 +1,5 @@
 //! An untrusted display proposal. Only the dashboard can activate a copy.
-use crate::{checks::validate_commit, keys::named_key, validate_path, validate_task_title};
+use crate::{checks::validate_commit, keys::validate_key, validate_path, validate_task_title};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -44,7 +44,7 @@ impl Plan {
             {
                 return Err("invalid report location");
             }
-            named_key(&report.key)?;
+            validate_key(&report.key)?;
             validate_task_title(&report.label)?;
             if !keys.insert(&report.key) {
                 return Err("duplicate report key");

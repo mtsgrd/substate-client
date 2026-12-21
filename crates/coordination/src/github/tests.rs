@@ -1,5 +1,6 @@
 use super::*;
 use Status::*;
+use substate_protocol::github::Kind;
 use substate_protocol::{Lines, ReportId, github::GitContext};
 
 const HEALTH: &str = "substate/health/trunk";
@@ -87,11 +88,23 @@ fn restore(state: &State) -> State {
     copy
 }
 
-fn summary(events: &Deliveries) -> Vec<(&str, Kind, bool)> {
+fn summary(events: &Deliveries) -> Vec<(&str, Kind)> {
     events
         .iter()
-        .map(|(id, notice)| (id.0.as_str(), notice.kind, notice.wake))
+        .map(|(id, notice)| (id.0.as_str(), notice.kind))
         .collect()
+}
+
+/// A branch's health key: its value, and the branch and head a result is
+/// about, which wakes the one session there.
+fn health(state: &State, branch: &str) -> (String, Option<(String, String)>) {
+    let keys = state.health_keys();
+    let key = &keys[branch];
+    (key.value.as_str().unwrap().into(), key.about.clone())
+}
+
+fn about(branch: &str, head: &str) -> Option<(String, String)> {
+    Some((branch.into(), head.into()))
 }
 
 #[test]
@@ -131,19 +144,16 @@ fn landing_wakes_only_comparable_shared_lines_and_skips_own_push() {
         .iter()
         .map(|(id, notice)| {
             assert_eq!((notice.kind, notice.position), (Kind::Landed, 7));
-            assert_eq!(notice.wake, notice.lines.is_some());
             (id.0.as_str(), notice.path.as_deref().unwrap(), notice.lines)
         })
         .collect();
+    // Only shared lines are advice: a shared file, a lockfile or a
+    // different base alone is a path, which picks no one.
     assert_eq!(
         actual,
         [
-            ("local", "Cargo.lock", None),
             ("local", "code", Some(lines(2, 2))),
             ("local", "code", Some(lines(4, 6))),
-            ("local", "disjoint", None),
-            ("local", "unknown", None),
-            ("shifted", "code", None),
         ]
     );
     assert!(state.apply(&change, 8, &active).is_empty());
@@ -153,45 +163,38 @@ fn landing_wakes_only_comparable_shared_lines_and_skips_own_push() {
 }
 
 #[test]
-fn only_the_unique_current_feature_head_gets_checks() {
+fn a_feature_result_is_about_its_head_and_tells_no_one_else() {
     let mut state = State::default();
-    let mut active = Active::from([
+    let active = Active::from([
         (session("target"), work("feature", "x", &["a"])),
         (session("branch"), work("other", "x", &["a"])),
-        (session("head"), work("feature", "other", &["a"])),
     ]);
     assert!(
         state
-            .apply(&push("feature", "base", "x", &["a"]), 1, &active)
+            .apply(&push("feature", "base", "x", &[]), 1, &active)
             .is_empty()
     );
-    let failure = state.apply(&check("feature", "x", "test", Failed, 1000), 2, &active);
-    assert_eq!(summary(&failure), [("target", Kind::Failed, true)]);
-    assert!(
-        state
-            .apply(&check("feature", "x", "test", Passed, 999), 3, &active)
-            .is_empty()
-    );
-    assert!(
-        state
-            .apply(&check("feature", "x", "test", Failed, 1001), 4, &active)
-            .is_empty()
-    );
-    assert_eq!(record(&mut state, "push/x").position, 2);
-    let pass = state.apply(&check("feature", "x", "test", Passed, 1002), 5, &active);
-    assert_eq!(summary(&pass), [("target", Kind::Passed, false)]);
-    let replay = state.current(vec![failure[0].1.clone(), pass[0].1.clone()]);
-    assert_eq!(replay, [pass[0].1.clone()]);
-    active.insert(session("second"), work("feature", "x", &[]));
-    assert!(
-        state
-            .apply(&check("feature", "x", "test", Failed, 1003), 6, &active)
-            .is_empty()
-    );
-    assert_eq!(record(&mut state, "push/x").status, Failed);
-    assert!(state.records(Some("substate/heads/feature")).is_empty());
+    assert_eq!(health(&state, "feature"), ("unknown".into(), None));
+    for (position, status, time, expected) in [
+        (2, Failed, 1000, "red"),
+        // An older result cannot replace a newer one.
+        (3, Passed, 999, "red"),
+        (4, Failed, 1001, "red"),
+        (5, Passed, 1002, "green"),
+    ] {
+        let told = state.apply(
+            &check("feature", "x", "test", status, time),
+            position,
+            &active,
+        );
+        assert!(told.is_empty(), "at {position}");
+        assert_eq!(
+            health(&state, "feature"),
+            (expected.into(), about("feature", "x"))
+        );
+    }
+    assert_eq!(record(&mut state, "push/x").position, 5);
 }
-
 #[test]
 fn checks_may_precede_a_push_but_cannot_advance_or_rewind_the_head() {
     let active = Active::from([(session("target"), work("trunk", "b", &[]))]);
@@ -204,9 +207,14 @@ fn checks_may_precede_a_push_but_cannot_advance_or_rewind_the_head() {
     );
     assert_eq!(record(&mut state, HEALTH).head, "a");
     let mut state = restore(&state);
-    let red = state.apply(&push("trunk", "a", "b", &[]), 3, &active);
-    assert_eq!(summary(&red), [("target", Kind::Red, true)]);
-    assert_eq!(record(&mut state, HEALTH).status, Red);
+    // The early failure is red as soon as its head arrives: the session
+    // sitting on it hears its health key, and no one else is built on it.
+    assert!(
+        state
+            .apply(&push("trunk", "a", "b", &[]), 3, &active)
+            .is_empty()
+    );
+    assert_eq!(health(&state, "trunk"), ("red".into(), about("trunk", "b")));
     assert!(
         state
             .apply(&push("trunk", "base", "a", &[]), 4, &active)
@@ -222,9 +230,7 @@ fn checks_may_precede_a_push_but_cannot_advance_or_rewind_the_head() {
     assert_eq!(record(&mut state, HEALTH).status, Red);
     state.apply(&push("trunk", "b", "c", &[]), 6, &active);
     assert_eq!(record(&mut state, HEALTH).status, Unknown);
-    assert!(state.current(vec![red[0].1.clone()]).is_empty());
 }
-
 #[test]
 fn green_requires_all_named_checks_and_conflicting_timestamps_are_uncertain() {
     let mut state = State::default();
@@ -244,64 +250,62 @@ fn green_requires_all_named_checks_and_conflicting_timestamps_are_uncertain() {
     }
 }
 
+fn on(branch: &str, head: &str, base: &str) -> WorkingSet {
+    let mut work = work(branch, head, &[]);
+    work.base = base.into();
+    work
+}
+
 #[test]
-fn failure_uses_changes_since_green_and_recovery_only_notifies_informed_sessions() {
+fn a_red_default_branch_tells_the_sessions_whose_work_descends_from_its_head() {
     let mut state = State::default();
     let mut active = Active::from([
-        (session("old"), work("topic", "1", &["old"])),
-        (session("early"), work("topic", "2", &["a"])),
-        (session("late"), work("topic", "3", &["b"])),
-        (session("owner"), work("trunk", "bad", &[])),
-        (session("other"), work("topic", "4", &[])),
+        (session("owner"), on("trunk", "bad", "bad")),
+        (session("above"), on("topic", "1", "bad")),
+        (session("behind"), on("other", "2", "ok")),
     ]);
-    state.apply(&push("trunk", "base", "ok", &["old"]), 1, &active);
-    state.apply(&check("trunk", "ok", "build", Passed, 1), 2, &active);
-    state.apply(&push("trunk", "ok", "next", &["a"]), 3, &active);
-    state.apply(&push("trunk", "next", "bad", &["b"]), 4, &active);
-    let events = state.apply(&check("trunk", "bad", "build", Failed, 2), 5, &active);
+    state.apply(&push("trunk", "base", "ok", &[]), 1, &active);
+    state.apply(&push("trunk", "ok", "bad", &[]), 2, &active);
+    let red = state.apply(&check("trunk", "bad", "build", Failed, 1), 3, &active);
+    // The session on the red head hears its health key; the one built on
+    // it gets a note.
+    assert_eq!(summary(&red), [("above", Kind::Red)]);
     assert_eq!(
-        summary(&events),
-        [
-            ("early", Kind::Red, false),
-            ("late", Kind::Red, false),
-            ("owner", Kind::Red, true),
-        ]
+        health(&state, "trunk"),
+        ("red".into(), about("trunk", "bad"))
     );
+    // A session that rebases onto the red head is told when it pushes.
+    active.insert(session("behind"), on("other", "3", "bad"));
+    let pushed = state.apply(&push("other", "2", "3", &[]), 4, &active);
+    assert_eq!(summary(&pushed), [("behind", Kind::Red)]);
     let mut state = restore(&state);
-    active.insert(session("early"), work("topic", "2", &["elsewhere"]));
-    active.insert(session("other"), work("topic", "4", &["b"]));
-    state.retire(&session("late"));
-    state.apply(&push("trunk", "bad", "fixed", &[]), 6, &active);
-    let recovery = state.apply(&check("trunk", "fixed", "build", Passed, 3), 7, &active);
+    state.apply(&push("trunk", "bad", "fixed", &[]), 5, &active);
+    let green = state.apply(&check("trunk", "fixed", "build", Passed, 2), 6, &active);
     assert_eq!(
-        summary(&recovery),
-        [("early", Kind::Green, false), ("owner", Kind::Green, false),]
-    );
-    assert_eq!(
-        state.current(vec![events[0].1.clone(), recovery[0].1.clone()]),
-        [recovery[0].1.clone()]
+        summary(&green),
+        [("above", Kind::Green), ("behind", Kind::Green)]
     );
 }
 
 #[test]
-fn an_ambiguous_failure_tells_the_session_that_changed_and_reads_red_until_fixed() {
+fn an_ambiguous_failure_wakes_no_one_and_reads_red_until_fixed() {
     let mut state = State::default();
     let active = Active::from([
-        (session("a"), work("trunk", "bad", &["changed"])),
-        (session("b"), work("trunk", "bad", &[])),
+        (session("a"), on("trunk", "bad", "bad")),
+        (session("b"), on("trunk", "bad", "bad")),
     ]);
     state.apply(&push("trunk", "base", "bad", &["changed"]), 1, &active);
     let red = state.apply(&check("trunk", "bad", "test", Failed, 1), 3, &active);
-    assert_eq!(summary(&red), [("a", Kind::Red, false)]);
+    // Two sessions at the head: neither owns it, both are told.
+    assert_eq!(summary(&red), [("a", Kind::Red), ("b", Kind::Red)]);
     let mut state = restore(&state);
     assert_eq!(record(&mut state, HEALTH).status, Red);
-    assert_eq!(state.current(vec![red[0].1.clone()]), [red[0].1.clone()]);
     state.apply(&check("trunk", "bad", "test", Passed, 2), 12, &active);
     assert_eq!(record(&mut state, HEALTH).status, Green);
 }
 
 #[test]
-fn rename_preserves_the_projection_and_revocation_invalidates_replay() {
+fn rename_preserves_the_projection_and_revocation_clears_it() {
     let mut state = State::default();
     let active = Active::from([(session("a"), work("topic", "x", &["changed"]))]);
     let landed = state.apply(&push("trunk", "base", "head", &["changed"]), 1, &active);
@@ -310,10 +314,8 @@ fn rename_preserves_the_projection_and_revocation_invalidates_replay() {
     renamed.slug = "new/name".into();
     assert!(state.apply(&renamed, 2, &active).is_empty());
     assert_eq!(state.records(None), prior);
-    let pending = vec![landed[0].1.clone()];
-    assert_eq!(state.current(pending.clone()), pending);
+    assert_eq!(summary(&landed), [("a", Kind::Landed)]);
     state.apply(&fact(Change::Revoked), 3, &active);
-    assert!(state.current(pending).is_empty());
     assert!(state.records(None).is_empty());
 }
 
@@ -322,7 +324,7 @@ fn returning_to_an_old_head_requires_fresh_checks() {
     let mut state = State::default();
     let active = Active::from([(session("a"), work("topic", "a", &[]))]);
     state.apply(&push("topic", "base", "a", &[]), 1, &active);
-    let old = state.apply(&check("topic", "a", "ci", Failed, 100), 2, &active);
+    state.apply(&check("topic", "a", "ci", Failed, 100), 2, &active);
     state.apply(&push("topic", "a", "b", &[]), 3, &active);
     assert!(
         state
@@ -330,14 +332,18 @@ fn returning_to_an_old_head_requires_fresh_checks() {
             .is_empty()
     );
     assert_eq!(record(&mut state, "push/a").status, Pending);
-    assert!(state.current(vec![old[0].1.clone()]).is_empty());
+    assert_eq!(health(&state, "topic"), ("unknown".into(), None));
     assert!(
         state
             .apply(&check("topic", "a", "ci", Failed, 99), 5, &active)
             .is_empty()
     );
-    let latest = state.apply(&check("topic", "a", "ci", Passed, 101), 6, &active);
-    assert_eq!(summary(&latest), [("a", Kind::Passed, false)]);
+    assert_eq!(health(&state, "topic"), ("unknown".into(), None));
+    state.apply(&check("topic", "a", "ci", Passed, 101), 6, &active);
+    assert_eq!(
+        health(&state, "topic"),
+        ("green".into(), about("topic", "a"))
+    );
 }
 
 #[test]
@@ -361,16 +367,16 @@ fn a_head_stuck_on_another_branch_commit_moves_on_the_next_push() {
 }
 
 #[test]
-fn deleting_a_ref_invalidates_current_advice_until_it_is_recreated() {
+fn deleting_a_ref_clears_its_health_until_it_is_recreated() {
     let mut state = State::default();
     let active = Active::from([(session("a"), work("trunk", "bad", &[]))]);
     let zero = "0".repeat(40);
     let initial = push("trunk", "base", "bad", &[]);
     state.apply(&initial, 1, &active);
-    let failure = state.apply(&check("trunk", "bad", "ci", Failed, 1), 2, &active);
+    state.apply(&check("trunk", "bad", "ci", Failed, 1), 2, &active);
     state.apply(&push("trunk", "bad", &zero, &[]), 3, &active);
     assert!(state.apply(&initial, 4, &active).is_empty());
-    assert!(state.current(vec![failure[0].1.clone()]).is_empty());
+    assert!(!state.health_keys().contains_key("trunk"));
     assert!(state.records(Some("substate/heads/trunk")).is_empty());
     assert_eq!(record(&mut state, "push/bad").status, Failed);
     state.apply(&push("trunk", &zero, "new", &[]), 5, &active);
@@ -448,8 +454,16 @@ fn an_early_result_keeps_its_time_without_backdating_the_wake_or_a_retry() {
     let active = Active::from([(session("target"), work("trunk", "bad", &[]))]);
     state.apply(&check("trunk", "bad", "ci", Failed, 100), 1, &active);
     let mut state = restore(&state);
-    let red = state.apply(&push("trunk", "base", "bad", &[]), 2, &active);
-    assert_eq!(red[0].1.position, 2);
+    // The session on the head hears its health key, at the push.
+    assert!(
+        state
+            .apply(&push("trunk", "base", "bad", &[]), 2, &active)
+            .is_empty()
+    );
+    assert_eq!(
+        health(&state, "trunk"),
+        ("red".into(), about("trunk", "bad"))
+    );
     assert_eq!(record(&mut state, "push/bad").position, 2);
     assert_eq!(
         state.default_pushes(1),

@@ -1,0 +1,841 @@
+//! Substate's command line, declared once: what each command takes, its
+//! summary under a heading in `substate --help`, and its own help, as
+//! `substate help CMD` shows it. Parsed, a command becomes the words its
+//! handler reads ([`Cli::words`]), so every handler stays as it was.
+use crate::paint;
+use clap::builder::styling::{AnsiColor, Effects, Styles};
+use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+
+const PROGRAM: &str = "substate";
+
+/// The commands under their headings, in the order `substate --help` lists them.
+const GROUPS: [(&str, &[&str]); 4] = [
+    ("Set up", &["track", "ignore", "login", "start", "end"]),
+    ("Shared state", &["set", "read", "keys", "watch", "rule"]),
+    ("Take turns", &["run"]),
+    ("This machine", &["update", "skills", "daemon"]),
+];
+/// The heading of the commands `substate help --all` adds.
+const MORE: &str = "More";
+
+const AFTER: &str = "\
+Start in a repository with substate track, then substate start. To share
+with your workspace, run substate login in each repository first, and give
+each linked worktree a session of its own. The client keeps its files in
+~/.substate, or SUBSTATE_HOME when set to an absolute directory.
+
+Hosted login, start and end send the command, whether it worked and an ID
+that names no account to PostHog EU. Set SUBSTATE_ANALYTICS=0 to opt out.
+Local diagnostics stay on this computer. Colour shows only at a terminal:
+--color never or NO_COLOR turns it off.";
+
+#[derive(Parser)]
+#[command(
+    name = PROGRAM,
+    version,
+    about = "Substate: shared keys and turns for sessions working in one repository",
+    override_usage = "substate <COMMAND> [OPTIONS]",
+    disable_help_subcommand = true,
+    help_template = help_template(),
+    after_help = AFTER,
+    styles = styles(),
+)]
+pub struct Cli {
+    /// When to colour, read by [`color`] before clap parses: at a terminal (auto), always or never. NO_COLOR also turns it off.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "WHEN",
+        default_value_t = Color::Auto,
+        global = true,
+        hide = true
+    )]
+    color: Color,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Color {
+    Auto,
+    Always,
+    Never,
+}
+
+/// A session's name, for the commands that act as one.
+#[derive(Args)]
+struct Session {
+    /// The session to act as. Without it, the session this checkout started.
+    #[arg(long, value_name = "NAME")]
+    session: Option<String>,
+}
+
+/// A session's name, for the commands that need one.
+#[derive(Args)]
+struct Named {
+    /// The session to act as.
+    #[arg(long, value_name = "NAME")]
+    session: String,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Track this repository, in every worktree
+    #[command(
+        long_about = "Track this repository, in every worktree. In a repository that is neither\n\
+            tracked nor ignored, substate start asks for this or substate ignore first."
+    )]
+    Track,
+    /// Don't track this repository; substate track undoes it
+    #[command(
+        long_about = "Don't track this repository, in any worktree. Agents stop offering Substate\n\
+            here until substate track."
+    )]
+    Ignore,
+    /// Pair this worktree with your personal workspace
+    #[command(
+        long_about = "Pair this worktree with your personal workspace. Confirm the repository in\n\
+            the browser, or create one. Linked worktrees share a pairing, and a paired\n\
+            repository counts as tracked."
+    )]
+    Login {
+        /// Pair with a local HTTPS test service on this port.
+        #[arg(long, value_name = "PORT", requires = "cert")]
+        local: Option<String>,
+        /// The local test service's pinned certificate.
+        #[arg(long, value_name = "FILE", requires = "local")]
+        cert: Option<String>,
+    },
+    /// Start a session in this worktree
+    #[command(
+        long_about = "Start a session in this worktree and report overlapping edits. With no\n\
+            pairing, work stays in memory on this machine. In a paired repository,\n\
+            tracked paths, line ranges and Git metadata go to your workspace.\n\
+            \n\
+            Without --session, the checkout gets a session of its own. Repeat start to\n\
+            change its labels: leave a flag out to keep its value, or pass \"\" to clear\n\
+            it."
+    )]
+    Start {
+        #[command(flatten)]
+        session: Session,
+        /// A title for the dashboard. Never derived from a prompt.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// A short label for the repository, instead of the remote's owner/name.
+        #[arg(long, value_name = "LABEL")]
+        repository_name: Option<String>,
+    },
+    /// Retire a session and cancel its watch
+    End {
+        #[command(flatten)]
+        session: Session,
+    },
+    /// Set a key other sessions can read and watch
+    #[command(
+        long_about = "Set a key other sessions can read and watch. VALUE is a word such as\n\
+            running, ready or failed, or any JSON: a number, a list or an object. Use -\n\
+            to read JSON from standard input, and null to clear the key, which keeps its\n\
+            version.\n\
+            \n\
+            A role is a key: substate/roles/NAME set to {\"key\":PATTERN,\"is\":VALUE}\n\
+            gives one listening session each piece of its work, which lasts while its\n\
+            key holds the value it was given for. null removes the role. Listen with\n\
+            substate watch --role NAME."
+    )]
+    Set {
+        /// The key, such as deploy/main.
+        key: String,
+        /// The value: a word, JSON, - for standard input or null.
+        #[arg(allow_hyphen_values = true)]
+        value: String,
+        /// The commit the value is about, in hexadecimal.
+        #[arg(long, value_name = "ID")]
+        commit: Option<String>,
+        /// Set only if the key is at this version; 0 creates it only.
+        #[arg(long, value_name = "N")]
+        if_version: Option<String>,
+        /// A line saying more about the value.
+        #[arg(long, value_name = "TEXT")]
+        detail: Option<String>,
+        /// A link to more, such as a build.
+        #[arg(long, value_name = "URL")]
+        link: Option<String>,
+        /// Files the value is about, separated by commas.
+        #[arg(long, value_name = "PATH,...")]
+        paths: Vec<String>,
+        #[command(flatten)]
+        session: Session,
+        /// Print the saved value and its version as JSON. Needs --session.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a key: its value, version, commit and who set it
+    Read {
+        key: String,
+        #[command(flatten)]
+        session: Named,
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List keys people set, or every key a pattern covers
+    #[command(
+        long_about = "List the keys people set, or every key PATTERN covers. 'substate/**' lists\n\
+            what Substate knows: sessions, roles, queues and, with GitHub,\n\
+            substate/heads/BRANCH, substate/health/BRANCH and substate/checks/NAME."
+    )]
+    Keys {
+        #[arg(value_name = "PATTERN")]
+        prefix: Option<String>,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Wait for a change to keys, or a wake, then exit
+    #[command(
+        long_about = "Wait for a change to any key this session watches, or a wake, and exit\n\
+            after one. Each key named is added and stays watched until the session ends.\n\
+            In a name, * stands for one part and a last ** for one part or more:\n\
+            checks/** covers every key under checks/. The first watch of a key says\n\
+            what it holds; a change made between watches is told by the next. Run it\n\
+            again to keep watching: it prints the command to rearm.\n\
+            \n\
+            In Codex Desktop it queues one reminder in the thread after a turn instead."
+    )]
+    Watch {
+        /// Keys to watch. Naming keys needs --session.
+        #[arg(value_name = "KEY")]
+        keys: Vec<String>,
+        /// Print waiting wakes and exit at once, silently if none.
+        #[arg(long, conflicts_with_all = ["keys", "role"])]
+        now: bool,
+        /// Wait for this session's work in a role, print it as JSON and exit.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with = "keys",
+            requires = "session"
+        )]
+        role: Option<String>,
+        /// Hand what this session holds in the role back to another listener.
+        #[arg(long, requires = "role")]
+        release: bool,
+        #[command(flatten)]
+        session: Session,
+        /// Print each changed key as a JSON line, and anything else as a wake.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Derive a key from other keys
+    #[command(
+        long_about = "Derive KEY from others. It holds true while every key named holds VALUE for\n\
+            the same commit, and false otherwise. A name can use * and ** as watch's can.\n\
+            --remove deletes the rule and clears the key."
+    )]
+    Rule {
+        key: String,
+        /// The keys it is derived from.
+        #[arg(long, value_name = "KEY", num_args = 1.., required_unless_present = "remove")]
+        all: Vec<String>,
+        /// The value they must all hold.
+        #[arg(
+            long,
+            value_name = "VALUE",
+            required_unless_present = "remove",
+            allow_hyphen_values = true
+        )]
+        is: Option<String>,
+        /// Remove the rule.
+        #[arg(long, conflicts_with_all = ["all", "is"])]
+        remove: bool,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Run a command when its queue has a free slot
+    #[command(
+        long_about = "Wait for a slot in this repository's queue NAME, then run CMD here. The\n\
+            first run creates the queue; --limit replaces its limit. The command's\n\
+            arguments stay private. The key substate/queues/NAME holds the limit and the\n\
+            jobs.\n\
+            \n\
+            --clear frees an unconfirmed job's slot, only after checking it stopped. The\n\
+            store's owner or the job's own runner can clear it."
+    )]
+    Run {
+        /// The queue.
+        #[arg(long, value_name = "NAME")]
+        queue: String,
+        /// How many jobs may run at once.
+        #[arg(long, value_name = "N", required_unless_present = "clear")]
+        limit: Option<String>,
+        /// Free this unconfirmed job's slot instead of running a command.
+        #[arg(long, value_name = "JOB", conflicts_with_all = ["limit", "command"])]
+        clear: Option<String>,
+        /// The command to run, after --.
+        #[arg(last = true, value_name = "CMD", required_unless_present = "clear")]
+        command: Vec<OsString>,
+    },
+    /// Install the latest release, keeping a copy to roll back to
+    #[command(
+        long_about = "Verify and install the latest release in place of this copy, keeping a copy\n\
+            to roll back to. Listeners stay connected. While a job runs, or if the\n\
+            release can't run beside the daemon, it waits as substate.next."
+    )]
+    Update,
+    /// Install or remove the Codex and Claude Code guides
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCommand,
+    },
+    /// Show, stop or restart this machine's daemon
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCommand,
+    },
+    /// Find CI jobs and scripts to report, and their statuses
+    #[command(
+        hide = true,
+        long_about = "Inspect Actions jobs and package scripts at HEAD, and the statuses they \
+            report. Add --json to any form.\n\n\
+            \x20 substate discover                      What publishes statuses here\n\
+            \x20 substate discover --propose            Suggest status reports\n\
+            \x20 substate discover --review             Check the plan JSON on stdin\n\
+            \x20 substate discover --publish --if-version N --session NAME\n\
+            \x20                                        Submit the plan on stdin for approval\n\
+            \x20 substate discover --preview --session NAME\n\
+            \x20                                        Read live statuses for the plan on stdin\n\
+            \x20 substate discover --bazel PATH [--bind NODE KEY ...]\n\
+            \x20                                        Test targets affected by a file\n\
+            \x20 substate discover --check [--watch] [--session NAME]\n\
+            \x20                                        Compare suggested keys' commits to HEAD\n\
+            \x20 substate discover --bind NODE KEY ... [--watch] [--session NAME]\n\
+            \x20                                        Read named statuses and what they feed\n\
+            \x20 substate discover --upstream ID | --downstream ID\n\
+            \x20                                        Trace a node from discover --json",
+        disable_help_flag = true
+    )]
+    Discover {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "OPTIONS"
+        )]
+        options: Vec<String>,
+    },
+    /// Edit the instructions wakes carry in this checkout
+    #[command(hide = true)]
+    Hints {
+        #[command(subcommand)]
+        action: HintsCommand,
+    },
+    /// Follow other worktrees' edits in one file, as JSON lines
+    #[command(name = "watch-file", hide = true, disable_help_flag = true)]
+    WatchFile {
+        #[arg(allow_hyphen_values = true, value_name = "RELPATH")]
+        path: String,
+        #[command(flatten)]
+        session: Session,
+        #[arg(long, required = true)]
+        json: bool,
+    },
+    /// Step the scripted fixture to its next edit
+    #[command(
+        hide = true,
+        long_about = "For a scripted run with no Git checkout or service, set\n\
+            SUBSTATE_FIXTURE=login and SUBSTATE_HOME to a new private directory. Start\n\
+            login, billing and expiry, then advance three times and watch once each for\n\
+            login and expiry. Advance again and watch for expiry to see the overlap\n\
+            clear."
+    )]
+    Fixture {
+        #[command(subcommand)]
+        action: FixtureCommand,
+    },
+    /// Summarise local diagnostics, or the named timelines
+    #[command(hide = true)]
+    Report { files: Vec<String> },
+    /// Show help: of Substate, every command, or one command
+    #[command(hide = true)]
+    Help {
+        /// List every command.
+        #[arg(long)]
+        all: bool,
+        #[arg(value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillsCommand {
+    /// Install or update the bundled guides, keeping personal edits
+    Install,
+    /// Remove unchanged bundled guides, including earlier versions
+    Uninstall,
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Whether it runs, with its sessions and watches
+    Status,
+    /// Stop it
+    Stop,
+    /// Restart it on the installed version; listeners reconnect
+    Restart,
+    /// Print its local diagnostics as JSON lines
+    Diagnostics,
+}
+
+#[derive(Subcommand)]
+enum HintsCommand {
+    /// Edit them in the browser
+    Edit {
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// List them
+    List,
+    /// Show one, such as event/landed
+    Show { id: String },
+    /// Check one
+    Validate { id: String },
+    /// Show one's history
+    History { id: String },
+}
+
+#[derive(Subcommand)]
+enum FixtureCommand {
+    /// Observe the next edit
+    Advance,
+}
+
+/// What to do once the command line is read.
+pub enum Parsed {
+    /// Run the handler for these words; `run`'s command follows its own.
+    Words(Vec<String>, Vec<OsString>),
+    /// Print this help and stop.
+    Help(String),
+}
+
+impl Cli {
+    /// The words a handler reads, in the order it reads them.
+    pub fn parsed(self) -> Parsed {
+        let Some(command) = self.command else {
+            return Parsed::Help(render(&[], false));
+        };
+        let mut words: Vec<String> = Vec::new();
+        let mut word = |text: &str| words.push(text.to_owned());
+        let mut run = Vec::new();
+        match command {
+            Command::Help { all, command } => return Parsed::Help(render(&command, all)),
+            Command::Track => word("track"),
+            Command::Ignore => word("ignore"),
+            Command::Login { local, cert } => {
+                word("login");
+                if let (Some(port), Some(cert)) = (local, cert) {
+                    for part in ["--local", &port, "--cert", &cert] {
+                        word(part);
+                    }
+                }
+            }
+            Command::Start {
+                session,
+                title,
+                repository_name,
+            } => {
+                word("start");
+                flag(&mut word, "--title", title.as_deref());
+                flag(&mut word, "--repository-name", repository_name.as_deref());
+                flag(&mut word, "--session", session.session.as_deref());
+            }
+            Command::End { session } => {
+                word("end");
+                flag(&mut word, "--session", session.session.as_deref());
+            }
+            command @ (Command::Set { .. }
+            | Command::Read { .. }
+            | Command::Keys { .. }
+            | Command::Watch { .. }
+            | Command::Rule { .. }) => state(command, &mut word),
+            Command::Run {
+                queue,
+                limit,
+                clear,
+                command,
+            } => {
+                for part in ["run", "--queue", &queue] {
+                    word(part);
+                }
+                flag(&mut word, "--limit", limit.as_deref());
+                flag(&mut word, "--clear", clear.as_deref());
+                run = command;
+            }
+            Command::Update => word("update"),
+            Command::Skills { action } => {
+                word("skills");
+                word(match action {
+                    SkillsCommand::Install => "install",
+                    SkillsCommand::Uninstall => "uninstall",
+                });
+            }
+            Command::Daemon { action } => {
+                word("daemon");
+                word(match action {
+                    DaemonCommand::Status => "status",
+                    DaemonCommand::Stop => "stop",
+                    DaemonCommand::Restart => "restart",
+                    DaemonCommand::Diagnostics => "diagnostics",
+                });
+            }
+            command => more(command, &mut word),
+        }
+        Parsed::Words(words, run)
+    }
+}
+
+/// The shared-state commands' words.
+fn state(command: Command, mut word: impl FnMut(&str)) {
+    let mut word = |text: &str| word(text);
+    match command {
+        Command::Set {
+            key,
+            value,
+            commit,
+            if_version,
+            detail,
+            link,
+            paths,
+            session,
+            json,
+        } => {
+            for part in ["set", &key, &value] {
+                word(part);
+            }
+            flag(&mut word, "--commit", commit.as_deref());
+            flag(&mut word, "--if-version", if_version.as_deref());
+            flag(&mut word, "--detail", detail.as_deref());
+            flag(&mut word, "--link", link.as_deref());
+            for path in &paths {
+                flag(&mut word, "--paths", Some(path));
+            }
+            flag(&mut word, "--session", session.session.as_deref());
+            if json {
+                word("--json");
+            }
+        }
+        Command::Read { key, session, json } => {
+            for part in ["read", &key, "--session", &session.session] {
+                word(part);
+            }
+            if json {
+                word("--json");
+            }
+        }
+        Command::Keys { prefix, session } => {
+            word("keys");
+            if let Some(prefix) = &prefix {
+                word(prefix);
+            }
+            flag(&mut word, "--session", Some(&session.session));
+        }
+        Command::Watch {
+            keys,
+            now,
+            role,
+            release,
+            session,
+            json,
+        } => {
+            word("watch");
+            if now {
+                word("--now");
+            }
+            flag(&mut word, "--role", role.as_deref());
+            if release {
+                word("--release");
+            }
+            for key in &keys {
+                word(key);
+            }
+            flag(&mut word, "--session", session.session.as_deref());
+            if json {
+                word("--json");
+            }
+        }
+        Command::Rule {
+            key,
+            all,
+            is,
+            remove,
+            session,
+        } => {
+            for part in ["rule", &key] {
+                word(part);
+            }
+            if remove {
+                word("--remove");
+            } else {
+                word("--all");
+                for name in &all {
+                    word(name);
+                }
+                flag(&mut word, "--is", is.as_deref());
+            }
+            flag(&mut word, "--session", Some(&session.session));
+        }
+        _ => unreachable!("state is only called with its own commands"),
+    }
+}
+
+/// The words of the commands `help --all` adds.
+fn more(command: Command, mut word: impl FnMut(&str)) {
+    let mut word = |text: &str| word(text);
+    match command {
+        Command::Discover { options } => {
+            word("discover");
+            for option in &options {
+                word(option);
+            }
+        }
+        Command::Hints { action } => {
+            word("hints");
+            match action {
+                HintsCommand::Edit { no_open } => {
+                    word("edit");
+                    if no_open {
+                        word("--no-open");
+                    }
+                }
+                HintsCommand::List => word("list"),
+                HintsCommand::Show { id } => {
+                    word("show");
+                    word(&id);
+                }
+                HintsCommand::Validate { id } => {
+                    word("validate");
+                    word(&id);
+                }
+                HintsCommand::History { id } => {
+                    word("history");
+                    word(&id);
+                }
+            }
+        }
+        Command::WatchFile {
+            path,
+            session,
+            json: _,
+        } => {
+            for part in ["watch-file", &path] {
+                word(part);
+            }
+            flag(&mut word, "--session", session.session.as_deref());
+            word("--json");
+        }
+        Command::Fixture {
+            action: FixtureCommand::Advance,
+        } => {
+            word("fixture");
+            word("advance");
+        }
+        Command::Report { files } => {
+            word("report");
+            for file in &files {
+                word(file);
+            }
+        }
+        _ => unreachable!("more is only called with its own commands"),
+    }
+}
+
+/// What `--color` asks for, read from the raw command line so that clap's
+/// own errors follow it. The last one wins, as clap's would.
+pub fn color(args: &[OsString]) -> Color {
+    let mut color = Color::Auto;
+    let mut words = args.iter().map(|arg| arg.to_str().unwrap_or_default());
+    while let Some(word) = words.next() {
+        let value = match word.strip_prefix("--color") {
+            Some("") => words.next().unwrap_or_default(),
+            Some(rest) => rest.strip_prefix('=').unwrap_or_default(),
+            None if word == "--" => break,
+            None => continue,
+        };
+        color = Color::from_str(value, false).unwrap_or(color);
+    }
+    color
+}
+
+fn flag(word: &mut impl FnMut(&str), name: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        word(name);
+        word(value);
+    }
+}
+
+/// Help's colours, as zirc's: headings bold, what to type in cyan.
+pub fn styles() -> Styles {
+    Styles::styled()
+        .header(Effects::BOLD.into())
+        .usage(Effects::BOLD.into())
+        .literal(AnsiColor::Cyan.on_default())
+        .placeholder(Effects::DIMMED.into())
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+        .valid(AnsiColor::Green.on_default())
+        .invalid(AnsiColor::Yellow.on_default())
+}
+
+/// Every command, as clap knows it while `Cli`'s own is still being made.
+fn commands() -> clap::Command {
+    Command::augment_subcommands(clap::Command::new(PROGRAM))
+}
+
+/// The commands under their headings, a line each; with `all`, the rest too.
+fn listed(all: bool) -> String {
+    let commands = commands();
+    let about = |name: &str| {
+        commands
+            .find_subcommand(name)
+            .and_then(clap::Command::get_about)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    let more: Vec<&str> = commands
+        .get_subcommands()
+        .filter(|command| command.is_hide_set() && command.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    let width = commands
+        .get_subcommands()
+        .map(|command| command.get_name().len())
+        .max()
+        .unwrap_or_default();
+    let mut text = String::new();
+    for (heading, names) in GROUPS
+        .iter()
+        .copied()
+        .chain(all.then_some((MORE, more.as_slice())))
+    {
+        let _ = writeln!(text, "{heading}:");
+        for name in names {
+            let _ = writeln!(text, "  {name:<width$}  {}", about(name));
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn help_template() -> String {
+    format!(
+        "{{about}}\n\n{{usage-heading}} {{usage}}\n\n{}More commands: {PROGRAM} help --all\n\
+         A command's own help: {PROGRAM} help <command>{{after-help}}",
+        listed(false)
+    )
+}
+
+/// `substate help`: Substate's help, every command with `all`, or one command's.
+fn render(path: &[String], all: bool) -> String {
+    let mut command = Cli::command();
+    command.build();
+    let styled = |help: clap::builder::StyledStr| {
+        if paint::wanted() {
+            help.ansi().to_string()
+        } else {
+            help.to_string()
+        }
+    };
+    if all && path.is_empty() {
+        return if paint::wanted() {
+            paint::help(&listed(true))
+        } else {
+            listed(true)
+        };
+    }
+    let mut found = &mut command;
+    for name in path {
+        let Some(next) = found.find_subcommand_mut(name) else {
+            return format!("{PROGRAM} has no command {}\n", path.join(" "));
+        };
+        found = next;
+    }
+    if path.is_empty() {
+        let help = styled(found.render_help());
+        if paint::wanted() {
+            paint::help(&help)
+        } else {
+            help
+        }
+    } else {
+        styled(found.render_long_help())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(line: &[&str]) -> Vec<String> {
+        let cli = Cli::try_parse_from(std::iter::once(PROGRAM).chain(line.iter().copied()))
+            .unwrap_or_else(|e| panic!("{line:?}: {e}"));
+        match cli.parsed() {
+            Parsed::Words(words, _) => words,
+            Parsed::Help(_) => panic!("{line:?} printed help"),
+        }
+    }
+
+    #[test]
+    fn flags_in_any_order_reach_handlers_in_theirs() {
+        Cli::command().debug_assert();
+        assert_eq!(
+            words(&["watch", "--session", "a", "--now"]),
+            ["watch", "--now", "--session", "a"]
+        );
+        assert_eq!(
+            words(&["set", "--session", "a", "k", "-1", "--json"]),
+            ["set", "k", "-1", "--session", "a", "--json"]
+        );
+        assert_eq!(
+            words(&["watch", "--release", "--session", "a", "--role", "fixer"]),
+            ["watch", "--role", "fixer", "--release", "--session", "a"]
+        );
+        assert_eq!(
+            words(&[
+                "rule",
+                "k",
+                "--is",
+                "ready",
+                "--all",
+                "a",
+                "b",
+                "--session",
+                "s"
+            ]),
+            [
+                "rule",
+                "k",
+                "--all",
+                "a",
+                "b",
+                "--is",
+                "ready",
+                "--session",
+                "s"
+            ]
+        );
+        assert!(
+            Cli::try_parse_from([PROGRAM, "read", "k"]).is_err(),
+            "read needs a session"
+        );
+    }
+
+    #[test]
+    fn help_lists_each_core_command_once_and_the_rest_on_request() {
+        let help = listed(false);
+        for (_, names) in GROUPS {
+            for name in names {
+                assert_eq!(help.matches(&format!("  {name} ")).count(), 1, "{name}");
+            }
+        }
+        assert!(!help.contains("discover") && listed(true).contains("discover"));
+    }
+}

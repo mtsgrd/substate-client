@@ -70,10 +70,11 @@ pub struct Record {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// Lines you changed also changed on the branch: it wakes you.
     Landed,
-    Failed,
-    Passed,
+    /// The default branch your work is built on is red: a note.
     Red,
+    /// It recovered: a note.
     Green,
 }
 
@@ -81,7 +82,6 @@ pub enum Kind {
 pub struct Notice {
     pub position: u64,
     pub kind: Kind,
-    pub wake: bool,
     pub head: String,
     pub branch: String,
     pub path: Option<String>,

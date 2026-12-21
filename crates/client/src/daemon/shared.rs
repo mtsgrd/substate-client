@@ -17,7 +17,9 @@ pub(super) fn execute(
     }
     // Reading or setting one key shows all of it; a listing stays short.
     let read = match op {
-        Operation::State { key } => key.as_ref().is_some_and(|key| !key.ends_with('/')),
+        Operation::State { key } => key
+            .as_ref()
+            .is_some_and(|key| !substate_protocol::keys::is_pattern(key)),
         _ => true,
     };
     Ok(Some(output::state(&records, &actor.session, read)))

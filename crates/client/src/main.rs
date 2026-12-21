@@ -1,5 +1,7 @@
 //! Single Unix client and on-demand daemon.
 mod args;
+mod base;
+mod cli;
 mod codex;
 mod daemon;
 mod discovery;
@@ -9,6 +11,7 @@ mod hints;
 mod identity;
 mod listener;
 mod live;
+mod paint;
 mod registration;
 mod roles;
 mod runtime;
@@ -32,129 +35,9 @@ use substate_client::{fixture::Scenario, report::Report};
 use substate_protocol::analytics::{Command, Completion};
 use substate_protocol::{SessionId, diagnostics::Event, keys};
 
-const HELP: &str = "\
-Substate
-
-  substate track                   The user wants Substate in this repository
-  substate ignore                  The user doesn't, for now; substate track undoes it
-      Start asks for one of these first in a repository that is neither.
-  substate start                   Watch this checkout, using its own session
-      With no pairing or configured service, work stays in memory on this machine.
-      In a paired repository, report tracked paths, ranges and Git metadata.
-  substate hints edit [--no-open]   Edit instructions in this checkout
-  substate hints list
-  substate hints show|validate|history event/NAME
-  substate role NAME --key KEY [--is VALUE] --session SESSION
-      Define a role in the store: one listening session gets each piece of its work.
-      A piece lasts while KEY holds the value it was given for. --remove deletes it.
-  substate watch --role NAME --session SESSION
-      Wait for this session's work in the role, print it as JSON and exit.
-  substate role release NAME --session SESSION   Hand the work back to another session
-  substate discover [--json]       Inspect Actions jobs and package scripts at HEAD
-  substate discover --propose [--json]   Suggest status reports from committed publishers
-  substate discover --review [--json]    Validate the plan JSON on stdin against HEAD
-  substate discover --publish --if-version N --session NAME --json
-      Submit the reviewed plan on stdin for dashboard approval. Use 0 for a new proposal.
-  substate discover --preview --session NAME [--json]
-      Read live statuses for the plan on stdin. No changes or subscriptions.
-  substate discover --bazel PATH [--json]
-      Run Bazel query in a trusted checkout. List test targets affected by a repo-relative file.
-      Add --bind NODE KEY to read a result for an affected node. Use --watch to follow it.
-  substate discover --check [--watch] [--session NAME] [--json]
-      Read suggested status keys from your workspace and compare their commits to HEAD.
-  substate discover --bind NODE KEY [--bind NODE KEY ...] [--watch] [--session NAME] [--json]
-      Read named statuses and their downstream dependencies. Watch for version changes.
-  substate discover --upstream ID [--json]
-  substate discover --downstream ID [--json]
-      Trace dependencies or dependents using a node ID from discover --json.
-  substate read                    Show pending advice for this checkout
-  substate watch                   Watch for advice or a regular wake
-      In Codex Desktop it queues one reminder in the thread after a turn
-      instead. Run substate watch --now to read what it announced.
-  substate end                     Retire this checkout’s default session
-  substate login                   Pair this Git worktree with your personal workspace
-  substate login --local PORT --cert FILE
-      Pair with a local HTTPS test service using its pinned certificate.
-  substate update                  Verify the latest release and keep a rollback copy
-      Listeners stay connected. Active jobs or incompatibility stage substate.next.
-  substate skills install          Install or update the bundled Codex and Claude Code guides
-  substate skills uninstall        Remove unchanged bundled guides, including earlier versions
-      Both commands preserve personal edits and need no login.
-  substate run --queue NAME --limit N -- CMD [ARG ...]
-      Wait for a slot in this repository's queue NAME, then run CMD here.
-      The first run creates the queue; N replaces its limit. Command
-      arguments stay private. The key substate/queues/NAME holds the
-      limit and the running, waiting and uncertain jobs.
-  substate run --queue NAME --clear JOB
-      Free an uncertain job's slot only after verifying it stopped.
-      The store's owner or the job's own runner can clear it.
-  substate start --session NAME [--title TEXT] [--repository-name LABEL]
-      Register the worktree. Only your personal dashboard receives these labels.
-      Compare against the selected remote's default branch or local main if
-      there are no remotes. With several remotes, choose one first with
-      git config --local substate.remote NAME.
-      The repository defaults to owner/repository from a supported Git remote.
-      A title is optional. Your local session name stays on this machine.
-      Repeat start to edit labels. Omit a flag to keep its value or pass \"\" to
-      clear it. An empty repository name also disables automatic naming.
-  substate watch [KEY ...] --session NAME [--json]
-      Wait for a change to any of these keys, or a wake, and exit after one.
-      A name ending in / covers every key under it. Substate remembers what
-      this session has been told: the first watch of a key says what it
-      already holds, and a change made between watches is told by the next.
-      Run it again to keep watching. With --json print each changed key as
-      one line with its value and version, and anything else as a wake.
-  substate read KEY --session NAME [--json]
-      Read a key: its value, version, commit and who set it.
-  substate keys [PREFIX] --session NAME
-      List the keys people set, or every key under PREFIX, such as
-      substate/ for what Substate knows: sessions, roles and, with GitHub,
-      substate/heads/BRANCH, substate/health/BRANCH and substate/checks/NAME.
-  substate watch-file RELPATH [--session NAME] --json
-      Follow edits in other local worktrees. Print peer ranges in base lines
-      and a count of unplaced peers on startup and each change (JSON Lines).
-  substate set KEY VALUE [--commit ID] [--if-version N] [--detail TEXT]
-      [--link URL] [--paths PATH,...] [--session NAME] [--json]
-      Set a key other sessions can read and watch. VALUE is a word such as
-      running, ready or failed, or any JSON: a number, a list or an object.
-      Use - to take JSON from standard input and null to clear the key, which
-      keeps its version. Use --if-version 0 to create only. Supply a
-      hexadecimal commit ID or omit it to clear the association. With --json
-      and a session, print the saved value and its version. GitHub checks
-      are read-only.
-  substate rule KEY --all KEY ... --is VALUE --session NAME
-      Derive KEY from others. It holds true while every key named holds
-      VALUE for the same commit, and false otherwise, and its watchers are
-      told when that changes. A name ending in / covers every key under it.
-  substate rule KEY --remove --session NAME
-      Remove the rule and clear the key.
-  substate end --session NAME      Retire the registration and cancel its watch
-  substate fixture advance         Observe the next edit in the shared fixture
-  substate daemon status|stop|restart|diagnostics
-  substate --version               Print the installed client version
-  substate report [FILE ...]
-      Summarise local diagnostics, or the named timelines and totals
-
-For hosted use, run substate login in each repository. The client creates ~/.substate
-privately. Set SUBSTATE_HOME to use a different absolute directory. If your
-operator supplied a configured home, skip login.
-
-Run substate start --session login to begin reporting tracked paths, ranges
-and Git metadata. Use the same home and a different name in each linked
-worktree. End a session only when explicitly retiring it.
-At login, confirm the repository in the browser or create one. A short
-name from the remote may be suggested. Linked worktrees share a pairing.
-
-Hosted login, start and end send the command name, success or failure and
-an ID that names no account to PostHog EU via Substate. Set SUBSTATE_ANALYTICS=0
-to opt out.
-Local diagnostics stay on this computer.
-
-For a scripted run, set SUBSTATE_FIXTURE=login and point SUBSTATE_HOME
-to a new private absolute directory.
-Start login, billing and expiry, then run fixture advance three times.
-Watch once each for login and expiry. Advance again and watch for expiry
-to see the clearance. No Git checkout or external service is used.";
+/// What a refused command line says. clap has checked the shape already, so
+/// this is for a combination only a handler can see is wrong.
+const HELP: &str = "unexpected arguments. See substate help";
 
 // Private socket commands. Registration and advice stay in the shared types.
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
@@ -432,14 +315,13 @@ fn run(args: &[&str]) -> io::Result<()> {
         return Ok(());
     }
     let request = match args {
-        [] | ["-h" | "--help"] => return writeln!(io::stdout(), "{HELP}"),
-        ["--version"] => return writeln!(io::stdout(), "substate {}", env!("CARGO_PKG_VERSION")),
         ["hints", words @ ..] => return hints::run(words),
-        ["role", words @ ..] => return roles::run(words),
         ["watch", "--role", name, "--session", session] => return roles::watch(name, session),
+        ["watch", "--role", name, "--release", "--session", session] => {
+            return roles::release(name, session);
+        }
         ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
-        ["--update-protocol"] => return writeln!(io::stdout(), "{}", update::PROTOCOL),
         ["skills", words @ ..] => return skills::run(words),
         ["login", words @ ..] => return login(words),
         ["report", files @ ..] => return report(files),
@@ -452,16 +334,6 @@ fn run(args: &[&str]) -> io::Result<()> {
             return watch::set(words, name);
         }
         ["watch-file", ..] => return watch_command(args),
-        ["--serve-local"] => {
-            rustix::process::setsid()?;
-            let home = Home::base()?.embedded();
-            let _guard = home.local_guard()?;
-            return daemon::run(home);
-        }
-        ["--serve"] => {
-            rustix::process::setsid()?;
-            return daemon::run(Home::base()?);
-        }
         ["start" | "set", ..] | ["watch" | "end"] | ["watch", "--now"] | [.., "--session", _] => {
             let (action, id) = args::session(args)?;
             let fixture = fixture_mode()?;
@@ -527,7 +399,8 @@ fn send_request(args: &[&str], request: Request) -> io::Result<()> {
                 Request::Session { id, .. } if bare => Some(id.clone()),
                 _ => None,
             };
-            let result = communicate(stream, request, Some(&home), io::stdout().lock());
+            let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
+            let result = communicate(stream, request, Some(&home), out);
             if !home.is_embedded()
                 && let Some(command) = command
             {
@@ -554,7 +427,7 @@ fn send_request(args: &[&str], request: Request) -> io::Result<()> {
 }
 
 fn started(home: &Home, id: &SessionId) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+    let mut out = paint::Lines::new(io::stdout().lock(), paint::wanted());
     let mode = if home.is_embedded() {
         "Local only. Stopping the daemon clears local sessions."
     } else {
@@ -568,7 +441,7 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "Use substate read for advice, substate watch to listen, or substate end to finish."
+        "Run substate watch to listen, or substate end to finish."
     )?;
     if let Ok(dir) = std::env::current_dir()
         && let Ok((root, _)) = git_setup::discover(&dir)
@@ -579,29 +452,56 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
     Ok(())
 }
 
+/// What the daemon and the updater run, never a person: kept out of help.
+fn internal(args: &[OsString]) -> Option<io::Result<()>> {
+    let [only] = args else { return None };
+    Some(match only.to_str()? {
+        "--update-protocol" => writeln!(io::stdout(), "{}", update::PROTOCOL),
+        "--serve-local" => (|| {
+            rustix::process::setsid()?;
+            let home = Home::base()?.embedded();
+            let _guard = home.local_guard()?;
+            daemon::run(home)
+        })(),
+        "--serve" => (|| {
+            rustix::process::setsid()?;
+            daemon::run(Home::base()?)
+        })(),
+        _ => return None,
+    })
+}
+
 fn dispatch() -> io::Result<i32> {
-    // Only Substate's own options are text. Pass the original argv through
-    // after the delimiter, including non-UTF-8 paths, flags and empty strings.
+    // Pass the original argv through after `run`'s delimiter, including
+    // non-UTF-8 paths, flags and empty strings.
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // Clearing a job runs no command, so it has no delimiter.
-    let (options, command) = match args.iter().position(|arg| arg == "--") {
-        Some(sep) if args.first().is_some_and(|arg| arg == "run") => {
-            (&args[..sep], &args[sep + 1..])
-        }
-        _ => (&args[..], &[][..]),
+    if let Some(result) = internal(&args) {
+        return result.map(|()| 0);
+    }
+    // Before parsing, so a refused command line's error follows it too.
+    paint::choose(cli::color(&args));
+    let cli = match <cli::Cli as clap::Parser>::try_parse_from(
+        std::iter::once(OsString::from("substate")).chain(args),
+    ) {
+        Ok(cli) => cli,
+        Err(e) => return Ok(refused(&e)),
     };
-    let words = options
-        .iter()
-        .map(|arg| {
-            arg.to_str()
-                .ok_or_else(|| io::Error::other("expected UTF-8 options"))
-        })
-        .collect::<io::Result<Vec<_>>>()?;
+    let (words, command) = match cli.parsed() {
+        cli::Parsed::Help(text) => {
+            write!(io::stdout(), "{text}")?;
+            return Ok(0);
+        }
+        cli::Parsed::Words(words, command) => (words, command),
+    };
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     if let ["run", flags @ ..] = words.as_slice() {
         let _job = update::job()?;
-        return groups::run(flags, command);
+        return groups::run(flags, &command);
     }
     run(&words)?;
+    if let Some(line) = moved(&words) {
+        eprintln!("{}", paint::warning(&line));
+    }
     if let Some(line) = rearm(&words) {
         // Agents act on a wake and forget the listener; say it where they look.
         eprintln!("{line}");
@@ -611,6 +511,41 @@ fn dispatch() -> io::Result<i32> {
 
 /// What a watch that just exited says last: the same command, to run again
 /// in the background. `watch --now` and `watch-file` don't listen.
+/// After a session starts or a watch ends, whether the default branch has
+/// moved past this checkout. `watch --now` is for scripts, and says nothing.
+fn moved(words: &[&str]) -> Option<String> {
+    if !matches!(words.first(), Some(&("start" | "watch"))) || words.contains(&"--now") {
+        return None;
+    }
+    let name = match words.iter().position(|word| *word == "--session") {
+        Some(at) => (*words.get(at + 1)?).to_owned(),
+        None => identity::default_session().ok()?.0,
+    };
+    base::moved(&name)
+}
+
+/// A command line clap refused, or its help or version, as clap says it:
+/// painted where a terminal reads it, as zirc's.
+fn refused(e: &clap::Error) -> i32 {
+    use clap::error::ErrorKind;
+    let shown = e.render();
+    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+        let text = if paint::wanted() {
+            paint::help(&shown.ansi().to_string())
+        } else {
+            shown.to_string()
+        };
+        print!("{text}");
+        return 0;
+    }
+    if paint::wanted_on_stderr() {
+        eprint!("{}", shown.ansi());
+    } else {
+        eprint!("{shown}");
+    }
+    e.exit_code()
+}
+
 fn rearm(words: &[&str]) -> Option<String> {
     match words {
         ["watch", rest @ ..] if rest.first() != Some(&"--now") => Some(format!(
@@ -625,7 +560,7 @@ fn main() -> ExitCode {
     match dispatch() {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
-            eprintln!("substate: {e}");
+            eprintln!("{}", paint::error(&e.to_string()));
             ExitCode::FAILURE
         }
     }

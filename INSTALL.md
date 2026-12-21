@@ -33,15 +33,17 @@ the command reports it. `substate skills uninstall` removes the skill.
 
 ## Upgrade or roll back
 
-Run `substate update` from your usual shell, with the same
-`SUBSTATE_INSTALL_DIR` and `SUBSTATE_HOME` you installed with. It switches
-new commands to the verified release and prints the path to roll back to,
-or stages the release as `substate.next` if a job is running. Use your
-package manager for a managed installation.
+Run `substate update` with the same `SUBSTATE_HOME` you installed with. It
+replaces the copy you ran, wherever it is installed, with the verified
+release and prints the path to roll back to, or stages the release as
+`substate.next` if a job is running. Set `SUBSTATE_INSTALL_DIR` to update a
+copy in another folder. A Homebrew or Nix copy is updated by that tool.
 
 Then run `substate daemon restart`. Paired listeners reconnect to the same
 sessions. Local-only sessions live in memory and must be started again.
 From 0.5.0 `substate wait` is no longer accepted: use `substate watch`.
+The service no longer serves clients before 0.5.0, so a rollback goes no
+further back than 0.5.0.
 
 To roll back, stop the daemon and put the printed path back as `substate`.
 

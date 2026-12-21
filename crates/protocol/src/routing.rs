@@ -36,9 +36,11 @@ impl Operation {
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Yours,
-    Touching,
     Repeat,
     Silent,
+    // Decisions stored before 21 Dec 2026 can say a session was touching
+    // a reported path; paths no longer pick anyone.
+    #[serde(alias = "touching")]
     NoMatch,
 }
 
@@ -50,10 +52,9 @@ impl Decision {
     pub fn explanation(self) -> &'static str {
         match self {
             Self::Yours => "Yours · This revision matches your branch and HEAD.",
-            Self::Touching => "Touching · You are editing a reported path. Note only.",
             Self::Repeat => "Unchanged signal · No new wake.",
             Self::Silent => "No approved signal · No wake.",
-            Self::NoMatch => "No matching revision or path.",
+            Self::NoMatch => "No matching revision.",
         }
     }
 }

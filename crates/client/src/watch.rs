@@ -45,7 +45,7 @@ fn emit_json(value: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-pub(super) use substate_protocol::keys::named_key;
+pub(super) use substate_protocol::keys::validate_key;
 
 // Resolve the registration once. A reused session name must never redirect
 // a viewer to another registration. Remote reads stay outside the daemon.
@@ -89,7 +89,7 @@ impl Reader {
         if let Some(remote) = &self.remote {
             return remote.status(&self.session, key);
         }
-        named_key(key)?;
+        validate_key(key)?;
         let stream = self
             .home
             .connect()
@@ -112,7 +112,7 @@ impl Reader {
 }
 
 pub(super) fn read(key: &str, name: &str) -> io::Result<()> {
-    named_key(key).map_err(io::Error::other)?;
+    validate_key(key).map_err(io::Error::other)?;
     let record = Reader::open(name)?.status(key).map_err(io::Error::other)?;
     emit(key, record.as_ref(), &mut io::stdout().lock())
 }
@@ -244,11 +244,6 @@ mod tests {
             detail: Some("not part of the view".into()),
             link: None,
             paths: vec!["local/path".into()],
-            holders: vec![],
-            queue: vec![],
-            resource_created: false,
-            slots: 0,
-            term: 0,
             version,
             position: 99,
             source: Source {

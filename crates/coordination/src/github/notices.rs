@@ -13,11 +13,10 @@ pub(super) struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn notice(&self, kind: Kind, wake: bool) -> Notice {
+    fn notice(&self, kind: Kind) -> Notice {
         Notice {
             position: self.position,
             kind,
-            wake,
             head: self.head.into(),
             branch: self.branch.into(),
             path: None,
@@ -48,82 +47,91 @@ impl Target<'_> {
             {
                 continue;
             }
+            // Only lines both sides changed are advice; a shared file alone
+            // is a path, which picks no one.
             for (path, local) in &work.files {
                 let Some(changed) = files.get(path) else {
                     continue;
                 };
-                let notice = Notice {
-                    path: Some(path.clone()),
-                    ..self.notice(Kind::Landed, false)
-                };
-                let mut shared = false;
-                if work.base == before
-                    && !is_lockfile(path)
-                    && let (Some(a), Some(b)) = (local, changed)
-                {
-                    let a = Ranges::new(a.clone(), None, 0);
-                    let b = Ranges::new(b.clone(), None, 0);
-                    for lines in Ranges::segments([&a, &b].into_iter()) {
-                        if a.first(lines.start).is_some() && b.first(lines.start).is_some() {
-                            shared = true;
-                            out.push((
-                                session.clone(),
-                                Notice {
-                                    lines: Some(lines),
-                                    wake: true,
-                                    ..notice.clone()
-                                },
-                            ));
-                        }
-                    }
+                if work.base != before || is_lockfile(path) {
+                    continue;
                 }
-                if !shared {
-                    out.push((session.clone(), notice));
+                let (Some(a), Some(b)) = (local, changed) else {
+                    continue;
+                };
+                let a = Ranges::new(a.clone(), None, 0);
+                let b = Ranges::new(b.clone(), None, 0);
+                for lines in Ranges::segments([&a, &b].into_iter()) {
+                    if a.first(lines.start).is_some() && b.first(lines.start).is_some() {
+                        out.push((
+                            session.clone(),
+                            Notice {
+                                path: Some(path.clone()),
+                                lines: Some(lines),
+                                ..self.notice(Kind::Landed)
+                            },
+                        ));
+                    }
                 }
             }
         }
         out
     }
 
+    /// The one session on this branch whose HEAD is this commit.
+    fn owner<'a>(&'a self, active: &'a Active) -> Option<&'a SessionId> {
+        crate::routing::owner(self.branch, self.head, self.participants(active))
+    }
+
+    /// A result on the default branch, told as a note to every session
+    /// whose work is built on its head (its merge base is that head): red
+    /// when it fails, green to those told red when it recovers. The session
+    /// sitting on the head hears its health key instead.
     pub fn checks(
         &self,
         active: &Active,
         status: Status,
-        changed: &BTreeSet<String>,
         informed: &mut BTreeSet<SessionId>,
     ) -> Deliveries {
-        if !matches!(status, Status::Failed | Status::Passed) {
+        if !self.default || !matches!(status, Status::Failed | Status::Passed) {
             return Vec::new();
         }
-        // A path match can suggest impact, never responsibility.
-        let mut candidates = self.participants(active).filter_map(|(id, work)| {
-            let git = work.git.as_ref()?;
-            (git.branch.as_deref() == Some(self.branch) && git.head == self.head).then_some(id)
-        });
-        let owner = candidates.next().filter(|_| candidates.next().is_none());
+        let owner = self.owner(active);
         let mut out = Vec::new();
         for (id, work) in self.participants(active) {
-            let own = owner == Some(id);
+            if owner == Some(id) {
+                continue;
+            }
             let kind = match status {
-                Status::Failed
-                    if self.default && (own || work.files.keys().any(|p| changed.contains(p))) =>
-                {
+                Status::Failed if work.base == self.head => {
                     informed.insert(id.clone());
                     Kind::Red
                 }
-                Status::Failed if own => Kind::Failed,
-                Status::Passed if self.default && informed.contains(id) => Kind::Green,
-                Status::Passed if own => Kind::Passed,
+                Status::Passed if informed.contains(id) => Kind::Green,
                 _ => continue,
             };
-            out.push((
-                id.clone(),
-                self.notice(kind, own && status == Status::Failed),
-            ));
+            out.push((id.clone(), self.notice(kind)));
         }
-        if self.default && status == Status::Passed {
+        if status == Status::Passed {
             informed.clear();
         }
         out
+    }
+
+    /// A push to another branch while the default branch is red: the
+    /// pushing session is told if its work descends from the red head.
+    pub fn builds_on_red(
+        &self,
+        active: &Active,
+        red: &Self,
+        informed: &mut BTreeSet<SessionId>,
+    ) -> Deliveries {
+        let Some(id) = self.owner(active) else {
+            return Vec::new();
+        };
+        if active[id].base != red.head || !informed.insert(id.clone()) {
+            return Vec::new();
+        }
+        vec![(id.clone(), red.notice(Kind::Red))]
     }
 }

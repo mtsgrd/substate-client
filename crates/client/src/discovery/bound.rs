@@ -46,7 +46,7 @@ fn plan<'a>(report: &'a Report, args: &[&'a str]) -> io::Result<Plan<'a>> {
     while !args.is_empty() {
         match args {
             ["--bind", node, key, rest @ ..] if nodes.len() < LIMIT && !key.starts_with("--") => {
-                watch::named_key(key).map_err(io::Error::other)?;
+                watch::validate_key(key).map_err(io::Error::other)?;
                 let downstream = report.graph.downstream(node).ok_or_else(|| {
                     io::Error::other("unknown node ID. See substate discover --json")
                 })?;

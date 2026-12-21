@@ -64,6 +64,9 @@ pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
             let job = unique_id().map_err(io::Error::other)?;
             let remote = workspace()?;
             let _stream = remote.admit(name, limit, &job)?;
+            // On stderr, so the command's own output stays its own. The ID is
+            // what --clear takes if this runner is lost.
+            eprintln!("substate: job {job} is running in queue {name}");
             execute(command, || {
                 let request = Request::Finish {
                     name: name.into(),

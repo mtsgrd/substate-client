@@ -6,31 +6,36 @@ use substate_protocol::{
     routing::{Decision, Report},
 };
 
-/// A branch shared by two worktrees cannot identify a single owner.
-/// An explicit wait still works on either of those sessions.
+/// The owner of a report that names a branch and a commit.
 pub fn unique_owner<'a>(
     report: &Report,
     sessions: &'a BTreeMap<SessionId, WorkingSet>,
 ) -> Option<&'a SessionId> {
-    owner(report.branch.as_ref()?, report.commit.as_ref()?, sessions)
+    let commit = report.commit.as_ref()?;
+    substate_protocol::checks::validate_commit(commit).ok()?;
+    owner(report.branch.as_ref()?, commit, sessions)
 }
 
-/// The one active session on this branch, when its HEAD is this commit. A
-/// signed status that names both uses the same rule as an integration report.
+/// The one owner rule: the one active session on this branch whose HEAD is
+/// this commit. Two worktrees there cannot identify a single owner; one on
+/// an older commit does not stand in the way. Webhooks, integrations and
+/// GitHub all use it. An explicit watch still works on any session.
 pub fn owner<'a>(
     branch: &str,
     commit: &str,
-    sessions: &'a BTreeMap<SessionId, WorkingSet>,
+    sessions: impl IntoIterator<Item = (&'a SessionId, &'a WorkingSet)>,
 ) -> Option<&'a SessionId> {
-    substate_protocol::checks::validate_commit(commit).ok()?;
-    let mut candidates = sessions.iter().filter(|(_, work)| {
-        work.git.as_ref().and_then(|git| git.branch.as_deref()) == Some(branch)
+    let mut candidates = sessions.into_iter().filter(|(_, work)| {
+        work.git
+            .as_ref()
+            .is_some_and(|git| git.branch.as_deref() == Some(branch) && git.head == commit)
     });
-    let (id, work) = candidates.next()?;
-    (candidates.next().is_none() && work.git.as_ref()?.head == commit).then_some(id)
+    let (id, _) = candidates.next()?;
+    candidates.next().is_none().then_some(id)
 }
 
-pub fn decide(report: &Report, work: &WorkingSet, repeated: bool, owns: bool) -> Decision {
+/// A report's paths are data: only the owner rule picks who hears it.
+pub fn decide(report: &Report, repeated: bool, owns: bool) -> Decision {
     if report.signal.is_none() {
         return Decision::Silent;
     }
@@ -39,13 +44,6 @@ pub fn decide(report: &Report, work: &WorkingSet, repeated: bool, owns: bool) ->
     }
     if owns {
         return Decision::Yours;
-    }
-    if report
-        .paths
-        .iter()
-        .any(|path| work.files.contains_key(path))
-    {
-        return Decision::Touching;
     }
     Decision::NoMatch
 }
@@ -58,13 +56,17 @@ mod tests {
     fn role_keys_are_bounded_by_segments() {
         let mut when = Selector {
             key: "alert/*/19/**".into(),
-            equals: None,
+            is: None,
         };
         assert!(when.validate().is_ok());
         assert!(when.matches("alert/sentry/19/42"));
         assert!(when.matches("alert/custom/19/a/b"));
         assert!(!when.matches("alert/custom/190/a"));
         assert!(!when.matches("alert/custom/19"));
+        // The value it waits for is compared as JSON.
+        when.is = Some(serde_json::json!({"state": "red"}));
+        assert!(when.takes(&serde_json::json!({"state": "red"})));
+        assert!(!when.takes(&serde_json::json!("red")));
         for bad in ["**", "x/**/z", "x/*z", "/abc", "x//", "x/"] {
             when.key = bad.into();
             assert!(when.validate().is_err());

@@ -200,27 +200,19 @@ impl<S: Service> Daemon<'_, S> {
             .ok_or("session ended")?;
         session.cursor = batch.position;
         session.unconfirmed = false;
-        for route in &batch.routes {
-            if !route.reason.wakes() {
-                self.trace
-                    .event(Event::Note, now, Some(&sub.id), route.position);
-            }
-            self.trace
-                .event(Event::Printed, now, Some(&sub.id), route.position);
-        }
-        for key in &batch.keys {
+        for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
         }
-        for notice in &batch.notices {
-            if !notice.wake {
+        for notice in batch.notices() {
+            if notice.kind != substate_protocol::github::Kind::Landed {
                 self.trace
                     .event(Event::Note, now, Some(&sub.id), notice.position);
             }
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), notice.position);
         }
-        for signal in &batch.signals {
+        for signal in batch.signals() {
             let link = self.trace.printed(now, &sub.id, signal);
             let Some(binding) = &mut session.binding else {
                 continue;
@@ -256,7 +248,7 @@ impl<S: Service> Daemon<'_, S> {
             labels.validate()?;
         }
         if let Action::Keys(op) = &action {
-            if matches!(op, Operation::Renew | Operation::End) {
+            if matches!(op, Operation::End) {
                 return Err("internal key operation");
             }
             op.validate()?;
@@ -374,7 +366,7 @@ impl<S: Service> Daemon<'_, S> {
         key: String,
         now: Duration,
     ) -> Result<Reply, &'static str> {
-        crate::watch::named_key(&key)?;
+        crate::watch::validate_key(&key)?;
         let session = self
             .state
             .sessions
@@ -702,9 +694,11 @@ impl<S: Service> Daemon<'_, S> {
             batch.position,
         );
         let reply = if sub.json {
+            // Advice and notes are told as words, not as a key's value.
             let named = |n: &&substate_protocol::keys::Notice| {
                 n.kind == substate_protocol::keys::Kind::Changed
-                    && substate_protocol::keys::named_key(&n.key).is_ok()
+                    && n.told.is_empty()
+                    && substate_protocol::keys::validate_key(&n.key).is_ok()
             };
             let keys: Vec<_> = batch
                 .keys
@@ -712,10 +706,7 @@ impl<S: Service> Daemon<'_, S> {
                 .filter(named)
                 .map(|n| n.key.clone())
                 .collect();
-            let other = keys.len() < batch.keys.len()
-                || !(batch.routes.is_empty()
-                    && batch.notices.is_empty()
-                    && batch.signals.is_empty());
+            let other = keys.len() < batch.keys.len();
             Reply::Changed { keys, other, text }
         } else {
             Reply::Wake(text)

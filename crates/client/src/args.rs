@@ -85,15 +85,20 @@ impl Action {
             ["watch", "--now"] => return Ok(Self::Read),
             [_, key, ..] if key.starts_with("--") => return Err(io::Error::other(HELP)),
             ["watch", keys @ ..] => Operation::Subscribe {
-                keys: keys.iter().map(|s| (*s).into()).collect(),
+                keys: patterns(keys)?,
             },
             ["end"] => return Ok(Self::End),
             // A listing is the keys people set; under a prefix, every key.
             ["keys"] => Operation::State { key: None },
-            ["keys", prefix] => Operation::State {
-                key: Some(format!("{}/", prefix.trim_end_matches('/'))),
+            ["keys", pattern] if keys::is_pattern(pattern) => Operation::State {
+                key: patterns(&[pattern])?.pop(),
             },
-            ["read", key] if !key.ends_with('/') => Operation::State {
+            ["keys", key] => {
+                return Err(io::Error::other(format!(
+                    "expected a pattern: {key}/** lists every key under {key}/"
+                )));
+            }
+            ["read", key] if !keys::is_pattern(key) => Operation::State {
                 key: Some((*key).into()),
             },
             ["set", key, status, flags @ ..] => set(key, status, flags)?,
@@ -111,7 +116,7 @@ impl Action {
                 }
                 Operation::Rule {
                     key: (*key).into(),
-                    all: all.iter().map(|name| (*name).into()).collect(),
+                    all: patterns(all)?,
                     is: value(is)?,
                 }
             }
@@ -131,6 +136,20 @@ impl Action {
             Self::Wait | Self::Codex | Self::Keys(Operation::Subscribe { .. })
         )
     }
+}
+
+/// Names in the one pattern grammar. The server still takes a trailing `/`
+/// from clients before 0.5.0; this one says what to write instead.
+fn patterns(names: &[&str]) -> io::Result<Vec<String>> {
+    names
+        .iter()
+        .map(|name| match name.strip_suffix('/') {
+            Some(prefix) => Err(io::Error::other(format!(
+                "{prefix}/** covers every key under {name}"
+            ))),
+            None => Ok((*name).into()),
+        })
+        .collect()
 }
 
 pub(super) fn number<T: std::str::FromStr>(value: &str) -> io::Result<T> {
@@ -206,15 +225,21 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         }) if key == "deploy/web" && value == "ready" && d == "green build"
             && l == "https://example.test" && paths == ["a", "b", "c"]
     ));
-    assert!(matches!(Action::parse(&["watch","deploy/web","build/"]),
-        Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","build/"]));
+    assert!(matches!(Action::parse(&["watch","deploy/web","build/**"]),
+        Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","build/**"]));
+    // A trailing slash is how clients before 0.5.0 wrote it; this one says so.
+    let old = Action::parse(&["watch", "build/"])
+        .err()
+        .unwrap()
+        .to_string();
+    assert_eq!(old, "build/** covers every key under build/");
     for args in [
         &["take", "build"][..],
         &["release", "build"],
         &["create-resource", "build"],
         &["take", "branch/main/health"],
         &["set", "deploy", "ready", "--paths", "a,../b"],
-        &["set", "lease/build", "ok"],
+        &["set", "substate/build", "ok"],
         &["set", "deploy", "{\"a\":1}", "--if-version"],
         &["set", "deploy", "ready", "--detail", "a", "--detail", "b"],
         &["set", "deploy", "ok", "--if-version", "-1"],

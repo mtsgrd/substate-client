@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use substate_protocol::github::{Kind, Notice, Operation, Record, Status};
-use substate_protocol::{Advice, Registration, Signal, WorkingSet, diagnostics::Diagnostic, keys};
+use substate_protocol::{
+    Advice, Registration, Signal, Told, WorkingSet, diagnostics::Diagnostic, keys,
+};
 
 #[path = "../../../../tests/fixtures/worktrees.rs"]
 mod worktrees;
@@ -37,16 +39,15 @@ impl TestService {
         *self.pending.lock().unwrap() = Some((
             id.clone(),
             Batch {
-                routes: vec![],
                 position,
                 keys: vec![keys::Notice {
                     position,
                     kind: keys::Kind::Changed,
                     key: "test/stream".into(),
                     status: "updated".into(),
+                    commit: None,
+                    told: vec![],
                 }],
-                signals: vec![],
-                notices: vec![],
             },
         ));
     }
@@ -129,9 +130,7 @@ impl Service for TestService {
             .unwrap()
             .push((actor.session.clone(), op.clone()));
         match op {
-            keys::Operation::End | keys::Operation::Renew | keys::Operation::Subscribe { .. } => {
-                Ok(vec![])
-            }
+            keys::Operation::End | keys::Operation::Subscribe { .. } => Ok(vec![]),
             keys::Operation::Set {
                 if_version: Some(42),
                 ..
@@ -270,17 +269,11 @@ fn exercise_overlap(
         path: FILE.into(),
         lines: Some(work.files[FILE].as_ref().unwrap()[0]),
         advice: Advice::Yield,
-        leader: None,
+        other: None,
     };
     *service.pending.lock().unwrap() = Some((
         actor.clone(),
-        Batch {
-            routes: vec![],
-            keys: vec![],
-            notices: vec![],
-            position: 2,
-            signals: vec![signal],
-        },
+        Batch::told(name, 2, vec![Told::Advice(signal.clone())]),
     ));
     server
         .send(Request::Reminder {
@@ -304,8 +297,11 @@ fn exercise_overlap(
     {
         let mut pending = service.pending.lock().unwrap();
         let (_, batch) = pending.as_mut().unwrap();
-        batch.position = 3;
-        batch.signals[0].position = 3;
+        let moved = Signal {
+            position: 3,
+            ..signal.clone()
+        };
+        *batch = Batch::told(name, 3, vec![Told::Advice(moved)]);
     }
     assert!(
         server
@@ -590,30 +586,24 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
     let (actor, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
     let note = Notice {
         position: 2,
-        kind: Kind::Passed,
-        wake: false,
+        kind: Kind::Green,
         head: "fedcba98765".into(),
         branch: "private-branch".into(),
         path: None,
         lines: None,
     };
-    let mut batch = Batch {
-        routes: vec![],
-        keys: vec![],
-        position: 2,
-        signals: vec![],
-        notices: vec![note.clone()],
-    };
-    *service.pending.lock().unwrap() = Some((actor.clone(), batch.clone()));
+    // A note alone waits for a wake.
+    let batch = Batch::told(name, 2, vec![Told::GitHub(note.clone())]);
+    *service.pending.lock().unwrap() = Some((actor.clone(), batch));
     assert_eq!(run(Action::Read), "");
-    batch.position = 5;
-    batch.notices.push(Notice {
+    let landed = Notice {
         position: 3,
         kind: Kind::Landed,
-        wake: true,
         path: Some(FILE.into()),
-        ..note
-    });
+        ..note.clone()
+    };
+    let mut batch = Batch::told(name, 5, vec![Told::GitHub(note), Told::GitHub(landed)]);
+    batch.position = 5;
     *service.pending.lock().unwrap() = Some((actor, batch));
     let id = SessionId(name.into());
     server
@@ -659,7 +649,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
     assert!(output.starts_with("Replaying an unconfirmed wake.\n"));
     assert!(output.contains("fedcba9 landed on private-branch"));
     assert!(output.contains(FILE));
-    assert!(output.lines().last().unwrap().contains("Checks passed"));
+    assert!(output.lines().last().unwrap().contains("green again"));
     assert_eq!(run(Action::Read), "");
     let log = events();
     for row in [
@@ -682,13 +672,8 @@ fn stored() -> keys::Record {
     keys::Record {
         key: "build/sim".into(),
         value: None,
-        resource_created: false,
         status: "ready".into(),
         commit: None,
-        holders: vec![],
-        queue: vec![],
-        slots: 0,
-        term: 0,
         version: 2,
         position: 9,
         link: None,
@@ -721,7 +706,6 @@ const DEPLOY_COMMIT: &str = "2170fde123456789012345678901234567890abc";
 fn seed_deployment(service: &TestService, key: &str) {
     *service.record.lock().unwrap() = Some(keys::Record {
         key: key.into(),
-        resource_created: false,
         status: "ready".into(),
         commit: Some(DEPLOY_COMMIT.into()),
         paths: vec![FILE.into()],
@@ -753,15 +737,14 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
         *service.pending.lock().unwrap() = Some((
             actor.clone(),
             Batch {
-                routes: vec![],
                 keys: vec![keys::Notice {
                     position: 8,
                     kind: keys::Kind::Changed,
                     key: key.into(),
                     status: "ready".into(),
+                    commit: None,
+                    told: vec![],
                 }],
-                signals: vec![],
-                notices: vec![],
                 position: 10,
             },
         ));
@@ -1074,16 +1057,15 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
         *service.pending.lock().unwrap() = Some((
             actor,
             Batch {
-                routes: vec![],
                 position: 11,
                 keys: vec![keys::Notice {
                     position: 11,
                     kind: keys::Kind::Changed,
                     key: key.into(),
                     status: "updated".into(),
+                    commit: None,
+                    told: vec![],
                 }],
-                signals: vec![],
-                notices: vec![],
             },
         ));
         service.invalidate();

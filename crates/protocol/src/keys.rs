@@ -1,9 +1,5 @@
 //! Shared state. Durations and server timestamps use seconds.
-use crate::SessionId;
 use serde::{Deserialize, Serialize};
-
-/// How long a role's claim lasts without a renewal.
-pub const DEFAULT_TERM: u64 = 20 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -14,7 +10,7 @@ pub enum Operation {
     /// Any JSON value. Null clears the key and keeps its version.
     Set {
         key: String,
-        // A 0.4 client and a webhook's delivery send a word as `status`.
+        // A webhook's delivery sends a word as `status`.
         #[serde(alias = "status")]
         value: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,8 +33,6 @@ pub enum Operation {
     Subscribe {
         keys: Vec<String>,
     },
-    /// Clients before 0.5.0 send this on a timer. It does nothing.
-    Renew,
     End,
 }
 
@@ -55,18 +49,6 @@ pub struct Record {
     pub detail: Option<String>,
     pub link: Option<String>,
     pub paths: Vec<String>,
-    /// These five are always empty. Clients before 0.5.0 refuse a record
-    /// without them, so they are sent until those clients are gone.
-    #[serde(default)]
-    pub holders: Vec<SessionId>,
-    #[serde(default)]
-    pub queue: Vec<SessionId>,
-    #[serde(default)]
-    pub resource_created: bool,
-    #[serde(default)]
-    pub slots: u32,
-    #[serde(default)]
-    pub term: u64,
     pub version: u64,
     pub position: u64,
     pub source: Source,
@@ -93,12 +75,22 @@ pub struct Notice {
     pub key: String,
     pub status: String,
     pub kind: Kind,
+    /// The commit the value is about, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// On a session's own advice or notes key, what it was told since its
+    /// cursor, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<crate::Told>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
+    /// A change that wakes the session.
     Changed,
+    /// A change that rides along with the session's next wake.
+    Noted,
 }
 
 /// A webhook's status stays one short lowercase word.
@@ -124,6 +116,17 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
 /// Keys under this root say what Substate itself knows: sessions, queues and
 /// checks. Anyone in the repository can read and watch them. Nobody sets them.
 pub const BUILT_IN: &str = "substate";
+/// The built-in family GitHub's branch health is reflected into.
+pub const HEALTH: &str = "health";
+
+/// The branch a built-in health key is about, in its key's words.
+#[must_use]
+pub fn health_branch(key: &str) -> Option<&str> {
+    key.strip_prefix(BUILT_IN)?
+        .strip_prefix('/')?
+        .strip_prefix(HEALTH)?
+        .strip_prefix('/')
+}
 /// Who a built-in key says set it.
 pub const BUILT_IN_SOURCE: &str = "substate";
 
@@ -132,6 +135,9 @@ pub const BUILT_IN_SOURCE: &str = "substate";
 pub struct BuiltIn {
     pub value: Json,
     pub commit: Option<String>,
+    /// The branch and commit a change of this key is a result about: the
+    /// one session there is woken, as by a key about its HEAD.
+    pub about: Option<(String, String)>,
 }
 
 #[must_use]
@@ -144,25 +150,64 @@ pub const MAX_RULES: usize = 64;
 /// Who a derived key says set it.
 pub const RULE_SOURCE: &str = "rule";
 
-/// What a session watches: one key, or every key under a name ending in `/`.
+/// One grammar for what watch, rules, roles and listings take: a key, where
+/// `*` stands for one part and a last `**` for one part or more.
 pub fn validate_pattern(pattern: &str) -> Result<(), &'static str> {
-    validate_key(pattern.strip_suffix('/').unwrap_or(pattern))
-}
-
-#[must_use]
-pub fn watches(pattern: &str, key: &str) -> bool {
-    pattern == key || (pattern.ends_with('/') && key.starts_with(pattern))
-}
-
-pub fn named_key(key: &str) -> Result<(), &'static str> {
-    validate_key(key)?;
-    if matches!(
-        key.split('/').next(),
-        Some("branch" | "lease" | "push" | "work")
-    ) {
-        return Err("expected a named status");
+    // At least one part is named, so nothing watches every key.
+    if pattern.len() > 200 || !pattern.split('/').any(word) {
+        return Err("invalid pattern");
+    }
+    let mut parts = pattern.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let last = parts.peek().is_none();
+        if part != "*" && !(part == "**" && last) && !word(part) {
+            return Err("invalid pattern");
+        }
     }
     Ok(())
+}
+
+/// Whether the name stands for more than one key. A stored name ending in
+/// `/`, as clients before 0.5.0 wrote one, stands for every key under it:
+/// a new one is refused, and one already saved keeps working.
+#[must_use]
+pub fn is_pattern(pattern: &str) -> bool {
+    pattern.ends_with('/') || pattern.split('/').any(|part| part == "*" || part == "**")
+}
+
+/// The dashboard's `watches` in substate/web/app.js says the same for the
+/// subscriptions it shows; keep the two alike.
+#[must_use]
+pub fn watches(pattern: &str, key: &str) -> bool {
+    if let Some(legacy) = pattern.strip_suffix('/') {
+        return key.len() > legacy.len() && key.starts_with(pattern);
+    }
+    let mut parts = key.split('/');
+    for want in pattern.split('/') {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        match want {
+            "**" => return true,
+            "*" => (),
+            _ if want != part => return false,
+            _ => (),
+        }
+    }
+    parts.next().is_none()
+}
+
+/// The role a key defines: `substate/roles/NAME`, the one built-in key
+/// people set. Substate writes `substate/roles/NAME/work` beside it.
+#[must_use]
+pub fn role_definition(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("substate/roles/")?;
+    crate::state::source_id(name).then_some(name)
+}
+
+/// Substate's own root, which nobody sets but a role's definition.
+fn reserved(key: &str) -> bool {
+    built_in(key) && role_definition(key).is_none()
 }
 
 /// What a key holds. Crates without their own JSON dependency name it through here.
@@ -234,8 +279,8 @@ fn valid_commit(id: &str) -> bool {
 impl Operation {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
-            // A key ending in / lists every key under it.
-            Self::State { key: Some(key) } if key.ends_with('/') => validate_pattern(key),
+            // A pattern lists every key it covers.
+            Self::State { key: Some(key) } if is_pattern(key) => validate_pattern(key),
             Self::State { key: Some(key) } => validate_key(key),
             Self::Set {
                 key,
@@ -247,13 +292,15 @@ impl Operation {
                 ..
             } => {
                 validate_key(key)?;
-                if matches!(
-                    key.split('/').next(),
-                    Some("work" | "branch" | "push" | "lease" | BUILT_IN)
-                ) {
+                if reserved(key) {
                     return Err("reserved key");
                 }
                 validate_value(value)?;
+                if role_definition(key).is_some() && !value.is_null() {
+                    let definition: crate::roles::Selector = serde_json::from_value(value.clone())
+                        .map_err(|_| "a role is {\"key\":PATTERN} with an optional \"is\"")?;
+                    definition.validate()?;
+                }
                 if commit.as_deref().is_some_and(|id| !valid_commit(id)) {
                     return Err("invalid commit");
                 }
@@ -274,13 +321,19 @@ impl Operation {
                 paths.iter().try_for_each(|path| crate::validate_path(path))
             }
             Self::Rule { key, all, is } => {
-                named_key(key)?;
+                validate_key(key)?;
+                if reserved(key) || built_in(key) {
+                    return Err("reserved key");
+                }
                 if all.len() > MAX_RULE_INPUTS {
                     return Err("too many keys in a rule");
                 }
                 for pattern in all {
                     validate_pattern(pattern)?;
-                    named_key(pattern.strip_suffix('/').unwrap_or(pattern))?;
+                    // Built-in keys can be inputs; the old roots cannot.
+                    if reserved(pattern) && !built_in(pattern) {
+                        return Err("expected a named status");
+                    }
                     if watches(pattern, key) {
                         return Err("a rule cannot read its own key");
                     }
@@ -291,7 +344,7 @@ impl Operation {
                 validate_value(is)
             }
             Self::Subscribe { keys } => keys.iter().try_for_each(|key| validate_pattern(key)),
-            Self::Renew | Self::End | Self::State { key: None } => Ok(()),
+            Self::End | Self::State { key: None } => Ok(()),
         }
     }
 }
@@ -312,7 +365,7 @@ fn rejects_builtin_writes_and_unsafe_metadata() {
         .is_ok()
     };
     assert!(valid("deploy/web", "src/lib.rs", "ok"));
-    assert!(!valid("lease/web", "a", "ok"));
+    assert!(!valid("substate/sessions/a", "a", "ok"));
     assert!(!valid("deploy//web", "a", "ok"));
     assert!(!valid("deploy/web", "../a", "ok"));
     assert!(!valid("deploy/web", "a", "a\nb"));
@@ -387,4 +440,66 @@ fn a_label_is_one_short_line() {
     assert_eq!(label(Some(&json!({"ok": true}))), r#"{"ok":true}"#);
     assert_eq!(label(None), "cleared");
     assert_eq!(label(Some(&json!("x".repeat(80)))).chars().count(), 64);
+}
+
+#[test]
+fn one_pattern_grammar() {
+    for (pattern, key, hit) in [
+        ("deploy/web", "deploy/web", true),
+        ("deploy/*", "deploy/web", true),
+        ("deploy/*", "deploy/web/eu", false),
+        ("deploy/**", "deploy/web/eu", true),
+        ("deploy/**", "deploy", false),
+        ("*/web", "deploy/web", true),
+        ("alert/*/19/**", "alert/sentry/19/a/b", true),
+    ] {
+        assert_eq!(watches(pattern, key), hit, "{pattern} {key}");
+        assert!(validate_pattern(pattern).is_ok(), "{pattern}");
+    }
+    // A pattern saved by a client before 0.5.0 still matches; a new one is
+    // refused.
+    assert!(watches("deploy/", "deploy/web/eu") && !watches("deploy/", "deploy"));
+    assert!(is_pattern("deploy/"));
+    for bad in [
+        "**",
+        "*/**",
+        "deploy/**/web",
+        "deploy/*x",
+        "Deploy/*",
+        "",
+        "deploy/",
+    ] {
+        assert!(validate_pattern(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_role_is_the_one_built_in_key_people_set() {
+    use serde_json::json;
+    let set = |key: &str, value| {
+        Operation::Set {
+            key: key.into(),
+            value,
+            commit: None,
+            detail: None,
+            link: None,
+            paths: Vec::new(),
+            if_version: None,
+        }
+        .validate()
+    };
+    let fixer = json!({"key": "substate/health/main", "is": "red"});
+    assert!(set("substate/roles/fixer", fixer.clone()).is_ok());
+    assert!(set("substate/roles/fixer", serde_json::Value::Null).is_ok());
+    assert!(set("substate/roles/fixer", json!({"key": "a", "equals": "red"})).is_err());
+    assert!(set("substate/roles/fixer", json!("red")).is_err());
+    assert!(set("substate/roles/fixer/work", fixer.clone()).is_err());
+    assert!(set("substate/heads/main", fixer).is_err());
+    let rule = |key: &str| Operation::Rule {
+        key: key.into(),
+        all: vec!["substate/health/main".into()],
+        is: json!("green"),
+    };
+    assert!(rule("ship/main").validate().is_ok());
+    assert_eq!(rule("substate/ship").validate(), Err("reserved key"));
 }

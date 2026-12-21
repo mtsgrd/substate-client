@@ -8,8 +8,8 @@ use crate::{
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use substate_protocol::{
-    Advice, Audience, Batch, Registration, ReportId, Scope, Service, SessionId, Signal, WorkingSet,
-    github, keys,
+    Audience, Batch, Registration, ReportId, Scope, Service, SessionId, Signal, Told, WorkingSet,
+    keys,
 };
 
 pub struct Memory {
@@ -31,19 +31,21 @@ impl Default for Memory {
 struct Stream {
     position: u64,
     coordinator: Coordinator,
-    inbox: BTreeMap<SessionId, Vec<Signal>>,
     accepted: BTreeMap<(SessionId, ReportId), (u64, WorkingSet)>,
     // The latest snapshot of each session that has reported and not ended.
     active: BTreeMap<SessionId, WorkingSet>,
     keys: Store,
 }
 
-impl Stream {
-    fn deliver(&mut self, signals: Vec<(SessionId, Signal)>) {
-        for (recipient, signal) in signals {
-            self.inbox.entry(recipient).or_default().push(signal);
-        }
+/// Each recipient's advice, kept in its own keys.
+fn told(signals: Vec<(SessionId, Signal)>) -> BTreeMap<SessionId, Vec<Told>> {
+    let mut told = BTreeMap::<_, Vec<_>>::new();
+    for (recipient, signal) in signals {
+        told.entry(recipient)
+            .or_default()
+            .push(Told::Advice(signal));
     }
+    told
 }
 
 fn personal(actor: &Registration) -> Result<&Scope, &'static str> {
@@ -69,27 +71,12 @@ pub fn expiry_report(position: u64) -> ReportId {
     ReportId(format!("expiry/{position}"))
 }
 
-/// Keep notes in stream order, but only release them behind a wake.
-pub fn batch(
-    position: u64,
-    signals: Vec<Signal>,
-    notices: Vec<github::Notice>,
-    keys: Vec<keys::Notice>,
-    routes: Vec<substate_protocol::routing::Notice>,
-) -> Option<Batch> {
-    let mut signals = substate_protocol::delivery::coalesce(signals);
-    signals.sort_by_key(|s| s.advice == Advice::Note);
-    (!keys.is_empty()
-        || routes.iter().any(|route| route.reason.wakes())
-        || notices.iter().any(|notice| notice.wake)
-        || signals.first().is_some_and(|s| s.advice != Advice::Note))
-    .then_some(Batch {
-        routes,
-        position,
-        signals,
-        notices,
-        keys,
-    })
+/// The keys that changed for a session, released only behind a wake: notes
+/// ride along with the next change.
+#[must_use]
+pub fn batch(position: u64, keys: Vec<keys::Notice>) -> Option<Batch> {
+    let batch = Batch { keys, position };
+    batch.wakes().then_some(batch)
 }
 
 impl Memory {
@@ -112,19 +99,18 @@ impl Service for Memory {
         let stream = self.streams.entry(personal(actor)?.clone()).or_default();
         let session = &actor.session;
         let position = stream.position.checked_add(1).ok_or(EXHAUSTED)?;
+        let mut cleared = Vec::new();
         if matches!(operation, keys::Operation::End) {
             // A repeated End finds nothing to retire and takes no position.
             if stream.active.remove(session).is_none() {
                 return Ok(vec![]);
             }
-            let cleared = stream
+            cleared = stream
                 .coordinator
                 .expire(session, position, expiry_report(position));
-            stream.deliver(cleared);
             // Nothing can retry a report in this process once its session
             // has ended, and a session that returns reports fresh work.
             stream.accepted.retain(|(id, _), _| id != session);
-            stream.inbox.remove(session);
             stream.position = position;
         }
         let ctx = Context {
@@ -133,6 +119,7 @@ impl Service for Memory {
             active: &stream.active,
         };
         let records = stream.keys.apply(session, operation, &ctx)?;
+        stream.keys.tell(told(cleared), &ctx);
         stream.keys.reflect_sessions(&ctx);
         // The store decides whether the operation advanced the stream, so a
         // read with no change takes no position.
@@ -156,14 +143,15 @@ impl Service for Memory {
         stream.accepted.insert(key, (position, work.clone()));
         stream.active.insert(actor.session.clone(), work.clone());
         let signals = stream.coordinator.apply(&actor.session, position, work);
-        stream.deliver(signals);
-        // The built-in session keys follow the work, at the report's position.
+        // The built-in session keys follow the work, at the report's
+        // position, and each recipient's advice goes in its own.
         let ctx = Context {
             now,
             position,
             active: &stream.active,
         };
         stream.keys.reflect_sessions(&ctx);
+        stream.keys.tell(told(signals), &ctx);
         Ok(position)
     }
 
@@ -171,16 +159,8 @@ impl Service for Memory {
         let Some(stream) = self.streams.get(personal(actor)?) else {
             return Ok(None);
         };
-        let signals = stream
-            .inbox
-            .get(&actor.session)
-            .into_iter()
-            .flatten()
-            .filter(|s| s.position > after)
-            .cloned()
-            .collect();
         let keys = stream.keys.notices(&actor.session, after);
-        Ok(batch(stream.position, signals, vec![], keys, vec![]))
+        Ok(batch(stream.position, keys))
     }
 }
 

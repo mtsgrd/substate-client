@@ -14,7 +14,7 @@ fn publisher(part: &str) -> Option<String> {
     if let Some(prefix) = part.strip_suffix(RESULT_ARGS) {
         let key = prefix.strip_prefix("substate set ")?.strip_suffix(' ')?;
         Action::parse(&["set", key, "passed"]).ok()?;
-        watch::named_key(key).ok()?;
+        watch::validate_key(key).ok()?;
         return Some(key.into());
     }
     let literal = [
@@ -35,7 +35,7 @@ fn publisher(part: &str) -> Option<String> {
         _ => return None,
     };
     Action::parse(args).ok()?;
-    watch::named_key(key).ok()?;
+    watch::validate_key(key).ok()?;
     Some(key.into())
 }
 
@@ -102,7 +102,7 @@ mod tests {
             "echo 'x && substate set key ready && y'",
             "substate set $KEY ready",
             "substate set checks/api ready --commit invalid",
-            "substate set branch/main ready",
+            "substate set Branch/main ready",
             "substate set --watch ready",
             "substate set key ready; echo secret",
             "substate set key ready && echo $SECRET",

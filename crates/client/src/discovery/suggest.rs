@@ -74,7 +74,7 @@ pub(super) fn propose(report: &Report) -> Vec<Proposal> {
         let Some(downstream) = report.graph.downstream(node) else {
             continue;
         };
-        if !downstream.is_empty() && crate::watch::named_key(&key).is_ok() {
+        if !downstream.is_empty() && crate::watch::validate_key(&key).is_ok() {
             proposals.push(Proposal {
                 node: node.into(),
                 key,

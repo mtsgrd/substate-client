@@ -13,6 +13,6 @@
   },
   {
     "request": {"version":"v1","body":{"op":"wait","after":0}},
-    "response": {"version":"v1","body":{"op":"wait","batch":{"position":2,"signals":[{"position":2,"report":"second","advice":"yield","path":"test.rs","lines":{"start":4,"end":6}}]}}}
+    "response": {"version":"v1","body":{"op":"wait","batch":{"keys":[{"position":2,"key":"substate/sessions/expiry/advice","status":"yield","kind":"changed","told":[{"position":2,"report":"second","advice":"yield","path":"test.rs","lines":{"start":4,"end":6}}]}],"position":2}}}
   }
 ]
