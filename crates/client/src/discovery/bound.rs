@@ -194,7 +194,7 @@ fn emit(
             downstream: &binding.downstream,
             freshness: freshness(record.is_some(), revision_match),
             revision_match,
-            status: watch::project(binding.key, record)?,
+            status: watch::project(binding.key, record),
         });
     }
     if json {

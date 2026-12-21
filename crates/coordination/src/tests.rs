@@ -617,3 +617,35 @@ fn an_origin_change_can_move_a_waiter_between_two_groups() {
         assert!(s.current(name).is_empty());
     }
 }
+
+#[test]
+fn yields_name_the_leader_only_when_it_reported_a_name() {
+    let mut c = Coordinator::default();
+    let named = |name: Option<&str>, report| WorkingSet {
+        session_name: name.map(Into::into),
+        ..snapshot(report, &["src/lib.rs"])
+    };
+    c.apply(&id("first"), 1, named(Some("Expiry"), "1"));
+    let signals = c.apply(&id("second"), 2, named(None, "2"));
+    let leader = |to: &str| {
+        signals
+            .iter()
+            .find(|(id, _)| id.0 == to)
+            .map(|(_, s)| (s.advice, s.leader.clone()))
+    };
+    // The name is the session key's word. Continue names nobody.
+    assert_eq!(leader("second"), Some((Yield, Some("expiry".into()))));
+    assert_eq!(leader("first"), Some((Continue, None)));
+    assert_eq!(
+        c.current(&id("second"))[0].leader.as_deref(),
+        Some("expiry")
+    );
+
+    // An unnamed leader stays unnamed, and the name leaves with its session.
+    c.expire(&id("first"), 3, ReportId("3".into()));
+    let signals = c.apply(&id("third"), 4, named(Some("late"), "4"));
+    assert!(
+        signals.iter().all(|(_, s)| s.leader.is_none()),
+        "{signals:?}"
+    );
+}

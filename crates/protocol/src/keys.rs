@@ -1,32 +1,22 @@
-//! Shared state and advisory leases. Durations and server timestamps use seconds.
+//! Shared state. Durations and server timestamps use seconds.
 use crate::SessionId;
 use serde::{Deserialize, Serialize};
 
+/// How long a role's claim lasts without a renewal.
 pub const DEFAULT_TERM: u64 = 20 * 60;
-pub const MAX_TERM: u64 = 2 * 60 * 60;
-pub const MAX_OCCUPANCY: u64 = 30 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    Get {
-        key: String,
-    },
-    Put {
-        key: String,
-        value: serde_json::Value,
-        if_version: Option<u64>,
-    },
-    Delete {
-        key: String,
-        if_version: Option<u64>,
-    },
     State {
         key: Option<String>,
     },
+    /// Any JSON value. Null clears the key and keeps its version.
     Set {
         key: String,
-        status: String,
+        // A 0.4 client and a webhook's delivery send a word as `status`.
+        #[serde(alias = "status")]
+        value: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         detail: Option<String>,
@@ -35,45 +25,47 @@ pub enum Operation {
         paths: Vec<String>,
         if_version: Option<u64>,
     },
-    CreateResource {
+    /// Derive `key` from others: true while every one of `all` holds `is`
+    /// for the same commit, false otherwise. No `all` removes the rule.
+    Rule {
         key: String,
-        slots: Option<u32>,
-        detail: Option<String>,
-    },
-    Take {
-        key: String,
-        wait: bool,
-        term: Option<u64>,
-        slots: Option<u32>,
-    },
-    Release {
-        key: String,
+        #[serde(default)]
+        all: Vec<String>,
+        #[serde(default)]
+        is: serde_json::Value,
     },
     Subscribe {
         keys: Vec<String>,
     },
+    /// Clients before 0.5.0 send this on a timer. It does nothing.
     Renew,
     End,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
-    /// Only structured operations return JSON. A tombstone has no value.
+    /// What the key holds. A cleared key has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
     pub key: String,
+    /// `label` of the value.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
     pub detail: Option<String>,
     pub link: Option<String>,
     pub paths: Vec<String>,
+    /// These five are always empty. Clients before 0.5.0 refuse a record
+    /// without them, so they are sent until those clients are gone.
+    #[serde(default)]
     pub holders: Vec<SessionId>,
+    #[serde(default)]
     pub queue: Vec<SessionId>,
-    /// Old automatic leases never establish an explicitly created resource.
     #[serde(default)]
     pub resource_created: bool,
+    #[serde(default)]
     pub slots: u32,
+    #[serde(default)]
     pub term: u64,
     pub version: u64,
     pub position: u64,
@@ -107,8 +99,12 @@ pub struct Notice {
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Changed,
-    Granted,
-    Lost,
+}
+
+/// A webhook's status stays one short lowercase word.
+#[must_use]
+pub fn status_word(value: &str) -> bool {
+    word(value) && value.len() <= 64
 }
 
 fn word(value: &str) -> bool {
@@ -125,7 +121,40 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn readable_key(key: &str) -> Result<(), &'static str> {
+/// Keys under this root say what Substate itself knows: sessions, queues and
+/// checks. Anyone in the repository can read and watch them. Nobody sets them.
+pub const BUILT_IN: &str = "substate";
+/// Who a built-in key says set it.
+pub const BUILT_IN_SOURCE: &str = "substate";
+
+/// What one built-in key should hold now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuiltIn {
+    pub value: Json,
+    pub commit: Option<String>,
+}
+
+#[must_use]
+pub fn built_in(key: &str) -> bool {
+    key.split('/').next() == Some(BUILT_IN)
+}
+
+pub const MAX_RULE_INPUTS: usize = 16;
+pub const MAX_RULES: usize = 64;
+/// Who a derived key says set it.
+pub const RULE_SOURCE: &str = "rule";
+
+/// What a session watches: one key, or every key under a name ending in `/`.
+pub fn validate_pattern(pattern: &str) -> Result<(), &'static str> {
+    validate_key(pattern.strip_suffix('/').unwrap_or(pattern))
+}
+
+#[must_use]
+pub fn watches(pattern: &str, key: &str) -> bool {
+    pattern == key || (pattern.ends_with('/') && key.starts_with(pattern))
+}
+
+pub fn named_key(key: &str) -> Result<(), &'static str> {
     validate_key(key)?;
     if matches!(
         key.split('/').next(),
@@ -136,25 +165,28 @@ pub fn readable_key(key: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn named_key(key: &str) -> Result<(), &'static str> {
-    readable_key(key)?;
-    if key.starts_with("app/") {
-        return Err("expected a named status");
+/// What a key holds. Crates without their own JSON dependency name it through here.
+pub type Json = serde_json::Value;
+
+pub const MAX_VALUE_BYTES: usize = 16 * 1024;
+pub const MAX_VALUE_DEPTH: usize = 16;
+const MAX_LABEL: usize = 64;
+
+/// A value on one line: a string as it is, anything else as compact JSON,
+/// clipped. A cleared key reads "cleared".
+#[must_use]
+pub fn label(value: Option<&serde_json::Value>) -> String {
+    let text = match value {
+        None | Some(serde_json::Value::Null) => return "cleared".into(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    };
+    if text.chars().count() <= MAX_LABEL {
+        return text;
     }
-    Ok(())
-}
-
-pub type AppValue = serde_json::Value;
-
-pub const MAX_APP_BYTES: usize = 16 * 1024;
-pub const MAX_APP_DEPTH: usize = 16;
-
-pub fn validate_app_key(key: &str) -> Result<(), &'static str> {
-    validate_key(key)?;
-    if !key.starts_with("app/") {
-        return Err("expected app/ key");
-    }
-    Ok(())
+    let mut clipped: String = text.chars().take(MAX_LABEL - 1).collect();
+    clipped.push('…');
+    clipped
 }
 
 fn within_depth(value: &serde_json::Value, remaining: usize) -> bool {
@@ -170,16 +202,13 @@ fn within_depth(value: &serde_json::Value, remaining: usize) -> bool {
 }
 
 pub(crate) fn validate_value(value: &serde_json::Value) -> Result<(), &'static str> {
-    if value.is_null() {
-        return Err("use delete instead of null");
-    }
-    if !within_depth(value, MAX_APP_DEPTH) {
+    if !within_depth(value, MAX_VALUE_DEPTH) {
         return Err("value too deep");
     }
     if serde_json::to_vec(value)
         .map_err(|_| "invalid value")?
         .len()
-        > MAX_APP_BYTES
+        > MAX_VALUE_BYTES
     {
         return Err("value too large");
     }
@@ -205,15 +234,12 @@ fn valid_commit(id: &str) -> bool {
 impl Operation {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
-            Self::Get { key } | Self::Delete { key, .. } => validate_app_key(key),
-            Self::Put { key, value, .. } => {
-                validate_app_key(key)?;
-                validate_value(value)
-            }
+            // A key ending in / lists every key under it.
+            Self::State { key: Some(key) } if key.ends_with('/') => validate_pattern(key),
             Self::State { key: Some(key) } => validate_key(key),
             Self::Set {
                 key,
-                status,
+                value,
                 commit,
                 detail,
                 link,
@@ -223,13 +249,11 @@ impl Operation {
                 validate_key(key)?;
                 if matches!(
                     key.split('/').next(),
-                    Some("work" | "branch" | "push" | "lease")
+                    Some("work" | "branch" | "push" | "lease" | BUILT_IN)
                 ) {
                     return Err("reserved key");
                 }
-                if !word(status) || status.len() > 64 {
-                    return Err("invalid status");
-                }
+                validate_value(value)?;
                 if commit.as_deref().is_some_and(|id| !valid_commit(id)) {
                     return Err("invalid commit");
                 }
@@ -249,19 +273,24 @@ impl Operation {
                 }
                 paths.iter().try_for_each(|path| crate::validate_path(path))
             }
-            Self::CreateResource { key, slots, detail } => {
-                if *slots == Some(0) || key.starts_with("lease/") {
-                    return Err("invalid resource");
+            Self::Rule { key, all, is } => {
+                named_key(key)?;
+                if all.len() > MAX_RULE_INPUTS {
+                    return Err("too many keys in a rule");
                 }
-                validate_key(&format!("lease/{key}"))?;
-                validate_detail(detail.as_deref())
+                for pattern in all {
+                    validate_pattern(pattern)?;
+                    named_key(pattern.strip_suffix('/').unwrap_or(pattern))?;
+                    if watches(pattern, key) {
+                        return Err("a rule cannot read its own key");
+                    }
+                }
+                if !all.is_empty() && is.is_null() {
+                    return Err("a rule needs a value to compare");
+                }
+                validate_value(is)
             }
-            Self::Take { term: Some(0), .. } | Self::Take { slots: Some(0), .. } => {
-                Err("invalid lease")
-            }
-            Self::Take { term: Some(t), .. } if *t > MAX_TERM => Err("invalid term"),
-            Self::Take { key, .. } | Self::Release { key } => validate_key(&format!("lease/{key}")),
-            Self::Subscribe { keys } => keys.iter().try_for_each(|key| validate_key(key)),
+            Self::Subscribe { keys } => keys.iter().try_for_each(|key| validate_pattern(key)),
             Self::Renew | Self::End | Self::State { key: None } => Ok(()),
         }
     }
@@ -272,7 +301,7 @@ fn rejects_builtin_writes_and_unsafe_metadata() {
     let valid = |key: &str, path: &str, detail: &str| {
         Operation::Set {
             key: key.into(),
-            status: "ready".into(),
+            value: "ready".into(),
             commit: None,
             detail: Some(detail.into()),
             link: None,
@@ -293,7 +322,7 @@ fn rejects_builtin_writes_and_unsafe_metadata() {
 fn status_commits_are_optional_hex_metadata() {
     let set = |commit: Option<String>| Operation::Set {
         key: "deploy/web".into(),
-        status: "verified".into(),
+        value: "verified".into(),
         commit,
         detail: None,
         link: None,
@@ -319,46 +348,43 @@ fn status_commits_are_optional_hex_metadata() {
 }
 
 #[test]
-fn resource_creation_requires_a_bare_name_and_optional_positive_capacity() {
-    let valid = |key: &str, slots, detail: &str| {
-        Operation::CreateResource {
-            key: key.into(),
-            slots,
-            detail: Some(detail.into()),
-        }
-        .validate()
-        .is_ok()
-    };
-    assert!(valid("build/mac", None, "Apple Silicon runner"));
-    assert!(valid("sim", Some(2), ""));
-    assert!(!valid("sim", Some(0), ""));
-    assert!(!valid("lease/sim", None, ""));
-    assert!(!valid("", None, ""));
-    assert!(!valid("sim", None, "bad\nline"));
-}
-
-#[test]
-fn application_values_bound_encoded_bytes_and_container_depth() {
+fn values_are_any_json_within_bounded_bytes_and_depth() {
     use serde_json::{Value, json};
-    for key in ["app", "deploy/web", "app/", "app//x", "app/X"] {
-        assert!(validate_app_key(key).is_err());
-    }
-    let put = |value| {
-        Operation::Put {
-            key: "app/preview/login".into(),
+    let set = |value| {
+        Operation::Set {
+            key: "preview/login".into(),
             value,
+            commit: None,
+            detail: None,
+            link: None,
+            paths: Vec::new(),
             if_version: Some(0),
         }
         .validate()
     };
-    assert!(put(Value::Null).is_err());
-    assert!(put(json!({"nested": [true, null, 2.5]})).is_ok());
-    assert!(put(Value::String("x".repeat(MAX_APP_BYTES - 2))).is_ok());
-    assert!(put(Value::String("x".repeat(MAX_APP_BYTES - 1))).is_err());
+    for value in [
+        Value::Null,
+        json!("ready"),
+        json!(3),
+        json!({"nested": [true, null, 2.5]}),
+    ] {
+        assert!(set(value).is_ok());
+    }
+    assert!(set(Value::String("x".repeat(MAX_VALUE_BYTES - 2))).is_ok());
+    assert!(set(Value::String("x".repeat(MAX_VALUE_BYTES - 1))).is_err());
     let mut value = json!(false);
-    for _ in 0..MAX_APP_DEPTH {
+    for _ in 0..MAX_VALUE_DEPTH {
         value = Value::Array(vec![value]);
     }
-    assert!(put(value.clone()).is_ok());
-    assert!(put(json!({"deeper": value})).is_err());
+    assert!(set(value.clone()).is_ok());
+    assert!(set(json!({"deeper": value})).is_err());
+}
+
+#[test]
+fn a_label_is_one_short_line() {
+    use serde_json::json;
+    assert_eq!(label(Some(&json!("ready"))), "ready");
+    assert_eq!(label(Some(&json!({"ok": true}))), r#"{"ok":true}"#);
+    assert_eq!(label(None), "cleared");
+    assert_eq!(label(Some(&json!("x".repeat(80)))).chars().count(), 64);
 }

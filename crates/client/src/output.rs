@@ -1,11 +1,10 @@
 //! Terminal output shared by direct CLI reads and tool delivery.
 pub mod hints;
-pub mod public;
 use hints::{Lookup, guidance};
 
 use substate_protocol::{
     Advice, Batch, Lines, SessionId, Signal,
-    github::{Kind, Notice, Record, Status},
+    github::{Kind, Notice},
     keys,
 };
 
@@ -61,76 +60,6 @@ fn listing<T>(
     (output, shown)
 }
 
-fn github_record(record: &Record, actor: &SessionId) -> String {
-    let status = match record.status {
-        Status::Unknown => "unknown",
-        Status::Pending => "pending",
-        Status::Passed => "passed",
-        Status::Failed => "failed",
-        Status::Red => "red",
-        Status::Green => "green",
-    };
-    let owner = match &record.holder {
-        Some(id) if id == actor => "  You own the fix.",
-        Some(_) => "  Another session owns the fix.",
-        None if record.status == Status::Red => "  No one owns the fix.",
-        None => "",
-    };
-    format!(
-        "{}  {status}  {}{owner}  source=GitHub",
-        field(&record.key, 120),
-        field(&record.head, 64)
-    )
-}
-
-pub fn records(records: &[Record], actor: &SessionId) -> String {
-    state(&[], records, actor)
-}
-
-/// Show every recoverable job ID, including uncertain jobs that still count
-/// against the group's limit. Waiting jobs retain the service's FIFO order.
-pub fn groups(records: &[substate_protocol::groups::Group]) -> String {
-    use std::fmt::Write;
-    use substate_protocol::groups::State;
-    if records.is_empty() {
-        return "No workspace groups. Create one with substate create-group NAME --limit N.\n"
-            .into();
-    }
-    let mut text = String::new();
-    for group in records {
-        let count = |state| group.jobs.iter().filter(|job| job.state == state).count();
-        let _ = writeln!(
-            text,
-            "{}  limit={}  running={}  waiting={}  uncertain={}",
-            field(&group.name, MAX_CHARS),
-            group.limit,
-            count(State::Running),
-            count(State::Waiting),
-            count(State::Uncertain)
-        );
-        if let Some(detail) = &group.detail {
-            let _ = writeln!(text, "  {}", field(detail, MAX_CHARS));
-        }
-        let mut position = 0;
-        for job in &group.jobs {
-            let id = field(&job.id, 32);
-            match job.state {
-                State::Waiting => {
-                    position += 1;
-                    let _ = writeln!(text, "  {id}  waiting #{position}");
-                }
-                State::Running => {
-                    let _ = writeln!(text, "  {id}  running");
-                }
-                State::Uncertain => {
-                    let _ = writeln!(text, "  {id}  uncertain (slot held)");
-                }
-            }
-        }
-    }
-    text
-}
-
 fn short_commit(id: &str) -> String {
     id.chars().take(7).collect()
 }
@@ -146,41 +75,20 @@ fn key_record(r: &keys::Record, actor: &SessionId) -> String {
         .commit
         .as_deref()
         .map_or_else(String::new, |id| format!(" at {}", short_commit(id)));
-    let mut line = format!(
+    format!(
         "{}  {}{revision}  version={}  source={source}  at={}",
         field(&r.key, 80),
         r.status,
         r.version,
         r.source.at
-    );
-    if r.key.starts_with("lease/") {
-        let ownership = if r.holders.contains(actor) {
-            "  You hold a slot.".to_owned()
-        } else if let Some(i) = r.queue.iter().position(|id| id == actor) {
-            format!("  You are #{} in line.", i + 1)
-        } else {
-            String::new()
-        };
-        line.push_str(&format!(
-            "{ownership}  holders={}/{}  queued={}  term={}s",
-            r.holders.len(),
-            r.slots,
-            r.queue.len(),
-            r.term
-        ));
-    }
-    line
+    )
 }
 
-/// One bounded listing covers both sources. Expand metadata for a single key.
-pub fn state(keys: &[keys::Record], github: &[Record], actor: &SessionId) -> String {
-    let mut lines: Vec<_> = keys
-        .iter()
-        .map(|r| key_record(r, actor))
-        .chain(github.iter().map(|r| github_record(r, actor)))
-        .collect();
+/// A bounded listing of keys, or one key read with all its metadata.
+pub fn state(keys: &[keys::Record], actor: &SessionId, read: bool) -> String {
+    let mut lines: Vec<_> = keys.iter().map(|r| key_record(r, actor)).collect();
     if let [r] = keys
-        && github.is_empty()
+        && read
     {
         if let Some(commit) = &r.commit {
             lines.push(format!("  commit={commit}"));
@@ -198,7 +106,7 @@ pub fn state(keys: &[keys::Record], github: &[Record], actor: &SessionId) -> Str
     listing(
         &lines,
         false,
-        "Use substate state KEY --session NAME to inspect one.",
+        "Use substate read KEY --session NAME to inspect one.",
         String::clone,
     )
     .0
@@ -216,8 +124,6 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
                 lookup
             )
         ),
-        keys::Kind::Granted => format!("You now hold {key}. Release it when finished."),
-        keys::Kind::Lost => format!("You lost {key}. Stop using the resource and check its state."),
     }
 }
 
@@ -235,14 +141,19 @@ fn location(path: &str, lines: Option<Lines>) -> String {
 
 pub fn render(signal: &Signal) -> String {
     let path = location(&signal.path, signal.lines);
-    instruction(signal.advice, &path, &signal.path, &|_, _| None)
+    instruction(signal, &path, &|_, _| None)
 }
 
-fn instruction(advice: Advice, path: &str, raw: &str, lookup: &Lookup<'_>) -> String {
-    match advice {
+fn instruction(signal: &Signal, path: &str, lookup: &Lookup<'_>) -> String {
+    let raw = &signal.path;
+    match signal.advice {
         Advice::Continue => format!("You reported {path} first. Continue there."),
         Advice::Yield => format!(
-            "Another session has precedence on {path}. {}",
+            "{} has precedence on {path}. {}",
+            signal
+                .leader
+                .as_deref()
+                .map_or_else(|| "Another session".into(), |name| field(name, 36)),
             guidance(hints::OVERLAP, &[("path", raw)], lookup)
         ),
         Advice::Possible => format!("Possible overlap in {path}. No one has precedence."),
@@ -273,7 +184,7 @@ fn notice(n: &Notice, lookup: &Lookup<'_>) -> String {
             )
         }
         Kind::Red if n.branch == "main" => format!(
-            "Checks on main are red at {head}. Check ownership with substate state branch/main/health --session NAME. To volunteer, run substate take branch/main/health --session NAME."
+            "Checks on main are red at {head}. Read it with substate read substate/health/main --session NAME. A session watching the fixer role is asked to fix it."
         ),
         Kind::Red => {
             format!("{branch} is red at {head}. Review the failing checks before integrating.")
@@ -294,6 +205,7 @@ fn groups_for_display(signals: Vec<Signal>) -> Vec<Item> {
             signal.path.clone(),
             signal.advice as u8,
             signal.lines.is_some(),
+            signal.leader.clone(),
         );
         let i = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -307,12 +219,7 @@ fn groups_for_display(signals: Vec<Signal>) -> Vec<Item> {
 fn grouped(signals: &[(usize, Signal)], lookup: &Lookup<'_>) -> String {
     let first = &signals[0].1;
     if signals.len() == 1 || first.lines.is_none() {
-        return instruction(
-            first.advice,
-            &location(&first.path, first.lines),
-            &first.path,
-            lookup,
-        );
+        return instruction(first, &location(&first.path, first.lines), lookup);
     }
     let ranges: std::collections::BTreeSet<_> = signals
         .iter()
@@ -331,7 +238,7 @@ fn grouped(signals: &[(usize, Signal)], lookup: &Lookup<'_>) -> String {
         }
         location.push_str(&span);
     }
-    instruction(first.advice, &location, &first.path, lookup)
+    instruction(first, &location, lookup)
 }
 
 enum Item {
@@ -408,7 +315,7 @@ pub fn wake_with(mut batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<
     let (text, shown) = listing(
         &items,
         replay,
-        "Use substate state --session NAME for details.",
+        "Use substate keys --session NAME for details.",
         |item| {
             let line = item.line(lookup);
             // Never deliver a partial instruction if a substitution grows too long.

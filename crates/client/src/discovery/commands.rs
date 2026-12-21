@@ -102,7 +102,6 @@ mod tests {
             "echo 'x && substate set key ready && y'",
             "substate set $KEY ready",
             "substate set checks/api ready --commit invalid",
-            "substate set app/data ready",
             "substate set branch/main ready",
             "substate set --watch ready",
             "substate set key ready; echo secret",

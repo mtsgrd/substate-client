@@ -9,11 +9,11 @@ pub mod github;
 pub mod groups;
 pub mod keys;
 pub mod pairing;
-pub mod public;
 pub mod roles;
 pub mod routing;
 pub mod state;
 pub mod wire;
+pub mod words;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -183,6 +183,10 @@ pub struct Signal {
     pub advice: Advice,
     pub path: String,
     pub lines: Option<Lines>,
+    /// On yield advice, the session that goes first, by the name in its
+    /// `substate/sessions/` key. None when it reported no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -70,13 +70,35 @@ TMPDIR=/tmp cargo test --workspace
 export PATH="$PWD/target/debug:$PATH"
 ```
 
-Try the [offline example](INSTALL.md#try-the-client-offline) with this build.
 The [shared skill](crates/client/SKILL.md) describes how to coordinate from
 Codex and Claude Code. Review it before giving an agent access to a worktree.
 
 See [installation and live use](INSTALL.md) for the separate platform
 archives. Keep tokens, pairing codes, real repository paths and diagnostic
 files out of bug reports. Reproduce problems with synthetic data where possible.
+
+## Try the client offline
+
+Run the fixture in a subshell so your live configuration stays unchanged.
+The first read should advise continuing and the second should report that
+another session has precedence. The last read should advise resuming.
+
+```sh
+(
+  set -e
+  SUBSTATE_HOME=$(mktemp -d /tmp/substate.XXXXXX)
+  export SUBSTATE_HOME SUBSTATE_FIXTURE=login
+  trap 'substate daemon stop' EXIT
+  substate start --session login
+  substate start --session billing
+  substate start --session expiry
+  for i in 1 2 3; do substate fixture advance; done
+  substate watch --now --session login
+  substate watch --now --session expiry
+  substate fixture advance
+  substate watch --now --session expiry
+)
+```
 
 ## Licence
 

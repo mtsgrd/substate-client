@@ -1,6 +1,8 @@
 //! Install only the verified CLI. In-flight listeners keep their existing
 //! daemon and sockets. Its next cold start picks up the new executable.
 use crate::{Home, Request, exchange, live::unique_id};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::signature::{ED25519, UnparsedPublicKey};
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, File, TryLockError};
@@ -59,6 +61,37 @@ fn release(directory: &Path) -> io::Result<String> {
     Ok(text.trim_end_matches('\n').to_owned())
 }
 
+// An Ed25519 SubjectPublicKeyInfo is this header and then the key.
+const SPKI: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+fn spki(text: &str) -> io::Result<[u8; 32]> {
+    STANDARD
+        .decode(text)
+        .ok()
+        .and_then(|der| der.strip_prefix(&SPKI).map(<[u8]>::to_vec))
+        .and_then(|key| key.try_into().ok())
+        .ok_or_else(|| io::Error::other("invalid release key"))
+}
+
+// The installer declares the release key once. Test builds may replace it
+// so fixtures can sign. Release builds (-c opt) never read the variable.
+pub(super) fn release_key() -> io::Result<[u8; 32]> {
+    #[cfg(debug_assertions)]
+    if let Ok(key) = env::var("SUBSTATE_RELEASE_KEY") {
+        return spki(&key);
+    }
+    let line = INSTALLER.lines().find_map(|line| line.strip_prefix("key="));
+    spki(line.ok_or_else(|| io::Error::other("missing release key"))?)
+}
+
+fn signed(key: [u8; 32], sums: &[u8], signature: &[u8]) -> io::Result<()> {
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(sums, signature)
+        .map_err(|_| io::Error::other("release signature mismatch, current client unchanged"))
+}
+
 struct Download(PathBuf);
 
 impl Drop for Download {
@@ -73,10 +106,24 @@ impl Download {
         let path = directory.join(format!(".substate-update-{nonce}"));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let stage = Self(path);
-        // Pin both fetches to the same release even if latest moves. Reuse
-        // the installer's archive checksum, signature and version checks.
+        // Pin every fetch to the same release even if latest moves. Check
+        // the signed checksums here, then reuse the installer's archive
+        // checksum, code signing and version checks.
         if !installer(&stage.0)
             .env("SUBSTATE_VERSION", target)
+            .arg("--fetch-sums")
+            .stdout(Stdio::null())
+            .status()?
+            .success()
+        {
+            return Err(io::Error::other("unable to fetch the release checksums"));
+        }
+        let sums = stage.0.join("SHA256SUMS");
+        let signature = fs::read(stage.0.join("SHA256SUMS.sig"))?;
+        signed(release_key()?, &fs::read(&sums)?, &signature)?;
+        if !installer(&stage.0)
+            .env("SUBSTATE_VERSION", target)
+            .env("SUBSTATE_RELEASE_SUMS", &sums)
             .stdout(Stdio::null())
             .status()?
             .success()

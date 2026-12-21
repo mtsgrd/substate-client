@@ -1,119 +1,87 @@
-//! No session is needed to run a command. Only workspace operations open a
-//! private machine configuration. They never use the local queue as a fallback.
-use crate::{HELP, Home, args::number, fixture_mode, live::unique_id, local_groups};
+//! No session is needed to run a command. A queue lives in the store of the
+//! repository this computer is paired in, beside its keys.
+use crate::{HELP, Home, args::number, fixture_mode, live::unique_id};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
-use substate_client::{
-    output,
-    remote::{Remote, require_machine},
-};
+use substate_client::remote::{Remote, require_machine};
 use substate_protocol::groups::{self, Request};
 
 fn workspace() -> io::Result<Remote> {
     if fixture_mode()? {
-        return Err(io::Error::other("workspace groups require a live service"));
+        return Err(io::Error::other("queues require a live service"));
     }
     let home = Home::private()?;
     require_machine(home.path())?;
     Remote::open(home.path()).map_err(io::Error::other)
 }
 
-fn operation(words: &[&str]) -> io::Result<Request> {
-    let request = match words {
-        ["groups", "--workspace"] => Request::List,
-        ["create-group", name, "--limit", limit] => Request::Create {
-            name: (*name).into(),
-            limit: number(limit)?,
-            detail: None,
-        },
-        ["create-group", name, "--limit", limit, "--detail", detail]
-        | ["create-group", name, "--detail", detail, "--limit", limit] => Request::Create {
-            name: (*name).into(),
-            limit: number(limit)?,
-            detail: Some((*detail).into()),
-        },
-        ["resolve-group", name, job, "--confirm-stopped"] => Request::Resolve {
-            name: (*name).into(),
-            job: (*job).into(),
-        },
+enum Action<'a> {
+    Run { name: &'a str, limit: u32 },
+    Clear { name: &'a str, job: &'a str },
+}
+
+fn action<'a>(flags: &[&'a str], command: &[OsString]) -> io::Result<Action<'a>> {
+    let action = match (flags, command.is_empty()) {
+        (["--queue", name, "--limit", limit] | ["--limit", limit, "--queue", name], false) => {
+            Action::Run {
+                name,
+                limit: number(limit)?,
+            }
+        }
+        (["--queue", name, "--clear", job], true) => Action::Clear { name, job },
         _ => return Err(io::Error::other(HELP)),
     };
-    request.validate().map_err(io::Error::other)?;
-    Ok(request)
-}
-
-pub fn manage(words: &[&str]) -> io::Result<()> {
-    if words == ["groups", "--local"] {
-        return local_groups::list().map_err(io::Error::other);
+    match &action {
+        Action::Run { name, limit } => {
+            groups::validate_name(name).map_err(io::Error::other)?;
+            groups::validate_limit(*limit).map_err(io::Error::other)?;
+            if command[0].is_empty() {
+                return Err(io::Error::other("expected a command after --"));
+            }
+        }
+        Action::Clear { name, job } => {
+            groups::validate_name(name).map_err(io::Error::other)?;
+            groups::validate_job(job).map_err(io::Error::other)?;
+        }
     }
-    let request = operation(words)?;
-    let records = workspace()?.groups(&request).map_err(io::Error::other)?;
-    write!(io::stdout().lock(), "{}", output::groups(&records))
-}
-
-const SCOPE: &str = concat!(
-    "Supply --repository OWNER/REPO and either --personal for a plain queue ",
-    "or the full org/ID/NAME for a shared queue. ",
-    "If a repository name has several owners, ask which owner. ",
-    "If several organisations have that queue, ask which organisation. ",
-    "Do not guess from the current checkout or use one choice to infer the other."
-);
-
-fn check_scope(name: &str, options: &[&str]) -> io::Result<()> {
-    let repository = match options {
-        ["--repository", repo, "--personal"] if !name.starts_with("org/") => *repo,
-        ["--repository", repo] if name.starts_with("org/") => *repo,
-        _ => return Err(io::Error::other(SCOPE)),
-    };
-    let checkout = substate_observation::repository_name(&std::env::current_dir()?);
-    if checkout.as_deref() != Some(repository) {
-        return Err(io::Error::other(format!(
-            "cannot verify --repository against this checkout's tracking remote or origin. {SCOPE}"
-        )));
-    }
-    Ok(())
+    Ok(action)
 }
 
 pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
-    if command.first().is_none_or(|arg| arg.is_empty()) {
-        return Err(io::Error::other("expected a command after --"));
-    }
-    match flags {
-        ["--local", name] | ["--local", name, "--limit", _] => {
-            groups::validate_name(name).map_err(io::Error::other)?;
-            let limit = flags.get(3).map(|s| number(s)).transpose()?;
-            if let Some(n) = limit {
-                groups::validate_limit(n).map_err(io::Error::other)?;
-            }
-            local_groups::run(name, limit, command).map_err(io::Error::other)
+    match action(flags, command)? {
+        Action::Clear { name, job } => {
+            let request = Request::Clear {
+                name: name.into(),
+                job: job.into(),
+            };
+            workspace()?.groups(&request).map_err(io::Error::other)?;
+            writeln!(io::stdout(), "Cleared job {job} from queue {name}.")?;
+            Ok(0)
         }
-        ["--workspace", name, options @ ..] => {
-            groups::validate_name(name).map_err(io::Error::other)?;
-            check_scope(name, options)?;
+        Action::Run { name, limit } => {
             let job = unique_id().map_err(io::Error::other)?;
             let remote = workspace()?;
-            let _stream = remote.admit(name, &job)?;
+            let _stream = remote.admit(name, limit, &job)?;
             execute(command, || {
                 let request = Request::Finish {
-                    name: (*name).into(),
+                    name: name.into(),
                     job: job.clone(),
                 };
                 if let Err(message) = remote.groups(&request) {
                     eprintln!(
-                        "substate: could not confirm completion of {name} job {job} ({message}). Check substate groups --workspace"
+                        "substate: could not confirm completion of {name} job {job} ({message}). Read substate/queues/{name}"
                     );
                 }
             })
         }
-        _ => Err(io::Error::other(HELP)),
     }
 }
 
 // Never release on drop. A failed launch is safe to release, but a failed
 // wait does not prove that the child stopped. The service holds that slot.
-pub(super) fn execute(command: &[OsString], finish: impl FnOnce()) -> io::Result<i32> {
+fn execute(command: &[OsString], finish: impl FnOnce()) -> io::Result<i32> {
     let mut child = match Command::new(&command[0]).args(&command[1..]).spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -129,37 +97,36 @@ pub(super) fn execute(command: &[OsString], finish: impl FnOnce()) -> io::Result
 }
 
 #[test]
-fn management_validates_creation_and_requires_explicit_stop_confirmation() {
-    let create = operation(&[
-        "create-group",
-        "org/123/build",
-        "--limit",
-        "3",
-        "--detail",
-        "CI",
-    ])
-    .unwrap();
-    assert_eq!(
-        create,
-        Request::Create {
-            name: "org/123/build".into(),
-            limit: 3,
-            detail: Some("CI".into())
-        }
-    );
+fn one_command_runs_in_a_queue_or_clears_an_uncertain_job() {
+    let cmd = [OsString::from("true")];
     let job = unique_id().unwrap();
-    let resolve = operation(&["resolve-group", "build", &job, "--confirm-stopped"]).unwrap();
-    assert!(matches!(resolve, Request::Resolve { job: id, .. } if id == job));
-    for args in [
-        &["groups"][..],
-        &["create-group", "build"],
-        &["create-group", "build", "--limit", "0"],
-        &["create-group", "build", "--limit", "1", "--detail", "a\nb"],
-        &["resolve-group", "build", &job],
-        &["resolve-group", "build", "bad", "--confirm-stopped"],
+    assert!(matches!(
+        action(&["--queue", "sim", "--limit", "2"], &cmd).unwrap(),
+        Action::Run {
+            name: "sim",
+            limit: 2
+        }
+    ));
+    assert!(matches!(
+        action(&["--limit", "1", "--queue", "sim"], &cmd).unwrap(),
+        Action::Run { limit: 1, .. }
+    ));
+    assert!(matches!(
+        action(&["--queue", "sim", "--clear", &job], &[]).unwrap(),
+        Action::Clear { .. }
+    ));
+    for (flags, command) in [
+        (&["--queue", "sim"][..], &cmd[..]),
+        (&["--queue", "sim", "--limit", "0"], &cmd),
+        (&["--queue", "bad name", "--limit", "1"], &cmd),
+        (&["--queue", "sim", "--limit", "1"], &[]),
+        (&["--queue", "sim", "--clear", &job], &cmd),
+        (&["--queue", "sim", "--clear", "bad"], &[]),
+        (&["--local", "sim", "--limit", "1"], &cmd),
     ] {
-        assert!(operation(args).is_err());
+        assert!(action(flags, command).is_err());
     }
+    assert!(action(&["--queue", "sim", "--limit", "1"], &[OsString::new()]).is_err());
 }
 
 #[test]

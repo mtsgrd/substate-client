@@ -245,6 +245,7 @@ fn expected(position: u64, name: &str, advice: Advice) -> (SessionId, Signal) {
             advice,
             path: "src/auth.ts".into(),
             lines: Some(lines(30, 40)),
+            leader: None,
         },
     )
 }

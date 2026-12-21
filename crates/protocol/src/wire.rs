@@ -33,13 +33,9 @@ impl Selector {
     pub fn requests(&self) -> Result<Vec<Request>, &'static str> {
         match self {
             Self::Status(key) => {
-                crate::keys::readable_key(key)?;
-                let operation = if key.starts_with("app/") {
-                    crate::keys::Operation::Get { key: key.clone() }
-                } else {
-                    crate::keys::Operation::State {
-                        key: Some(key.clone()),
-                    }
+                crate::keys::named_key(key)?;
+                let operation = crate::keys::Operation::State {
+                    key: Some(key.clone()),
                 };
                 Ok(vec![Request::Keys { operation }])
             }
@@ -196,7 +192,6 @@ fn graph_viewers_are_bounded_to_exact_distinct_named_statuses() {
         Vec::new(),
         excess,
         vec!["ci/a".into(), "ci/a".into()],
-        vec!["ci/a".into(), "app/private".into()],
         vec!["work/secret".into()],
     ] {
         assert!(Selector::Statuses(invalid).requests().is_err());

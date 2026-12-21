@@ -533,49 +533,7 @@ impl Section {
             "time: observation gap to recovery",
             self.spread(Event::Gap, Event::Recovered, |_, _| true),
         )?;
-        line(f, "daemon restarts", self.count(Event::Restart))?;
-        if self.handled.is_empty() {
-            return line(f, "lease requests", "not recorded");
-        }
-        let requests: BTreeSet<_> = self
-            .rows
-            .iter()
-            .filter(|row| {
-                matches!(
-                    row.d.event,
-                    Event::LeaseQueued | Event::LeaseGranted | Event::LeaseRefused
-                )
-            })
-            .map(|row| (row.agent(), row.d.correlation))
-            .collect();
-        line(f, "lease requests", requests.len())?;
-        line(
-            f,
-            "... granted",
-            of(self.count(Event::LeaseGranted), requests.len()),
-        )?;
-        line(
-            f,
-            "... refused",
-            of(self.count(Event::LeaseRefused), requests.len()),
-        )?;
-        line(
-            f,
-            "... given up while queued",
-            self.count(Event::LeaseCancelled),
-        )?;
-        line(
-            f,
-            "told that a lease was lost",
-            self.count(Event::LeaseLost),
-        )?;
-        line(
-            f,
-            "time: queued to granted",
-            self.spread(Event::LeaseQueued, Event::LeaseGranted, |a, b| {
-                a.d.correlation == b.d.correlation
-            }),
-        )
+        line(f, "daemon restarts", self.count(Event::Restart))
     }
 
     fn service(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -603,17 +561,6 @@ impl Section {
             f,
             "decisions to act on, per recipient",
             sum(Counter::Decision),
-        )?;
-        line(f, "leases granted", sum(Counter::LeaseGranted))?;
-        share(
-            f,
-            "leases given up or taken back",
-            &[
-                ("... released", Counter::LeaseReleased),
-                ("... expired without renewal", Counter::LeaseExpired),
-                ("... displaced at the time limit", Counter::LeaseDisplaced),
-                ("... holder no longer active", Counter::LeaseInactive),
-            ],
         )?;
         line(
             f,

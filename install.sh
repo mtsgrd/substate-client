@@ -14,6 +14,37 @@ checksum() {
     else sha256sum "$1"; fi
 }
 
+# Releases after 0.4.2 sign SHA256SUMS with this Ed25519 key (base64
+# SubjectPublicKeyInfo). substate update reads this line from its own copy.
+key=MCowBQYDK2VwAyEAi1aaCAAR5EuvdKBWfOM5Q5eGqhamZ7tWwUwFUB6hg3M=
+# The last unsigned release, pinned by its Linux archive digest.
+pinned() {
+    case "$1" in
+        0.4.2-linux-x86_64) echo 38e2d268679399f769d3d935d9e3ad53d3a2519174f3c164415a70ce770c6930 ;;
+    esac
+}
+# macOS ships LibreSSL, and OpenSSL before 3.0 cannot verify Ed25519 files.
+ed25519() {
+    command -v openssl >/dev/null 2>&1 || return 1
+    case "$(openssl version 2>/dev/null)" in
+        'OpenSSL '[3-9].*|'OpenSSL '[1-9][0-9].*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+# Code signing authenticates macOS archives below. On Linux, openssl checks
+# the release signature when it can, before anything is unpacked or run.
+authenticate() {
+    fetch "$releases/download/v$version/SHA256SUMS.sig" "$tmp/SHA256SUMS.sig" 2>/dev/null \
+        || fail 'The release is not signed.'
+    if ! ed25519; then
+        echo 'Warning: OpenSSL 3 was not found, so only the release checksum was checked.' >&2
+        return
+    fi
+    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$key" >"$tmp/key.pem"
+    openssl pkeyutl -verify -pubin -inkey "$tmp/key.pem" -rawin -in "$1" \
+        -sigfile "$tmp/SHA256SUMS.sig" >/dev/null 2>&1 || fail 'Release signature mismatch.'
+}
+
 confirm_start() {
     echo 'Sessions run locally unless the CLI is paired with a workspace.'
     printf 'Start watching this checkout and discover workflows? [y/N] '
@@ -45,11 +76,13 @@ main() {
     skills=no
     login=no
     version_only=no
+    sums_only=no
     for option in "$@"; do
         case "$option" in
             --skills) skills=yes ;;
             --login) login=yes ;;
             --print-version) version_only=yes ;;
+            --fetch-sums) sums_only=yes ;;
             --help) echo 'Usage: sh install.sh [--skills] [--login]'; return ;;
             *) fail "Unknown option $option" ;;
         esac
@@ -81,12 +114,26 @@ main() {
         printf '%s\n' "$version"
         return
     fi
+    # substate update checks the signature itself, then passes the file back.
+    if [ "$sums_only" = yes ]; then
+        fetch "$releases/download/v$version/SHA256SUMS" "$dir/SHA256SUMS"
+        fetch "$releases/download/v$version/SHA256SUMS.sig" "$dir/SHA256SUMS.sig"
+        return
+    fi
     name=substate-client-$version-$platform.tar.gz
-    url=$releases/download/v$version/$name
-    fetch "$url.sha256" "$tmp/expected"
-    fetch "$url" "$tmp/$name"
-    actual=$(cd "$tmp" && checksum "$name")
-    [ "$actual" = "$(cat "$tmp/expected")" ] || fail 'Archive checksum mismatch.'
+    expected=$(pinned "$version-$platform")
+    if [ -z "$expected" ]; then
+        sums=${SUBSTATE_RELEASE_SUMS:-}
+        if [ -z "$sums" ]; then
+            sums=$tmp/SHA256SUMS
+            fetch "$releases/download/v$version/SHA256SUMS" "$sums"
+            [ "$platform" = darwin-arm64 ] || authenticate "$sums"
+        fi
+        expected=$(awk -v name="$name" '$2 == name { print $1 }' "$sums")
+    fi
+    fetch "$releases/download/v$version/$name" "$tmp/$name"
+    actual=$(cd "$tmp" && checksum "$name" | cut -d ' ' -f 1)
+    [ -n "$expected" ] && [ "$actual" = "$expected" ] || fail 'Archive checksum mismatch.'
     tar -xzf "$tmp/$name" -C "$tmp" substate/bin/substate
     file=$tmp/substate/bin/substate
     [ -f "$file" ] && [ ! -L "$file" ] || fail 'Missing executable.'

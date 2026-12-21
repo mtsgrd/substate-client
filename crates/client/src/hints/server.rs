@@ -34,7 +34,7 @@ enum Request {
     },
 }
 
-fn preview(hint: Hint<'_>, yaml: &str, second: bool) -> io::Result<String> {
+fn preview(hint: Hint, yaml: &str, second: bool) -> io::Result<String> {
     let branch = if second {
         "billing/tax"
     } else {
@@ -42,36 +42,6 @@ fn preview(hint: Hint<'_>, yaml: &str, second: bool) -> io::Result<String> {
     };
     let commit = if second { "b904af2" } else { "a83bc21" };
     let doc = hint.describe(yaml)?;
-    if let Hint::Role(name) = hint {
-        let role = crate::roles::parse(name, yaml)?;
-        let branch = if role.when.default_branch == Some(true) {
-            "master"
-        } else {
-            branch
-        };
-        let key = role.when.key.replace("**", branch).replace('*', branch);
-        let value = role
-            .when
-            .equals
-            .as_deref()
-            .unwrap_or(if key.ends_with("/head") {
-                commit
-            } else {
-                "ready"
-            });
-        let mut fields = vec![
-            ("branch", branch),
-            ("commit", commit),
-            ("value", value),
-            ("key", &key),
-            ("default_branch", "master"),
-        ];
-        if let Some(source) = &role.when.source {
-            fields.push(("source", source));
-        }
-        return substate_client::output::hints::expand(&role.instructions, &fields)
-            .map_err(io::Error::other);
-    }
     let fields = [
         ("branch", branch),
         ("commit", commit),
@@ -97,7 +67,7 @@ fn apply(root: &Path, request: Request) -> io::Result<Value> {
     let second = matches!(request, Request::Preview { sample: true, .. });
     match request {
         Request::List => Ok(
-            json!({"items":catalog(root)?,"repo":root.file_name().and_then(|v|v.to_str()).unwrap_or("Checkout"),
+            json!({"items":catalog()?,"repo":root.file_name().and_then(|v|v.to_str()).unwrap_or("Checkout"),
             "branch":crate::discovery::git_bounded(root,&["rev-parse","--abbrev-ref","HEAD"],1024).unwrap_or_default().trim()}),
         ),
         Request::Open { id } => Hint::parse(&id)?.open(root),
@@ -110,7 +80,7 @@ fn apply(root: &Path, request: Request) -> io::Result<Value> {
             let raw = original
                 .clone()
                 .or_else(|| hint.default_yaml())
-                .ok_or_else(|| io::Error::other("Missing role"))?;
+                .ok_or_else(|| io::Error::other("Missing hint"))?;
             let yaml = files::revised(hint, &raw, &text)?;
             if save {
                 files::save(root, hint, original.as_deref(), &yaml)?;

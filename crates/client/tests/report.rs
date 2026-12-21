@@ -295,40 +295,21 @@ fn a_timeline_without_handles_admits_what_it_cannot_tell() {
         "moved, cleared, then resumed per yield",
         "offers that failed",
         "batches with queue or output failures",
-        "lease requests",
     ] {
         expect(&out, label, "not recorded");
     }
 }
 
 #[test]
-fn leases_and_connections_pair_only_within_one_session_and_run() {
+fn connections_pair_only_within_one_run() {
     use Event::*;
-    let first = timeline(
-        1,
-        Mode::SubstateOnly,
-        &[
-            (0, 1, 0, H + 1, LeaseQueued),
-            (5, 2, 0, H + 2, LeaseQueued),
-            (10, 2, 0, H + 2, LeaseGranted),
-            (20, 1, 0, 0, Disconnected),
-        ],
-    );
+    let first = timeline(1, Mode::SubstateOnly, &[(20, 1, 0, 0, Disconnected)]);
     let second = timeline(
         2,
         Mode::SubstateOnly,
-        &[
-            (0, 0, 0, H, DaemonStart),
-            (30, 1, 0, H + 1, LeaseGranted),
-            (40, 1, 0, 0, Reconnected),
-        ],
+        &[(0, 0, 0, H, DaemonStart), (40, 1, 0, 0, Reconnected)],
     );
     let out = report(&[&first, &second]);
-    expect(
-        &out,
-        "time: queued to granted",
-        "n=1 p50 0.005s p90 0.005s max 0.005s, no end seen 1",
-    );
     expect(
         &out,
         "time: disconnected to reconnected",

@@ -1,8 +1,8 @@
 use crate::{Action, HELP};
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Read};
 use substate_protocol::{
-    SessionId, github, keys::Operation, validate_repository_name, validate_task_title,
+    SessionId, keys, keys::Operation, validate_repository_name, validate_task_title,
 };
 
 // Missing flags preserve the existing value. An explicit empty string
@@ -34,7 +34,7 @@ fn session_with(
     words: &[&str],
     default: impl FnOnce() -> io::Result<SessionId>,
 ) -> io::Result<(Action, SessionId)> {
-    if matches!(words, ["start" | "read" | "end" | "watch"])
+    if matches!(words, ["start" | "end" | "watch"] | ["watch", "--now"])
         || matches!(words, ["set", ..]) && !words.contains(&"--session")
     {
         return Ok((Action::parse(words)?, default()?));
@@ -81,36 +81,40 @@ impl Action {
         let operation = match words {
             ["start"] => return Ok(Self::Start),
             ["watch"] => return Ok(Self::Wait),
+            // For scripts and checks: print waiting wakes now, or nothing.
+            ["watch", "--now"] => return Ok(Self::Read),
             [_, key, ..] if key.starts_with("--") => return Err(io::Error::other(HELP)),
             ["watch", keys @ ..] => Operation::Subscribe {
                 keys: keys.iter().map(|s| (*s).into()).collect(),
             },
-            ["read"] => return Ok(Self::Read),
-            ["peek"] => return Ok(Self::Peek),
             ["end"] => return Ok(Self::End),
-            ["state"] => Operation::State { key: None },
-            [verb, key, flags @ ..] if key.starts_with("branch/") || key.starts_with("push/") => {
-                if !flags.is_empty() || key.contains(char::is_control) {
-                    return Err(io::Error::other("invalid repository key"));
-                }
-                let key = (*key).into();
-                return Ok(Self::Repository(match *verb {
-                    "state" => github::Operation::State { key: Some(key) },
-                    "take" => github::Operation::Take { key },
-                    "release" => github::Operation::Release { key },
-                    _ => return Err(io::Error::other(HELP)),
-                }));
-            }
-            ["state", key] => Operation::State {
+            // A listing is the keys people set; under a prefix, every key.
+            ["keys"] => Operation::State { key: None },
+            ["keys", prefix] => Operation::State {
+                key: Some(format!("{}/", prefix.trim_end_matches('/'))),
+            },
+            ["read", key] if !key.ends_with('/') => Operation::State {
                 key: Some((*key).into()),
             },
-            ["create-resource" | "take" | "release", key, ..] if key.starts_with("lease/") => {
-                return Err(io::Error::other("use a bare resource name without lease/"));
-            }
-            ["release", key] => Operation::Release { key: (*key).into() },
             ["set", key, status, flags @ ..] => set(key, status, flags)?,
-            ["create-resource", key, flags @ ..] => create_resource(key, flags)?,
-            ["take", key, flags @ ..] => take(key, flags)?,
+            ["rule", key, "--remove"] => Operation::Rule {
+                key: (*key).into(),
+                all: vec![],
+                is: keys::Json::Null,
+            },
+            ["rule", key, "--all", rest @ ..] => {
+                let [all @ .., "--is", is] = rest else {
+                    return Err(io::Error::other(HELP));
+                };
+                if all.is_empty() || all.iter().any(|name| name.starts_with("--")) {
+                    return Err(io::Error::other(HELP));
+                }
+                Operation::Rule {
+                    key: (*key).into(),
+                    all: all.iter().map(|name| (*name).into()).collect(),
+                    is: value(is)?,
+                }
+            }
             _ => return Err(io::Error::other(HELP)),
         };
         operation.validate().map_err(io::Error::other)?;
@@ -124,12 +128,8 @@ impl Action {
     pub fn waits(&self) -> bool {
         matches!(
             self,
-            Self::Wait | Self::Peek | Self::Codex | Self::Keys(Operation::Subscribe { .. })
+            Self::Wait | Self::Codex | Self::Keys(Operation::Subscribe { .. })
         )
-    }
-
-    pub fn blocks(&self) -> bool {
-        self.waits() || matches!(self, Self::Keys(Operation::Take { wait: true, .. }))
     }
 }
 
@@ -137,6 +137,20 @@ pub(super) fn number<T: std::str::FromStr>(value: &str) -> io::Result<T> {
     value
         .parse()
         .map_err(|_| io::Error::other("expected an unsigned integer"))
+}
+
+/// A word is a string. Anything that reads as JSON is that JSON, and `-`
+/// takes one JSON value from standard input.
+fn value(text: &str) -> io::Result<keys::Json> {
+    if text != "-" {
+        return Ok(serde_json::from_str(text).unwrap_or_else(|_| text.into()));
+    }
+    let mut body = Vec::new();
+    io::stdin()
+        .lock()
+        .take(keys::MAX_VALUE_BYTES as u64 + 1)
+        .read_to_end(&mut body)?;
+    serde_json::from_slice(&body).map_err(|_| io::Error::other("expected one JSON value"))
 }
 
 fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
@@ -158,99 +172,13 @@ fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
     }
     Ok(Operation::Set {
         key: key.into(),
-        status: status.into(),
+        value: value(status)?,
         commit,
         detail,
         link,
         paths,
         if_version,
     })
-}
-
-fn create_resource(key: &str, mut flags: &[&str]) -> io::Result<Operation> {
-    let (mut slots, mut detail) = (None, None);
-    while let [flag, value, rest @ ..] = flags {
-        match *flag {
-            "--slots" if slots.is_none() => slots = Some(number(value)?),
-            "--detail" if detail.is_none() && !value.starts_with("--") => {
-                detail = Some((*value).into())
-            }
-            _ => return Err(io::Error::other(HELP)),
-        }
-        flags = rest;
-    }
-    if !flags.is_empty() {
-        return Err(io::Error::other(HELP));
-    }
-    Ok(Operation::CreateResource {
-        key: key.into(),
-        slots,
-        detail,
-    })
-}
-
-fn take(key: &str, mut flags: &[&str]) -> io::Result<Operation> {
-    let (mut wait, mut term) = (false, None);
-    while !flags.is_empty() {
-        flags = match flags {
-            ["--wait", rest @ ..] if !wait => {
-                wait = true;
-                rest
-            }
-            ["--term", value, rest @ ..] if term.is_none() => {
-                term = Some(number(value)?);
-                rest
-            }
-            ["--slots", ..] => {
-                return Err(io::Error::other(
-                    "set capacity with substate create-resource NAME --slots N --session NAME",
-                ));
-            }
-            _ => return Err(io::Error::other(HELP)),
-        };
-    }
-    Ok(Operation::Take {
-        key: key.into(),
-        wait,
-        term,
-        slots: None,
-    })
-}
-
-#[test]
-fn only_creation_accepts_capacity_and_purpose() {
-    use Operation::CreateResource;
-    assert!(matches!(
-        Action::parse(&["create-resource", "build"]),
-        Ok(Action::Keys(CreateResource { key, slots: None, detail: None })) if key == "build"
-    ));
-    for flags in [
-        ["--slots", "2", "--detail", "Mac builders"],
-        ["--detail", "Mac builders", "--slots", "2"],
-    ] {
-        let args = [&["create-resource", "build/mac"][..], &flags].concat();
-        assert!(matches!(
-            Action::parse(&args),
-            Ok(Action::Keys(CreateResource { key, slots: Some(2), detail: Some(text) }))
-                if key == "build/mac" && text == "Mac builders"
-        ));
-    }
-    for args in [
-        &["lease/sim"][..],
-        &["branch/main/health"],
-        &["sim", "--wait"],
-        &["sim", "--slots"],
-        &["sim", "--slots", "0"],
-        &["sim", "--slots", "-1"],
-        &["sim", "--slots", "1", "--slots", "2"],
-        &["sim", "--detail", "a", "--detail", "b"],
-        &["sim", "--detail", "a\nb"],
-    ] {
-        assert!(
-            Action::parse(&[&["create-resource"][..], args].concat()).is_err(),
-            "{args:?}"
-        );
-    }
 }
 
 #[test]
@@ -274,28 +202,20 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
     assert!(matches!(
         update,
         Action::Keys(Operation::Set {
-            key, status, commit: None, detail: Some(d), link: Some(l), paths, if_version: Some(0),
-        }) if key == "deploy/web" && status == "ready" && d == "green build"
+            key, value, commit: None, detail: Some(d), link: Some(l), paths, if_version: Some(0),
+        }) if key == "deploy/web" && value == "ready" && d == "green build"
             && l == "https://example.test" && paths == ["a", "b", "c"]
     ));
-    assert!(
-        matches!(Action::parse(&["take","build","--term","42","--wait"]),
-        Ok(Action::Keys(Operation::Take{key,wait:true,term:Some(42),slots:None})) if key=="build")
-    );
-    assert!(
-        matches!(Action::parse(&["watch","deploy/web","lease/build"]),
-        Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","lease/build"])
-    );
+    assert!(matches!(Action::parse(&["watch","deploy/web","build/"]),
+        Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","build/"]));
     for args in [
-        &["take", "--wait"][..],
-        &["take", "lease/build"],
-        &["take", "build", "--slots", "2"],
-        &["take", "build", "--term", "0"],
-        &["take", "build", "--wait", "--wait"],
-        &["take", "branch/main/health", "--wait"],
-        &["take", "build", "--term"],
+        &["take", "build"][..],
+        &["release", "build"],
+        &["create-resource", "build"],
+        &["take", "branch/main/health"],
         &["set", "deploy", "ready", "--paths", "a,../b"],
         &["set", "lease/build", "ok"],
+        &["set", "deploy", "{\"a\":1}", "--if-version"],
         &["set", "deploy", "ready", "--detail", "a", "--detail", "b"],
         &["set", "deploy", "ok", "--if-version", "-1"],
         &["watch", "deploy", "other//path"],
@@ -307,8 +227,21 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
 }
 
 #[test]
+fn a_set_value_is_a_word_or_any_json() {
+    let parsed = |text| match Action::parse(&["set", "deploy/web", text]) {
+        Ok(Action::Keys(Operation::Set { value, .. })) => value,
+        _ => panic!("{text}"),
+    };
+    assert_eq!(parsed("ready"), serde_json::json!("ready"));
+    assert_eq!(parsed("3"), serde_json::json!(3));
+    assert_eq!(parsed("null"), serde_json::Value::Null);
+    assert_eq!(parsed(r#"{"ok":[true]}"#), serde_json::json!({"ok":[true]}));
+    assert_eq!(parsed("{half"), serde_json::json!("{half"));
+}
+
+#[test]
 fn only_bare_checkout_commands_resolve_a_default_session() {
-    for verb in ["start", "read", "watch", "end"] {
+    for verb in ["start", "watch", "end"] {
         let expected = Action::parse(&[verb]).unwrap();
         let (action, name) =
             session_with(&[verb], || Ok(SessionId("auto-example".into()))).unwrap();
@@ -320,8 +253,8 @@ fn only_bare_checkout_commands_resolve_a_default_session() {
         assert_eq!(name.0, "mine");
     }
     for args in [
-        &["peek"][..],
-        &["state"],
+        &["read"][..],
+        &["keys"],
         &["watch", "test/login"],
         &["start", "--title", "Login"],
         &["read", "--session"],

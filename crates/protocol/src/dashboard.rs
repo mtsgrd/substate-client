@@ -3,7 +3,7 @@ use crate::{checks::validate_commit, keys::named_key, validate_path, validate_ta
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const PROPOSAL_KEY: &str = "app/dashboard/proposal";
+pub const PROPOSAL_KEY: &str = "dashboard/proposal";
 pub const MAX_REPORTS: usize = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]

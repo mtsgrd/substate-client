@@ -32,9 +32,6 @@ pub struct Binding {
     // relabelled. Retain the same ID on retries, even across idle periods.
     #[serde(skip)]
     revision: Option<(ReportId, ReportId)>,
-    // Used only to schedule renewals. The service decides who owns each lease.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    terms: BTreeMap<String, u64>,
     #[serde(skip)]
     run: Activity,
 }
@@ -48,7 +45,6 @@ struct Activity {
     recovering: bool,
     published: Option<ReportId>,
     retry: Duration,
-    renew_at: Duration,
     disconnected: bool,
     watching: bool,
 }
@@ -144,7 +140,7 @@ impl Binding {
     }
 
     // No registration, activity evidence, renewals or private wake data.
-    pub fn public_session(
+    pub fn worktree_session(
         state: &State,
         id: &SessionId,
         (root, repository): &(PathBuf, substate_protocol::RepositoryId),
@@ -177,44 +173,6 @@ impl Binding {
         self.run.disconnected
     }
 
-    pub fn track(&mut self, record: &keys::Record) {
-        let Some(key) = record.key.strip_prefix("lease/") else {
-            return;
-        };
-        if record.holders.contains(&self.actor.session)
-            || record.queue.contains(&self.actor.session)
-        {
-            if self.terms.insert(key.to_owned(), record.term) != Some(record.term) {
-                self.run.renew_at = Duration::ZERO;
-            }
-        } else {
-            self.terms.remove(key);
-        }
-    }
-
-    pub fn renew_at(&self) -> Option<Duration> {
-        (!self.terms.is_empty()).then_some(self.run.renew_at)
-    }
-
-    // Only call for a command from this session, its own live waiter, or a
-    // newly observed edit attributable to this session. A heartbeat, a
-    // rescan or a persisted "seen" timestamp is never a reason to renew.
-    pub fn renew(&mut self, service: &mut impl Service, now: Duration, waiting: &BTreeSet<String>) {
-        let Some(term) = self.terms.values().min().copied() else {
-            return;
-        };
-        let interval = Duration::from_secs(term.clamp(1, keys::MAX_TERM)) / 2;
-        if let Ok(records) = service.keys(&self.actor, keys::Operation::Renew) {
-            // Renew returns all current holds. Queued requests have no active
-            // term yet, so keep their timers only while the caller is waiting.
-            self.terms.retain(|key, _| waiting.contains(key));
-            for record in &records {
-                self.track(record);
-            }
-        }
-        self.run.renew_at = now + interval;
-    }
-
     fn finish(
         &mut self,
         id: &SessionId,
@@ -223,8 +181,8 @@ impl Binding {
         now: Duration,
     ) -> bool {
         if now >= self.run.retry {
-            // End atomically retires the working set, subscriptions and
-            // leases. Any subsequent report would reactivate this actor.
+            // End atomically retires the working set and the watches.
+            // Any subsequent report would reactivate this actor.
             match service.keys(&self.actor, keys::Operation::End) {
                 Ok(_) => return true,
                 Err(_) => self.connection(false, now, trace, id),
@@ -509,7 +467,6 @@ impl Live {
             ending: None,
             labels: Labels::default(),
             revision: None,
-            terms: BTreeMap::new(),
             run: Activity {
                 starting: true,
                 ..Activity::default()
@@ -653,7 +610,6 @@ impl Live {
             // Initial reads, shared checkout changes and reconciliation
             // after a gap cannot be attributed to an individual agent.
             if tree.changed && b.ready() && roots[&b.root] == 1 && !tree.gap && !b.offline() {
-                b.renew(service, now, &session.taking);
                 session.seen = Some(now);
                 dirty = true;
                 let fingerprints = tree.observer.fingerprints();
@@ -701,7 +657,6 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
             repository_name: Some("private-name".into()),
         },
         revision: Some((work.report.clone(), ReportId("renamed".into()))),
-        terms: BTreeMap::new(),
         run: Activity::default(),
     };
     let name = SessionId("login".into());

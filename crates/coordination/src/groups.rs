@@ -1,17 +1,18 @@
-//! FIFO admission for one authenticated workspace. Unlike an advisory lease,
+//! FIFO admission for the queues of one store. Unlike an advisory lease,
 //! a job can outlive its connection. Its place has no expiry.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use substate_protocol::{
     MachineId,
     groups::{Group, Job, Request, State},
+    keys::BuiltIn,
 };
 
 pub const DENIED: &str = "access denied";
-pub const UNKNOWN_GROUP: &str = "unknown group";
+pub const UNKNOWN_GROUP: &str = "unknown queue";
 pub const UNKNOWN_JOB: &str = "unknown job";
 
-// Bound both the durable snapshot and the response to a list request.
+// Bound both the durable snapshot and each queue's key.
 const MAX_GROUPS: usize = 128;
 const MAX_JOBS: usize = 1024;
 
@@ -23,7 +24,6 @@ pub struct Workspace {
 #[derive(Serialize, Deserialize)]
 struct Queue {
     limit: u32,
-    detail: Option<String>,
     // Running and uncertain jobs occupy the prefix. Waiters follow in order.
     entries: Vec<Entry>,
 }
@@ -47,10 +47,36 @@ impl Workspace {
             .map(|(name, queue)| Group {
                 name: name.clone(),
                 limit: queue.limit,
-                detail: queue.detail.clone(),
                 jobs: queue.entries.iter().map(|e| e.job.clone()).collect(),
             })
             .collect()
+    }
+
+    /// Each queue's built-in key, by name. A queue with no jobs is gone.
+    pub fn keys(&self) -> BTreeMap<String, BuiltIn> {
+        self.list()
+            .into_iter()
+            .map(|group| {
+                let value = group.key();
+                (
+                    group.name,
+                    BuiltIn {
+                        value,
+                        commit: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Who ran a job, so the caller can decide who may clear it.
+    pub fn runner(&self, name: &str, job: &str) -> Option<&MachineId> {
+        let queue = self.groups.get(name)?;
+        Some(&queue.entries[queue.index(job)?].machine)
     }
 
     fn queue(&mut self, name: &str) -> Result<&mut Queue, &'static str> {
@@ -60,31 +86,7 @@ impl Workspace {
     pub fn apply(&mut self, machine: &MachineId, request: &Request) -> Result<(), &'static str> {
         request.validate()?;
         match request {
-            Request::List => {}
-            Request::Create {
-                name,
-                limit,
-                detail,
-            } => {
-                if self.groups.contains_key(name) {
-                    return Err("group already exists");
-                }
-                if self.groups.len() >= MAX_GROUPS {
-                    return Err("too many groups");
-                }
-                self.groups.insert(
-                    name.clone(),
-                    Queue {
-                        limit: *limit,
-                        detail: detail.clone(),
-                        entries: Vec::new(),
-                    },
-                );
-            }
-            Request::Run { name, job } => {
-                if !self.groups.contains_key(name) {
-                    return Err(UNKNOWN_GROUP);
-                }
+            Request::Run { name, limit, job } => {
                 let mut count = 0;
                 for queue in self.groups.values() {
                     if queue.entries.iter().any(|e| e.job.id == *job) {
@@ -93,23 +95,26 @@ impl Workspace {
                     count += queue.entries.len();
                 }
                 if count >= MAX_JOBS {
-                    return Err("group full");
+                    return Err("queue full");
                 }
-                let queue = self.queue(name)?;
-                let state = if queue.entries.len() < queue.limit as usize {
-                    State::Running
-                } else {
-                    State::Waiting
-                };
+                if !self.groups.contains_key(name) && self.groups.len() >= MAX_GROUPS {
+                    return Err("too many queues");
+                }
+                let queue = self.groups.entry(name.clone()).or_insert(Queue {
+                    limit: *limit,
+                    entries: Vec::new(),
+                });
+                queue.limit = *limit;
                 queue.entries.push(Entry {
                     job: Job {
                         id: job.clone(),
-                        state,
+                        state: State::Waiting,
                     },
                     machine: machine.clone(),
                 });
+                queue.promote();
             }
-            Request::Finish { name, job } | Request::Resolve { name, job } => {
+            Request::Finish { name, job } | Request::Clear { name, job } => {
                 let queue = self.queue(name)?;
                 let index = queue.index(job).ok_or(UNKNOWN_JOB)?;
                 let entry = &queue.entries[index];
@@ -123,9 +128,11 @@ impl Workspace {
                 } else if entry.job.state != State::Uncertain {
                     return Err("job not uncertain");
                 }
-                queue.remove(index);
+                queue.entries.remove(index);
+                queue.promote();
             }
         }
+        self.forget_empty();
         Ok(())
     }
 
@@ -151,8 +158,12 @@ impl Workspace {
         match (&entry.job.state, delivery) {
             (State::Uncertain, _) => return Ok(false),
             (State::Running, Delivery::Possible) => entry.job.state = State::Uncertain,
-            _ => queue.remove(index),
+            _ => {
+                queue.entries.remove(index);
+                queue.promote();
+            }
         }
+        self.forget_empty();
         Ok(true)
     }
 
@@ -183,6 +194,12 @@ impl Workspace {
                 true
             });
         }
+        self.forget_empty();
+    }
+
+    // A queue lasts while it has jobs. The next run creates it again.
+    fn forget_empty(&mut self) {
+        self.groups.retain(|_, queue| !queue.entries.is_empty());
     }
 }
 
@@ -191,15 +208,22 @@ impl Queue {
         self.entries.iter().position(|e| e.job.id == job)
     }
 
-    fn remove(&mut self, index: usize) {
-        self.entries.remove(index);
-        if let Some(next) = self
+    // Start waiters in order while slots are free. A lowered limit lets
+    // jobs already running finish, and starts no one until they do.
+    fn promote(&mut self) {
+        let mut occupied = self
             .entries
-            .iter_mut()
-            .take(self.limit as usize)
-            .find(|e| e.job.state == State::Waiting)
-        {
-            next.job.state = State::Running;
+            .iter()
+            .filter(|e| e.job.state != State::Waiting)
+            .count();
+        for entry in &mut self.entries {
+            if occupied >= self.limit as usize {
+                break;
+            }
+            if entry.job.state == State::Waiting {
+                entry.job.state = State::Running;
+                occupied += 1;
+            }
         }
     }
 }

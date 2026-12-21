@@ -1,31 +1,17 @@
 //! Shared keys for one authorised stream. The service supplies the time,
 //! active sessions and next position under its stream lock.
-mod lease;
+pub mod sessions;
 
-use lease::Lease;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use substate_protocol::keys::{Kind, Notice, Operation, Record, Source, Writer};
+use substate_protocol::keys::{
+    BUILT_IN, BUILT_IN_SOURCE, BuiltIn, Json, Kind, MAX_RULES, Notice, Operation, RULE_SOURCE,
+    Record, Source, Writer, watches,
+};
 use substate_protocol::{SessionId, WorkingSet};
 
 /// The caller counts these separately from other refused operations.
 pub const STALE: &str = "stale version";
-/// A reservation requires a separate, explicit resource creation.
-pub const UNKNOWN_RESOURCE: &str = "unknown resource";
-
-/// How holdings changed hands in the operations applied to this value.
-/// Never stored with the keys.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Handoffs {
-    pub granted: u64,
-    pub released: u64,
-    /// The holder stopped renewing within its term.
-    pub expired: u64,
-    /// The holder reached the occupancy limit while others waited.
-    pub displaced: u64,
-    /// The holder's session was no longer active.
-    pub inactive: u64,
-}
 
 pub struct Context<'a> {
     pub now: u64,
@@ -46,14 +32,39 @@ impl Context<'_> {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Store {
     entries: BTreeMap<String, Entry>,
-    // PostgreSQL persists each app record separately. Legacy snapshots, advice
-    // and dashboard history must never include these payloads.
-    #[serde(skip)]
-    values: BTreeMap<String, Record>,
+    /// Derived keys, by the key each one sets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rules: BTreeMap<String, Rule>,
     subscriptions: BTreeMap<SessionId, BTreeSet<String>>,
     position: u64,
-    #[serde(skip)]
-    handoffs: Handoffs,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Rule {
+    all: BTreeSet<String>,
+    is: substate_protocol::keys::Json,
+}
+
+impl Rule {
+    /// One line for the derived key's detail, so every reader sees why.
+    fn detail(&self) -> String {
+        let keys: Vec<_> = self.all.iter().map(String::as_str).collect();
+        let text = format!(
+            "True while {} {} {} for the same commit.",
+            keys.join(", "),
+            if keys.len() == 1 && !keys[0].ends_with('/') {
+                "is"
+            } else {
+                "are all"
+            },
+            substate_protocol::keys::label(Some(&self.is)),
+        );
+        if text.chars().count() > 200 {
+            let clipped: String = text.chars().take(199).collect();
+            return clipped + "…";
+        }
+        text
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -63,37 +74,47 @@ struct Entry {
     position: u64,
     source: Source,
     changed: BTreeSet<SessionId>,
-    // A grant remains actionable across other sessions joining the queue.
-    // Keep only the latest transition for each participant.
-    handoffs: BTreeMap<SessionId, (u64, Kind)>,
+    // A session that starts watching is told what the key already holds,
+    // once, at the position where it began.
+    #[serde(default)]
+    introduced: BTreeMap<SessionId, u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 enum Value {
     Custom {
-        status: String,
+        // Stores written before values were JSON call this a status.
+        #[serde(alias = "status")]
+        value: substate_protocol::keys::Json,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         detail: Option<String>,
         link: Option<String>,
         paths: Vec<String>,
     },
-    Lease(Lease),
+    /// A reservation from before 0.5.0, kept as it was stored. Nothing reads
+    /// or lists it, and nothing can make another.
+    Lease(Json),
 }
 
 impl Entry {
-    fn status(&self) -> &str {
+    /// Whether this is a key anyone can read: not an old reservation.
+    fn kept(&self) -> bool {
+        matches!(self.value, Value::Custom { .. })
+    }
+
+    fn status(&self) -> String {
         match &self.value {
-            Value::Custom { status, .. } => status,
-            Value::Lease(lease) => lease.status(),
+            Value::Custom { value, .. } => substate_protocol::keys::label(Some(value)),
+            Value::Lease(_) => String::new(),
         }
     }
 
-    fn record(&self, key: &str, actor: Option<&SessionId>) -> Record {
+    fn record(&self, key: &str) -> Record {
         let mut record = Record {
             value: None,
             key: key.into(),
-            status: self.status().into(),
+            status: self.status(),
             commit: None,
             detail: None,
             link: None,
@@ -107,45 +128,38 @@ impl Entry {
             position: self.position,
             source: self.source.clone(),
         };
-        match &self.value {
-            Value::Custom {
-                commit,
-                detail,
-                link,
-                paths,
-                ..
-            } => {
-                record.commit.clone_from(commit);
-                record.detail.clone_from(detail);
-                record.link.clone_from(link);
-                record.paths.clone_from(paths);
-            }
-            Value::Lease(lease) => {
-                record.holders = lease.holders().cloned().collect();
-                record.queue = lease.queue().cloned().collect();
-                record.resource_created = lease.resource_created;
-                record.detail.clone_from(&lease.detail);
-                record.slots = lease.slots;
-                record.term = lease.term(actor);
-            }
+        if let Value::Custom {
+            value,
+            commit,
+            detail,
+            link,
+            paths,
+        } = &self.value
+        {
+            record.value = (!value.is_null()).then(|| value.clone());
+            record.commit.clone_from(commit);
+            record.detail.clone_from(detail);
+            record.link.clone_from(link);
+            record.paths.clone_from(paths);
         }
         record
     }
 
     fn notice(&self, key: &str, id: &SessionId, after: u64) -> Option<Notice> {
-        if self.position <= after {
+        let introduced = self.introduced.get(id).filter(|&&at| at > after);
+        if self.position <= after && introduced.is_none() {
             return None;
         }
-        let (position, kind) = match self.handoffs.get(id) {
-            Some(&(position, kind)) if position > after => (position, kind),
-            _ if self.changed.contains(id) => (self.position, Kind::Changed),
-            _ => return None,
+        let position = if self.position > after && self.changed.contains(id) {
+            self.position
+        } else {
+            *introduced?
         };
         Some(Notice {
             position,
             key: key.into(),
-            status: self.status().into(),
-            kind,
+            status: self.status(),
+            kind: Kind::Changed,
         })
     }
 }
@@ -160,10 +174,6 @@ impl Store {
         self.subscriptions
     }
 
-    pub fn handoffs(&self) -> Handoffs {
-        self.handoffs
-    }
-
     pub fn notices(&self, id: &SessionId, after: u64) -> Vec<Notice> {
         let mut pending: Vec<_> = self
             .entries
@@ -174,19 +184,26 @@ impl Store {
         pending
     }
 
-    /// Exact status reads need neither the lease clock nor the active worktrees.
+    /// Reading one key needs neither the clock nor the active worktrees.
     pub fn status_key(op: &Operation) -> Option<&str> {
         match op {
-            Operation::State { key: Some(key) } if !key.starts_with("lease/") => Some(key),
+            Operation::State { key: Some(key) } => Some(key),
             _ => None,
         }
     }
 
     /// The caller validates the operation before reading the committed snapshot.
     pub fn status(&self, key: &str) -> Vec<Record> {
+        if key.ends_with('/') {
+            return self
+                .statuses()
+                .filter(|record| watches(key, &record.key))
+                .collect();
+        }
         self.entries
             .get(key)
-            .map(|entry| entry.record(key, None))
+            .filter(|entry| entry.kept())
+            .map(|entry| entry.record(key))
             .into_iter()
             .collect()
     }
@@ -194,62 +211,8 @@ impl Store {
     pub fn statuses(&self) -> impl Iterator<Item = Record> {
         self.entries
             .iter()
-            .filter(|(k, _)| !k.starts_with("lease/"))
-            .map(|(k, e)| e.record(k, None))
-    }
-
-    pub fn restore_app_record(&mut self, record: Record) {
-        self.values.insert(record.key.clone(), record);
-    }
-
-    pub fn app_record(&self, key: &str) -> Result<Option<&Record>, &'static str> {
-        if self.entries.contains_key(key) {
-            return Err("key already stores a status");
-        }
-        Ok(self.values.get(key))
-    }
-
-    fn write_app(
-        &mut self,
-        actor: &SessionId,
-        key: String,
-        value: Option<substate_protocol::keys::AppValue>,
-        expected: Option<u64>,
-        ctx: &Context<'_>,
-    ) -> Result<Vec<Record>, &'static str> {
-        let prior = self.app_record(&key)?;
-        let version = prior.map_or(0, |r| r.version);
-        if expected.is_some_and(|v| v != version) {
-            return Err(STALE);
-        }
-        if value.is_none() && prior.is_none_or(|r| r.value.is_none()) {
-            return Err("no value to delete");
-        }
-        let record = Record {
-            key,
-            status: if value.is_some() {
-                "present"
-            } else {
-                "deleted"
-            }
-            .into(),
-            value,
-            version: version.checked_add(1).ok_or("version exhausted")?,
-            position: ctx.position,
-            source: ctx.source(Writer::Session, &actor.0),
-            commit: None,
-            detail: None,
-            link: None,
-            paths: vec![],
-            holders: vec![],
-            queue: vec![],
-            resource_created: false,
-            slots: 0,
-            term: 0,
-        };
-        self.position = ctx.position;
-        self.restore_app_record(record.clone());
-        Ok(vec![record])
+            .filter(|(_, e)| e.kept())
+            .map(|(k, e)| e.record(k))
     }
 
     pub fn apply(
@@ -263,70 +226,48 @@ impl Store {
             return Ok(self.status(key));
         }
         match op {
-            Operation::Get { key } => Ok(self.app_record(&key)?.cloned().into_iter().collect()),
-            Operation::State { key } => {
-                self.sweep(ctx);
-                Ok(self
-                    .entries
-                    .iter()
-                    .filter(|(k, _)| key.as_ref().is_none_or(|key| key == *k))
-                    .map(|(k, entry)| entry.record(k, Some(actor)))
-                    .collect())
-            }
+            // A listing is the keys people set. Built-in keys are read or
+            // watched by name.
+            Operation::State { .. } => Ok(self
+                .statuses()
+                .filter(|record| !substate_protocol::keys::built_in(&record.key))
+                .collect()),
             Operation::End => {
                 self.subscriptions.remove(actor);
                 for entry in self.entries.values_mut() {
                     entry.changed.remove(actor);
-                    entry.handoffs.remove(actor);
+                    entry.introduced.remove(actor);
                 }
                 self.position = ctx.position;
-                self.sweep_except(ctx, Some(actor));
                 Ok(Vec::new())
             }
             _ if !ctx.active.contains_key(actor) => Err("inactive session"),
-            Operation::Put {
-                key,
-                value,
-                if_version,
-            } => self.write_app(actor, key, Some(value), if_version, ctx),
-            Operation::Delete { key, if_version } => {
-                self.write_app(actor, key, None, if_version, ctx)
-            }
             Operation::Subscribe { keys } => {
-                self.subscriptions
-                    .insert(actor.clone(), keys.into_iter().collect());
+                let keys: BTreeSet<String> = keys.into_iter().collect();
+                let before = self.subscriptions.insert(actor.clone(), keys.clone());
+                let added = keys
+                    .iter()
+                    .filter(|key| before.as_ref().is_none_or(|old| !old.contains(*key)));
+                for pattern in added {
+                    for (key, entry) in &mut self.entries {
+                        let own =
+                            entry.source.kind == Writer::Session && entry.source.id == actor.0;
+                        let cleared =
+                            matches!(&entry.value, Value::Custom { value, .. } if value.is_null());
+                        if watches(pattern, key) && !own && !cleared {
+                            entry.introduced.insert(actor.clone(), ctx.position);
+                        }
+                    }
+                }
                 self.position = ctx.position;
                 Ok(Vec::new())
             }
+            Operation::Set { ref key, .. } if self.rules.contains_key(key) => {
+                Err("a rule sets this key")
+            }
             Operation::Set { .. } => self.set(ctx.source(Writer::Session, &actor.0), op, ctx),
-            Operation::Renew => Ok(self.renew(actor, ctx)),
-            Operation::CreateResource { key, slots, detail } => {
-                let key = format!("lease/{key}");
-                let next = Lease::create(self.lease(&key), slots, detail, ctx)?;
-                Ok(vec![self.update_lease(&key, next, actor, ctx)])
-            }
-            Operation::Take {
-                key,
-                wait,
-                term,
-                slots,
-            } => {
-                let key = format!("lease/{key}");
-                let mut next = self
-                    .lease(&key)
-                    .filter(|lease| lease.resource_created)
-                    .ok_or(UNKNOWN_RESOURCE)?
-                    .clone();
-                next.reconcile(ctx, None);
-                next.take(actor, wait, term, slots, ctx.now)?;
-                Ok(vec![self.update_lease(&key, next, actor, ctx)])
-            }
-            Operation::Release { key } => {
-                let key = format!("lease/{key}");
-                let mut next = self.lease(&key).ok_or("unknown lease")?.clone();
-                next.release(actor, ctx)?;
-                Ok(vec![self.update_lease(&key, next, actor, ctx)])
-            }
+            Operation::Rule { key, all, is } => self.rule(key, all, is, ctx),
+            Operation::Renew => Ok(Vec::new()),
         }
     }
 
@@ -360,7 +301,7 @@ impl Store {
     ) -> Result<Vec<Record>, &'static str> {
         let Operation::Set {
             key,
-            status,
+            value,
             commit,
             detail,
             link,
@@ -370,17 +311,21 @@ impl Store {
         else {
             return Err("webhook requires set");
         };
-        if self.values.contains_key(&key) {
-            return Err("key already stores an application value");
-        }
-        let version = self.entries.get(&key).map_or(0, |entry| entry.version);
+        let prior = self.entries.get(&key);
+        let version = prior.map_or(0, |entry| entry.version);
         if if_version.is_some_and(|expected| expected != version) {
             return Err(STALE);
+        }
+        let empty = prior.is_none_or(
+            |entry| matches!(&entry.value, Value::Custom { value, .. } if value.is_null()),
+        );
+        if value.is_null() && empty {
+            return Err("no value to clear");
         }
         self.publish(
             &key,
             Value::Custom {
-                status,
+                value,
                 commit,
                 detail,
                 link,
@@ -389,78 +334,162 @@ impl Store {
             source,
             ctx,
         );
-        Ok(vec![self.entries[&key].record(&key, None)])
+        let record = self.entries[&key].record(&key);
+        self.evaluate(ctx);
+        Ok(vec![record])
     }
 
-    fn lease(&self, key: &str) -> Option<&Lease> {
-        match &self.entries.get(key)?.value {
-            Value::Lease(lease) => Some(lease),
-            Value::Custom { .. } => None,
+    /// Set, replace or, with nothing to read, remove the rule for a key.
+    fn rule(
+        &mut self,
+        key: String,
+        all: Vec<String>,
+        is: Json,
+        ctx: &Context<'_>,
+    ) -> Result<Vec<Record>, &'static str> {
+        if all.is_empty() {
+            self.rules.remove(&key).ok_or("no rule for this key")?;
+            let held = self.entries.get(&key).is_some_and(
+                |entry| !matches!(&entry.value, Value::Custom { value, .. } if value.is_null()),
+            );
+            if held {
+                self.derive(&key, Json::Null, None, None, ctx);
+            }
+        } else {
+            if !self.rules.contains_key(&key) && self.rules.len() >= MAX_RULES {
+                return Err("too many rules");
+            }
+            let rule = Rule {
+                all: all.into_iter().collect(),
+                is,
+            };
+            self.rules.insert(key.clone(), rule);
+            self.evaluate(ctx);
         }
+        self.position = ctx.position;
+        Ok(self.status(&key))
     }
 
-    // Refresh only the private deadline. A renewal does not change the
-    // public record, displace a pending wake or signal subscribers.
-    fn renew(&mut self, actor: &SessionId, ctx: &Context<'_>) -> Vec<Record> {
-        self.sweep(ctx);
-        let mut records = Vec::new();
-        for (key, entry) in &mut self.entries {
-            if let Value::Lease(lease) = &mut entry.value
-                && lease.renew(actor, ctx.now)
-            {
-                self.position = ctx.position;
-                records.push(entry.record(key, Some(actor)));
+    /// Say who is working, on what and where they meet, from the sessions
+    /// active now. A session that ends has its key cleared.
+    pub fn reflect_sessions(&mut self, ctx: &Context<'_>) {
+        self.reflect(sessions::FAMILY, sessions::project(ctx.active), ctx);
+    }
+
+    /// Make the keys under `substate/FAMILY/` say exactly `current`: set the
+    /// ones that differ and clear the ones no longer there. Watchers hear
+    /// only what changed. Names that cannot be key words are left out.
+    pub fn reflect(&mut self, family: &str, current: BTreeMap<String, BuiltIn>, ctx: &Context<'_>) {
+        let prefix = format!("{BUILT_IN}/{family}/");
+        let custom = |value, commit| Value::Custom {
+            value,
+            commit,
+            detail: None,
+            link: None,
+            paths: vec![],
+        };
+        let mut changes = Vec::new();
+        let mut kept = BTreeSet::new();
+        for (name, BuiltIn { value, commit }) in current {
+            let key = format!("{prefix}{name}");
+            if substate_protocol::keys::validate_key(&key).is_err() {
+                continue;
+            }
+            let same = self.entries.get(&key).is_some_and(|entry| {
+                matches!(&entry.value, Value::Custom { value: held, commit: at, .. }
+                    if *held == value && *at == commit)
+            });
+            if !same {
+                changes.push((key.clone(), custom(value, commit)));
+            }
+            kept.insert(key);
+        }
+        for (key, entry) in self.entries.range(prefix.clone()..) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let cleared = matches!(&entry.value, Value::Custom { value, .. } if value.is_null());
+            if !kept.contains(key) && !cleared {
+                changes.push((key.clone(), custom(Json::Null, None)));
             }
         }
-        records
+        if changes.is_empty() {
+            return;
+        }
+        for (key, value) in changes {
+            let source = ctx.source(Writer::Service, BUILT_IN_SOURCE);
+            self.publish(&key, value, source, ctx);
+        }
+        self.evaluate(ctx);
     }
 
-    pub fn sweep(&mut self, ctx: &Context<'_>) {
-        self.sweep_except(ctx, None);
-    }
-
-    fn sweep_except(&mut self, ctx: &Context<'_>, end: Option<&SessionId>) {
-        let changes: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(key, entry)| {
-                let Value::Lease(old) = &entry.value else {
+    /// The commit every input agrees on, if each holds the rule's value.
+    fn holds(&self, rule: &Rule) -> Option<String> {
+        let mut agreed: Option<&str> = None;
+        for pattern in &rule.all {
+            let mut any = false;
+            for (key, entry) in &self.entries {
+                if !watches(pattern, key) || self.rules.contains_key(key) {
+                    continue;
+                }
+                let Value::Custom { value, commit, .. } = &entry.value else {
                     return None;
                 };
-                let mut next = old.clone();
-                next.reconcile(ctx, end);
-                if old == &next {
+                // A cleared key under a prefix is no longer one of its keys.
+                if value.is_null() && pattern.ends_with('/') {
+                    continue;
+                }
+                let commit = commit.as_deref()?;
+                if value != &rule.is || agreed.is_some_and(|other| other != commit) {
                     return None;
                 }
-                let source = if let Some(id) = end.filter(|id| old.contains(id)) {
-                    ctx.source(Writer::Session, &id.0)
-                } else {
-                    ctx.source(Writer::Service, "expiry")
-                };
-                Some((key.clone(), next, source))
-            })
+                agreed = Some(commit);
+                any = true;
+            }
+            if !any {
+                return None;
+            }
+        }
+        agreed.map(Into::into)
+    }
+
+    /// Bring each derived key in line with its inputs. A watcher is told
+    /// only when the answer or its commit changes.
+    fn evaluate(&mut self, ctx: &Context<'_>) {
+        let rules: Vec<_> = self
+            .rules
+            .iter()
+            .map(|(k, r)| (k.clone(), r.clone()))
             .collect();
-        for (key, next, source) in changes {
-            self.publish(&key, Value::Lease(next), source, ctx);
+        for (key, rule) in rules {
+            let commit = self.holds(&rule);
+            let answer = Json::Bool(commit.is_some());
+            let current = self.entries.get(&key).is_some_and(|entry| {
+                matches!(&entry.value, Value::Custom { value, commit: held, .. }
+                    if *value == answer && *held == commit)
+            });
+            if !current {
+                self.derive(&key, answer, commit, Some(rule.detail()), ctx);
+            }
         }
     }
 
-    fn update_lease(
+    fn derive(
         &mut self,
         key: &str,
-        next: Lease,
-        actor: &SessionId,
+        value: Json,
+        commit: Option<String>,
+        detail: Option<String>,
         ctx: &Context<'_>,
-    ) -> Record {
-        if self.lease(key) != Some(&next) {
-            self.publish(
-                key,
-                Value::Lease(next),
-                ctx.source(Writer::Session, &actor.0),
-                ctx,
-            );
-        }
-        self.entries[key].record(key, Some(actor))
+    ) {
+        let value = Value::Custom {
+            value,
+            commit,
+            detail,
+            link: None,
+            paths: vec![],
+        };
+        self.publish(key, value, ctx.source(Writer::Service, RULE_SOURCE), ctx);
     }
 
     fn publish(&mut self, key: &str, value: Value, source: Source, ctx: &Context<'_>) {
@@ -474,45 +503,13 @@ impl Store {
                     || self
                         .subscriptions
                         .get(id)
-                        .is_some_and(|keys| keys.contains(key)))
+                        .is_some_and(|keys| keys.iter().any(|pattern| watches(pattern, key))))
             {
                 changed.insert(id.clone());
             }
         }
         let old = self.entries.remove(key);
         let version = old.as_ref().map_or(1, |entry| entry.version + 1);
-        let mut handoffs = BTreeMap::new();
-        if let Some(Entry {
-            value: Value::Lease(prior),
-            handoffs: pending,
-            ..
-        }) = old
-            && let Value::Lease(next) = &value
-        {
-            handoffs = pending;
-            let before: BTreeSet<_> = prior.holders().collect();
-            let after: BTreeSet<_> = next.holders().collect();
-            for &id in before.symmetric_difference(&after) {
-                let count = &mut self.handoffs;
-                let (kind, total) = if after.contains(id) {
-                    (Kind::Granted, &mut count.granted)
-                } else if own(id) {
-                    (Kind::Lost, &mut count.released)
-                } else if !ctx.active.contains_key(id) {
-                    (Kind::Lost, &mut count.inactive)
-                } else if prior.live(id, ctx.now) {
-                    (Kind::Lost, &mut count.displaced)
-                } else {
-                    (Kind::Lost, &mut count.expired)
-                };
-                *total += 1;
-                if own(id) {
-                    handoffs.remove(id);
-                } else {
-                    handoffs.insert(id.clone(), (ctx.position, kind));
-                }
-            }
-        }
         self.position = ctx.position;
         self.entries.insert(
             key.into(),
@@ -522,7 +519,7 @@ impl Store {
                 position: ctx.position,
                 source,
                 changed,
-                handoffs,
+                introduced: BTreeMap::new(),
             },
         );
     }

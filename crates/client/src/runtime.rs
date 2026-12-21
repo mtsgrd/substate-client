@@ -112,6 +112,16 @@ impl Home {
         Ok(home)
     }
 
+    /// Whether a pairing or a session already uses this repository.
+    pub fn set_up(&self, current: &RepositoryId) -> io::Result<bool> {
+        if paired_repository(self.path())?.as_ref() == Some(current) {
+            return Ok(true);
+        }
+        let prefix = prefix(current)?;
+        Ok(self.0.join(format!("{ROUTE}{prefix}")).try_exists()?
+            || self.0.join(format!("{LOCAL}{prefix}")).try_exists()?)
+    }
+
     pub fn base() -> io::Result<Self> {
         Self::open(Self::base_path()?)
     }

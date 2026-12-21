@@ -17,14 +17,15 @@ impl Remote {
     pub fn groups(&self, request: &Request) -> Result<Vec<Group>, &'static str> {
         request.validate()?;
         if matches!(request, Request::Run { .. }) {
-            return Err("group admission requires an event stream");
+            return Err("a queued run requires an event stream");
         }
         self.post(self.group_endpoint(), request)
     }
 
-    pub fn admit(&self, name: &str, job: &str) -> io::Result<EventStream> {
+    pub fn admit(&self, name: &str, limit: u32, job: &str) -> io::Result<EventStream> {
         let request = Request::Run {
             name: name.into(),
+            limit,
             job: job.into(),
         };
         request.validate().map_err(io::Error::other)?;

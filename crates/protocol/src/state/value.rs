@@ -1,12 +1,12 @@
 //! The typed envelope already rejects duplicate fields. Apply the same rule
 //! inside arbitrary JSON before a signed write can be reduced to a receipt.
-use crate::keys::MAX_APP_DEPTH;
+use crate::keys::MAX_VALUE_DEPTH;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
 pub(super) fn decode<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
-    Node(MAX_APP_DEPTH).deserialize(input)
+    Node(MAX_VALUE_DEPTH).deserialize(input)
 }
 
 #[derive(Clone, Copy)]

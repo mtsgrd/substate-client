@@ -2,7 +2,7 @@
 license.workspace = true
 name = "substate-client"
 default-run = "substate"
-version = "0.4.2"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -19,6 +19,8 @@ serde.workspace = true
 substate-observation.workspace = true
 rustix = { workspace = true, features = ["event", "fs"] }
 ureq.workspace = true
+base64.workspace = true
+ring.workspace = true
 getrandom04.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

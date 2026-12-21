@@ -1,110 +1,48 @@
 //! A viewer owns its network requests and output. Neither a slow service nor
 //! stdout backpressure can stall the daemon or take another reader's advice.
 mod subscription;
-use crate::{Home, fixture_mode, public};
+use crate::{Home, fixture_mode, registration};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::getppid;
 use serde::Serialize;
-use std::io::{self, Read, Write};
-use substate_client::remote::{Remote, Update};
-use substate_protocol::keys::{
-    MAX_APP_BYTES, Operation, Record, Source, readable_key, validate_app_key,
-};
-use substate_protocol::wire::Selector;
-use substate_protocol::{SessionId, checks};
+use std::io::{self, Write};
+use substate_client::remote::Remote;
+use substate_protocol::SessionId;
+use substate_protocol::keys::{Operation, Record, Source};
 
 #[derive(Serialize)]
 pub(super) struct Snapshot<'a> {
     key: &'a str,
     version: u64,
-    value: Option<Value<'a>>,
+    /// Null for a key that was never set or has been cleared.
+    value: Option<&'a serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a Source>,
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum Value<'a> {
-    App(&'a serde_json::Value),
-    Status {
-        status: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        commit: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        link: Option<&'a str>,
-    },
-}
-
-pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> io::Result<Snapshot<'a>> {
-    let value = match record {
-        None => None,
-        Some(r) if key.starts_with("app/") => match (r.status.as_str(), &r.value) {
-            ("deleted", None) => None,
-            ("present", Some(v)) if !v.is_null() => Some(Value::App(v)),
-            _ => return Err(io::Error::other("invalid application value")),
-        },
-        Some(r) => Some(Value::Status {
-            status: &r.status,
-            commit: r.commit.as_deref(),
-            link: r.link.as_deref(),
-        }),
-    };
-    Ok(Snapshot {
+pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> Snapshot<'a> {
+    Snapshot {
         key,
         version: record.map_or(0, |r| r.version),
-        value,
+        value: record.and_then(|r| r.value.as_ref()),
+        commit: record.and_then(|r| r.commit.as_deref()),
+        link: record.and_then(|r| r.link.as_deref()),
         source: record.map(|r| &r.source),
-    })
+    }
 }
 
 fn emit(key: &str, record: Option<&Record>, out: &mut impl Write) -> io::Result<()> {
-    emit_json(&project(key, record)?, out)
+    emit_json(&project(key, record), out)
 }
 
 fn emit_json(value: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
     serde_json::to_writer(&mut *out, value)?;
     writeln!(out)?;
     out.flush()
-}
-
-fn status_printer<'a>(
-    key: &'a str,
-    out: &'a mut impl Write,
-) -> impl FnMut(Update) -> io::Result<()> + 'a {
-    let mut seen = None;
-    move |update| {
-        let Update::Status(record) = update else {
-            return Err(io::Error::other("expected an exact status"));
-        };
-        let version = record.as_ref().map_or(0, |r| r.version);
-        if seen.is_none_or(|last| version > last) {
-            emit(key, record.as_deref(), out)?;
-            seen = Some(version);
-        }
-        Ok(())
-    }
-}
-
-fn checks_printer(out: &mut impl Write) -> impl FnMut(Update) -> io::Result<()> {
-    let mut last: Option<checks::Snapshot> = None;
-    move |update| {
-        let Update::Checks(next) = update else {
-            return Err(io::Error::other("expected checks"));
-        };
-        // The stream also advances on unrelated writes. Remember its high
-        // water mark even when the requested checks have not changed.
-        if last.as_ref().is_some_and(|s| next.position < s.position) {
-            return Ok(());
-        }
-        if last
-            .as_ref()
-            .is_none_or(|s| s.status != next.status || s.checks != next.checks)
-        {
-            emit_json(&next, out)?;
-        }
-        last = Some(next);
-        Ok(())
-    }
 }
 
 pub(super) use substate_protocol::keys::named_key;
@@ -125,7 +63,7 @@ impl Reader {
             return Err(io::Error::other("status watch requires a live worktree"));
         }
         let home = Home::private()?;
-        let session = public::registration(&home, name)?;
+        let session = registration::registration(&home, name)?;
         let checkout =
             crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
         let remote = if home.is_embedded() {
@@ -174,53 +112,29 @@ impl Reader {
 }
 
 pub(super) fn read(key: &str, name: &str) -> io::Result<()> {
-    readable_key(key).map_err(io::Error::other)?;
+    named_key(key).map_err(io::Error::other)?;
     let record = Reader::open(name)?.status(key).map_err(io::Error::other)?;
     emit(key, record.as_ref(), &mut io::stdout().lock())
 }
 
-fn mutation(verb: &str, key: &str, flags: &[&str], input: impl Read) -> io::Result<Operation> {
-    validate_app_key(key).map_err(io::Error::other)?;
-    let if_version = match flags {
-        [] => None,
-        ["--if-version", raw] => Some(
-            raw.parse()
-                .map_err(|_| io::Error::other("invalid version"))?,
-        ),
-        _ => return Err(io::Error::other("expected [--if-version N]")),
+/// `set KEY VALUE … --json` writes through the workspace and prints the
+/// committed snapshot, so a script learns the version it wrote.
+pub(super) fn set(words: &[&str], name: &str) -> io::Result<()> {
+    let crate::Action::Keys(operation) = crate::Action::parse(words)? else {
+        return Err(io::Error::other(crate::HELP));
     };
-    let key = key.into();
-    if verb == "delete" {
-        return Ok(Operation::Delete { key, if_version });
-    }
-    let mut body = Vec::new();
-    input
-        .take(MAX_APP_BYTES as u64 + 1)
-        .read_to_end(&mut body)?;
-    if body.len() > MAX_APP_BYTES {
-        return Err(io::Error::other("JSON input too large"));
-    }
-    let value =
-        serde_json::from_slice(&body).map_err(|_| io::Error::other("expected one JSON value"))?;
-    let op = Operation::Put {
-        key,
-        value,
-        if_version,
+    let Operation::Set { key, .. } = &operation else {
+        return Err(io::Error::other(crate::HELP));
     };
-    op.validate().map_err(io::Error::other)?;
-    Ok(op)
+    let key = key.clone();
+    write(&key, operation, name)
 }
 
-pub(super) fn change(verb: &str, key: &str, flags: &[&str], name: &str) -> io::Result<()> {
-    let operation = mutation(verb, key, flags, io::stdin().lock())?;
-    write_application(key, operation, name)
-}
-
-pub(super) fn write_application(key: &str, operation: Operation, name: &str) -> io::Result<()> {
+pub(super) fn write(key: &str, operation: Operation, name: &str) -> io::Result<()> {
     let reader = Reader::open(name)?;
     let remote = reader
         .remote
-        .ok_or_else(|| io::Error::other("application writes require a configured workspace"))?;
+        .ok_or_else(|| io::Error::other("set --json requires a configured workspace"))?;
     let record = remote
         .snapshot(&reader.session, &operation)
         .map_err(io::Error::other)?;
@@ -272,7 +186,7 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     let home = Home::private()?;
     let request = crate::Request::FileView {
         id: SessionId(name.to_owned()),
-        guard: public::registration(&home, name)?,
+        guard: registration::registration(&home, name)?,
         checkout: crate::git_setup::discover(&std::env::current_dir()?)
             .map_err(io::Error::other)?,
         path: path.into(),
@@ -294,30 +208,24 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     }
 }
 
-pub(super) fn run(key: &str, name: &str) -> io::Result<()> {
-    readable_key(key).map_err(io::Error::other)?;
-    Reader::open(name)?.follow(
-        Selector::Status(key.to_owned()),
-        status_printer(key, &mut io::stdout().lock()),
-    )
-}
-
-pub(super) fn checks(commit: &str, name: &str, watch: bool) -> io::Result<()> {
-    checks::validate_commit(commit).map_err(io::Error::other)?;
-    let reader = Reader::open(name)?;
-    let remote = reader
-        .remote
-        .as_ref()
-        .ok_or_else(|| io::Error::other("checks require a configured workspace"))?;
-    let read = || remote.check_snapshot(&reader.session, commit);
-    let stdout = io::stdout();
-    if watch {
-        reader.follow(
-            Selector::Checks(commit.to_owned()),
-            checks_printer(&mut stdout.lock()),
-        )
-    } else {
-        emit_json(&read().map_err(io::Error::other)?, &mut stdout.lock())
+/// What `watch --json` prints for one wake: each changed key as it is now,
+/// then the wake's own words when it says more than that.
+pub(super) fn changed(
+    name: &str,
+    keys: &[String],
+    wake: Option<&String>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    if !keys.is_empty() {
+        let reader = Reader::open(name)?;
+        for key in keys {
+            let record = reader.status(key).map_err(io::Error::other)?;
+            emit(key, record.as_ref(), out)?;
+        }
+    }
+    match wake {
+        Some(text) => emit_json(&serde_json::json!({"wake": text.trim_end()}), out),
+        None => Ok(()),
     }
 }
 
@@ -330,7 +238,7 @@ mod tests {
     fn record(version: u64) -> Record {
         Record {
             key: "test/login".into(),
-            value: None,
+            value: Some("ready".into()),
             status: "ready".into(),
             commit: Some("a17c9e2".into()),
             detail: Some("not part of the view".into()),
@@ -352,123 +260,25 @@ mod tests {
     }
 
     #[test]
-    fn checks_ignore_unrelated_positions_but_report_retries_and_removals() {
-        let commit = "a".repeat(40);
-        let empty = |pos| checks::Snapshot::new(&commit, pos, vec![]).unwrap();
-        let passed = |pos, attempt| {
-            let check = checks::Check {
-                name: "test".into(),
-                publisher: "ci".into(),
-                key: "land/topic".into(),
-                status: checks::Status::Passed,
-                version: None,
-                attempt: Some(attempt),
-                link: None,
-            };
-            checks::Snapshot::new(&commit, pos, vec![check]).unwrap()
-        };
-        let mut bytes = vec![];
-        [
-            empty(1),
-            empty(3),
-            passed(2, 1),
-            passed(4, 1),
-            passed(5, 1),
-            passed(6, 2),
-            empty(7),
-        ]
-        .into_iter()
-        .map(Update::Checks)
-        .try_for_each(checks_printer(&mut bytes))
-        .unwrap();
-        let snapshots: Vec<checks::Snapshot> = std::str::from_utf8(&bytes)
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        assert_eq!(snapshots, [empty(1), passed(4, 1), passed(6, 2), empty(7)]);
-    }
-
-    #[test]
-    fn require_one_bounded_application_value() {
-        let put = |body: &[u8]| mutation("write", "app/demo", &["--if-version", "0"], body);
-        let value = json!({"a":[1, true, null]});
-        assert_eq!(
-            put(value.to_string().as_bytes()).unwrap(),
-            Operation::Put {
-                key: "app/demo".into(),
-                value,
-                if_version: Some(0)
-            }
-        );
-        for body in ["null", "", "true false", "{secret}"] {
-            assert!(put(body.as_bytes()).is_err());
-        }
-        assert!(put(&vec![b' '; MAX_APP_BYTES + 1]).is_err());
-        assert!(mutation("delete", "lease/key", &[], io::empty()).is_err());
-        assert!(mutation("delete", "app/demo", &["--if-version", "-1"], io::empty()).is_err());
-    }
-
-    #[test]
-    fn preserve_app_values_and_distinguish_tombstones_from_absence() {
-        let key = "app/demo";
+    fn a_cleared_key_prints_null_and_keeps_its_version() {
+        let key = "demo";
         let mut r = record(1);
-        r.status = "present".into();
         r.key = key.into();
         r.value = Some(json!({"text":"first\nsecond","nested":[null,false]}));
         let mut out = vec![];
         emit(key, None, &mut out).unwrap();
         emit(key, Some(&r), &mut out).unwrap();
-        r.value = None;
-        assert!(emit(key, Some(&r), &mut out).is_err());
         r.version = 2;
-        r.status = "deleted".into();
+        r.value = None;
         emit(key, Some(&r), &mut out).unwrap();
         let rows: Vec<serde_json::Value> = std::str::from_utf8(&out)
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0], json!({"key":key,"value":null,"version":0}));
         assert_eq!(rows[1]["value"]["text"], "first\nsecond");
         assert_eq!(rows[2]["version"], 2);
         assert!(rows[2]["value"].is_null());
-    }
-
-    #[test]
-    fn absence_then_latest_without_repeating_or_regressing_after_retry() {
-        let mut out = vec![];
-        [
-            None,
-            Some(record(1)),
-            Some(record(1)),
-            Some(record(4)),
-            Some(record(2)),
-        ]
-        .into_iter()
-        .map(|r| Update::Status(r.map(Box::new)))
-        .try_for_each(status_printer("test/login", &mut out))
-        .unwrap();
-        let snapshots: Vec<serde_json::Value> = std::str::from_utf8(&out)
-            .unwrap()
-            .lines()
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        let expected = |version| {
-            json!({
-                "key":"test/login", "version": version,
-                "value":{"status":"ready","commit":"a17c9e2"},
-                "source":{"kind":"webhook","id":"deploy","at":7}
-            })
-        };
-        assert_eq!(
-            snapshots,
-            [
-                json!({"key":"test/login", "version":0, "value":null}),
-                expected(1),
-                expected(4)
-            ]
-        );
     }
 }

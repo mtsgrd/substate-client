@@ -3,8 +3,8 @@ use std::io::BufReader;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixListener;
 
-// Exercise the switch boundary after verification. No signing bypass is
-// present in the CLI. The integration suite exercises its actual installer.
+// Exercise the switch boundary after verification. Release builds have no
+// signing bypass. The integration suite exercises its actual installer.
 pub(crate) struct Install {
     pub path: PathBuf,
     pub candidate: PathBuf,
@@ -128,4 +128,32 @@ fn incompatible_clients_and_unrelated_staged_files_are_never_activated() {
         fs::read(&install.candidate).unwrap()
     );
     assert_eq!(fs::read(&install.path).unwrap(), b"original");
+}
+
+#[test]
+fn the_installer_declares_a_valid_release_key() {
+    let line = INSTALLER.lines().find_map(|line| line.strip_prefix("key="));
+    spki(line.unwrap()).unwrap();
+}
+
+#[test]
+fn only_the_release_key_can_sign_the_checksums() {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let random = ring::rand::SystemRandom::new();
+    let pair = || {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+    };
+    let (release, other) = (pair(), pair());
+    let key = |pair: &Ed25519KeyPair| {
+        let der = [&SPKI[..], pair.public_key().as_ref()].concat();
+        spki(&STANDARD.encode(der)).unwrap()
+    };
+    let sums = b"0000  substate-client-1.0.0-linux-x86_64.tar.gz\n";
+    let signature = release.sign(sums);
+    signed(key(&release), sums, signature.as_ref()).unwrap();
+    assert!(signed(key(&other), sums, signature.as_ref()).is_err());
+    assert!(signed(key(&release), b"1111  substate", signature.as_ref()).is_err());
+    assert!(signed(key(&release), sums, &signature.as_ref()[1..]).is_err());
+    assert!(spki("AAAA").is_err());
 }

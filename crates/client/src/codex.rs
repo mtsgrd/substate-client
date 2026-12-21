@@ -1,13 +1,16 @@
+//! Inside Codex Desktop, `substate watch` queues a reminder in the thread
+//! after a turn, and `substate watch --now` delivers what it announced.
 //! A Desktop notification is a reminder to read, never the delivery itself.
-//! Keep the pending flag across turns. Ordinary reads must not unlock it.
+//! Keep the pending flag across turns. Plain reads of advice must not unlock it.
 mod turn;
-use crate::{Action, Request, exchange, fixture_mode, runtime::Home};
+use crate::{Action, Request, exchange, fixture_mode, identity, runtime::Home};
 use crate::{
     Reply,
     listener::{Replies, status},
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::{env, fs, io};
 use substate_protocol::{SessionId, delivery::WakeQueue, diagnostics::Event};
@@ -37,6 +40,7 @@ fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result
         fixture: fixture_mode()?,
         guard: Some(registration),
         action,
+        json: false,
     })
 }
 
@@ -47,7 +51,7 @@ enum QueueFailure {
 
 fn enqueue(thread: &str, session: &str) -> Result<(), QueueFailure> {
     let message = format!(
-        "Substate update for {session}. Use the registered worktree and Substate home. Run substate codex receive --session {session}, act on current advice, and rearm substate codex watch --session {session} in the background even when idle or the read is empty. Never restart an explicitly retired session."
+        "Substate update for {session}. Use the registered worktree and Substate home. Run substate watch --now --session {session}, act on current advice, and rearm substate watch --session {session} in the background even when idle or the read is empty. Never restart an explicitly retired session."
     );
     let output = Command::new("codex")
         .args(["queue", "--thread", thread, "--message", &message])
@@ -69,99 +73,137 @@ fn enqueue(thread: &str, session: &str) -> Result<(), QueueFailure> {
     }
 }
 
-pub fn run(home: &Home, action: &str, session: &str) -> io::Result<()> {
-    let thread =
-        env::var("CODEX_THREAD_ID").map_err(|_| io::Error::other("run inside Codex Desktop"))?;
-    if !valid(&thread) || !valid(session) {
-        return Err(io::Error::other(
-            "expected simple thread and session identifiers",
-        ));
+// The Desktop bridge needs a Codex CLI on PATH and this thread's local turn
+// events. Without either, a plain watch still exits on advice.
+fn usable(thread: &str) -> bool {
+    env::var_os("PATH")
+        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join("codex").is_file()))
+        && turn::rollout(thread).is_ok()
+}
+
+/// Handle `watch` and `watch --now` inside Codex Desktop. False leaves the
+/// command to the ordinary listener.
+pub fn intercept(args: &[&str]) -> io::Result<bool> {
+    let (now, session) = match args {
+        ["watch"] => (false, None),
+        ["watch", "--now"] => (true, None),
+        ["watch", "--session", name] => (false, Some(*name)),
+        ["watch", "--now", "--session", name] => (true, Some(*name)),
+        _ => return Ok(false),
+    };
+    let Ok(thread) = env::var("CODEX_THREAD_ID") else {
+        return Ok(false);
+    };
+    let session = match session {
+        Some(name) => name.to_owned(),
+        None => identity::default_session()?.0,
+    };
+    let home = Home::private()?;
+    if now {
+        return if valid(&thread) {
+            receive(&home, &thread, &session)
+        } else {
+            Ok(false)
+        };
     }
+    if !valid(&thread) || !valid(&session) || !usable(&thread) {
+        writeln!(
+            io::stderr(),
+            "Codex reminders are unavailable here. This watch exits on advice: rearm it after each wake."
+        )?;
+        return Ok(false);
+    }
+    watch(&home, &thread, &session)?;
+    Ok(true)
+}
+
+// Serialize publication and consumption, including a read that races the
+// return of "codex queue". Never hold this lock while awaiting work.
+fn load(home: &Home, thread: &str, session: &str) -> io::Result<(fs::File, PathBuf, Pending)> {
     let key = format!("codex-{thread}");
-    // Serialize publication and consumption, including a receive that races
-    // the return of "codex queue". Never hold this lock while awaiting work.
     let state = home.lock_file(&format!("{key}.state.lock"))?;
     state.lock()?;
     let file = home.path().join(&key);
-    let mut pending = match fs::read(&file) {
+    let pending = match fs::read(&file) {
         Ok(bytes) => {
             let (owner, q): (String, Pending) = serde_json::from_slice(&bytes)?;
             if owner != session {
-                return Err(io::Error::other(
-                    "receive or dismiss the other session's wake first",
-                ));
+                return Err(io::Error::other(format!(
+                    "read the other session's wake first: substate watch --now --session {owner}"
+                )));
             }
             q
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Pending::default(),
         Err(e) => return Err(e),
     };
-    match action {
-        "watch" => {
-            let Some(initial) = status(home, session)? else {
-                return Ok(());
-            };
-            if pending.queue.pending()
-                && pending.registration.as_ref() == Some(&initial.registration)
-            {
-                // One reminder already covers whatever is unread now.
-                let _ = crate::reminder(session, 0, Event::Coalesced);
-                return Ok(());
-            }
-            if pending.queue.pending() {
-                fs::remove_file(&file)?;
-                pending = Pending::default();
-            }
-            // Only a watcher can create a pending reminder. While we are
-            // the sole watcher, a stale receive or dismiss can safely see none.
-            let watcher = home.lock_file(&format!("{key}.lock"))?;
-            match watcher.try_lock() {
-                Ok(()) => (),
-                Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-                Err(e) => return Err(e.into()),
-            }
-            state.unlock()?;
-            let Some(pos) = wait_and_queue(
-                home,
-                session,
-                &thread,
-                &initial.registration,
-                &state,
-                &mut pending.queue,
-            )?
-            else {
-                return Ok(());
-            };
-            pending.registration = Some(initial.registration);
-            let temp = file.with_extension("tmp");
-            fs::write(&temp, serde_json::to_vec(&(session, pending))?)?;
-            fs::rename(temp, file)?;
-            let _ = crate::reminder(session, pos, Event::Queued);
-            Ok(())
-        }
-        "receive" | "dismiss" => {
-            if pending.queue.receive().is_some() {
-                let event = if action == "receive" {
-                    if let Some(registration) = pending.registration
-                        && let Some(stream) = home.client(false)?
-                    {
-                        exchange(
-                            stream,
-                            guarded(session, registration, Action::Read)?,
-                            io::stdout().lock(),
-                        )?;
-                    }
-                    Event::Consumed
-                } else {
-                    Event::Dismissed
-                };
-                fs::remove_file(file)?;
-                let _ = crate::reminder(session, 0, event);
-            }
-            Ok(())
-        }
-        _ => Err(io::Error::other("expected watch, receive or dismiss")),
+    Ok((state, file, pending))
+}
+
+// Deliver what a queued reminder announced and clear it. With none queued,
+// the ordinary read prints any waiting advice instead.
+fn receive(home: &Home, thread: &str, session: &str) -> io::Result<bool> {
+    if !valid(session) {
+        return Ok(false);
     }
+    let (_state, file, mut pending) = load(home, thread, session)?;
+    if pending.queue.receive().is_none() {
+        return Ok(false);
+    }
+    if let Some(registration) = pending.registration
+        && let Some(stream) = home.client(false)?
+    {
+        exchange(
+            stream,
+            guarded(session, registration, Action::Read)?,
+            io::stdout().lock(),
+        )?;
+    }
+    fs::remove_file(file)?;
+    let _ = crate::reminder(session, 0, Event::Consumed);
+    Ok(true)
+}
+
+fn watch(home: &Home, thread: &str, session: &str) -> io::Result<()> {
+    let (state, file, mut pending) = load(home, thread, session)?;
+    let Some(initial) = status(home, session)? else {
+        return Ok(());
+    };
+    if pending.queue.pending() && pending.registration.as_ref() == Some(&initial.registration) {
+        // One reminder already covers whatever is unread now.
+        let _ = crate::reminder(session, 0, Event::Coalesced);
+        return Ok(());
+    }
+    if pending.queue.pending() {
+        fs::remove_file(&file)?;
+        pending = Pending::default();
+    }
+    // Only a watcher can create a pending reminder. While we are
+    // the sole watcher, a stale read can safely see none.
+    let watcher = home.lock_file(&format!("codex-{thread}.lock"))?;
+    match watcher.try_lock() {
+        Ok(()) => (),
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    state.unlock()?;
+    let Some(pos) = wait_and_queue(
+        home,
+        session,
+        thread,
+        &initial.registration,
+        &state,
+        &mut pending.queue,
+    )?
+    else {
+        return Ok(());
+    };
+    pending.registration = Some(initial.registration);
+    let temp = file.with_extension("tmp");
+    fs::write(&temp, serde_json::to_vec(&(session, pending))?)?;
+    fs::rename(temp, file)?;
+    let _ = crate::reminder(session, pos, Event::Queued);
+    Ok(())
 }
 
 // Keep the single watcher armed across direct reads and explicit rejections.
@@ -197,7 +239,6 @@ fn wait_and_queue(
             match reply {
                 Reply::Done => return Ok(None),
                 Reply::Error(message) => return Err(io::Error::other(message)),
-                Reply::CheckActivity => continue,
                 Reply::Advice(None) => {
                     pending = None;
                     continue;
@@ -231,13 +272,13 @@ fn wait_and_queue(
             let _ = crate::reminder(session, pos, Event::QueueFailed);
             if matches!(failure, QueueFailure::Unknown) {
                 return Err(io::Error::other(format!(
-                    "Could not confirm the Codex reminder. Run substate read --session {session} and rearm substate codex watch --session {session} in the open thread."
+                    "Could not confirm the Codex reminder. Run substate watch --now --session {session} and rearm substate watch --session {session} in the open thread."
                 )));
             }
             rejected_turn = Some(turn);
             let _ = writeln!(
                 io::stderr(),
-                "Codex thread unloaded. Waiting for the next completed turn. To check now, run substate read --session {session}."
+                "Codex thread unloaded. Waiting for the next completed turn. To check now, run substate watch --now --session {session}."
             );
         }
     }

@@ -6,7 +6,7 @@ use substate_client::output::hints::STATUS;
 fn event_guidance_is_local_and_single_pass() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
-    let dir = roles::config_dir(a.path(), "hints", true).unwrap();
+    let dir = files::config_dir(a.path(), "hints", true).unwrap();
     let path = dir.join("status.yaml");
     fs::write(
         &path,
@@ -24,17 +24,17 @@ fn event_guidance_is_local_and_single_pass() {
     fs::remove_file(&path).unwrap();
     symlink("/dev/null", &path).unwrap();
     assert!(files::current(a.path(), Hint::Event(STATUS)).is_err());
-    assert!(Hint::parse("role/../outside").is_err());
+    assert!(Hint::parse("role/fixer").is_err());
 }
 
 #[test]
 fn save_preserves_trigger_and_refuses_a_stale_draft() {
     let root = tempfile::tempdir().unwrap();
-    let hint = Hint::Role("triage");
-    let original = "name: triage\ninstructions: | # guidance\n  Inspect\n# keep\nwhen: {source: alerts, key: 'issue/**'}\n";
+    let hint = Hint::Event(STATUS);
+    let original = "event: status\ninstructions: | # guidance\n  Inspect\n# keep\n";
     files::save(root.path(), hint, None, original).unwrap();
-    let yaml = files::revised(hint, original, "Check {{source}}").unwrap();
-    assert_eq!(yaml, original.replace("Inspect", "Check {{source}}"));
+    let yaml = files::revised(hint, original, "Check {{key}}").unwrap();
+    assert_eq!(yaml, original.replace("Inspect", "Check {{key}}"));
     files::save(root.path(), hint, Some(original), &yaml).unwrap();
     assert!(files::save(root.path(), hint, Some(original), original).is_err());
     assert!(files::save(root.path(), hint, None, original).is_err());

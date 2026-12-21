@@ -121,16 +121,20 @@ fn publish(root: &Path, name: &str, version: &str) -> io::Result<()> {
     let plan = input()?;
     let revision = scan::head(root).ok_or_else(|| io::Error::other("cannot read HEAD"))?;
     review::validate(&plan, &revision, &sources::scan(root, &revision)?)?;
-    let operation = Operation::Put {
+    let operation = Operation::Set {
         key: PROPOSAL_KEY.into(),
         value: serde_json::to_value(&plan)?,
+        commit: None,
+        detail: None,
+        link: None,
+        paths: Vec::new(),
         if_version: Some(if_version),
     };
     operation.validate().map_err(io::Error::other)?;
     if scan::head(root).as_ref() != Some(&revision) {
         return Err(io::Error::other("HEAD changed. Run discovery again"));
     }
-    watch::write_application(PROPOSAL_KEY, operation, name)
+    watch::write(PROPOSAL_KEY, operation, name)
 }
 
 fn render(

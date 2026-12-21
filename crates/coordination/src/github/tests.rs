@@ -2,7 +2,7 @@ use super::*;
 use Status::*;
 use substate_protocol::{Lines, ReportId, github::GitContext};
 
-const HEALTH: &str = "branch/trunk/health";
+const HEALTH: &str = "substate/health/trunk";
 
 fn session(name: &str) -> SessionId {
     SessionId(name.into())
@@ -73,15 +73,9 @@ fn check(branch: &str, head: &str, name: &str, status: Status, updated_at: u64) 
 }
 
 fn record(state: &mut State, key: &str) -> Record {
-    let records = state
-        .operate(
-            &session("reader"),
-            Operation::State {
-                key: Some(key.into()),
-            },
-            999,
-        )
-        .unwrap();
+    let records = state.operate(Operation::State {
+        key: Some(key.into()),
+    });
     assert_eq!(records.len(), 1);
     records.into_iter().next().unwrap()
 }
@@ -153,7 +147,7 @@ fn landing_wakes_only_comparable_shared_lines_and_skips_own_push() {
         ]
     );
     assert!(state.apply(&change, 8, &active).is_empty());
-    assert_eq!(record(&mut state, "branch/trunk/head").position, 7);
+    assert_eq!(record(&mut state, "substate/heads/trunk").position, 7);
     assert_eq!(record(&mut state, HEALTH).status, Unknown);
     assert_eq!(record(&mut state, "push/new").status, Pending);
 }
@@ -195,7 +189,7 @@ fn only_the_unique_current_feature_head_gets_checks() {
             .is_empty()
     );
     assert_eq!(record(&mut state, "push/x").status, Failed);
-    assert!(state.records(Some("branch/feature/head")).is_empty());
+    assert!(state.records(Some("substate/heads/feature")).is_empty());
 }
 
 #[test]
@@ -290,51 +284,20 @@ fn failure_uses_changes_since_green_and_recovery_only_notifies_informed_sessions
 }
 
 #[test]
-fn ambiguous_failure_has_no_responsible_session_but_can_have_a_volunteer() {
+fn an_ambiguous_failure_tells_the_session_that_changed_and_reads_red_until_fixed() {
     let mut state = State::default();
-    let first = session("a");
-    let second = session("b");
     let active = Active::from([
-        (first.clone(), work("trunk", "bad", &["changed"])),
-        (second.clone(), work("trunk", "bad", &[])),
+        (session("a"), work("trunk", "bad", &["changed"])),
+        (session("b"), work("trunk", "bad", &[])),
     ]);
-    let take = || Operation::Take { key: HEALTH.into() };
-    let release = || Operation::Release { key: HEALTH.into() };
     state.apply(&push("trunk", "base", "bad", &["changed"]), 1, &active);
-    assert!(state.operate(&first, take(), 2).is_err());
     let red = state.apply(&check("trunk", "bad", "test", Failed, 1), 3, &active);
     assert_eq!(summary(&red), [("a", Kind::Red, false)]);
-    let taken = state.operate(&first, take(), 4).unwrap();
-    assert_eq!(taken[0].status, Red);
-    assert_eq!(taken[0].holder.as_ref(), Some(&first));
-    assert_eq!(taken[0].position, 4);
     let mut state = restore(&state);
-    assert_eq!(state.operate(&first, take(), 5).unwrap(), taken);
-    assert!(state.operate(&second, take(), 6).is_err());
-    assert!(state.operate(&second, release(), 7).is_err());
+    assert_eq!(record(&mut state, HEALTH).status, Red);
     assert_eq!(state.current(vec![red[0].1.clone()]), [red[0].1.clone()]);
-    assert!(
-        state
-            .operate(
-                &first,
-                Operation::Take {
-                    key: "push/bad".into()
-                },
-                8
-            )
-            .is_err()
-    );
-    let released = state.operate(&first, release(), 9).unwrap();
-    assert_eq!(released[0].holder, None);
-    assert_eq!(released[0].status, Red);
-    state.operate(&second, take(), 10).unwrap();
-    state.retire(&second);
-    assert_eq!(record(&mut state, HEALTH).holder, None);
-    state.operate(&first, take(), 11).unwrap();
     state.apply(&check("trunk", "bad", "test", Passed, 2), 12, &active);
-    let fixed = record(&mut state, HEALTH);
-    assert_eq!(fixed.holder, None);
-    assert_eq!(fixed.status, Green);
+    assert_eq!(record(&mut state, HEALTH).status, Green);
 }
 
 #[test]
@@ -378,6 +341,26 @@ fn returning_to_an_old_head_requires_fresh_checks() {
 }
 
 #[test]
+fn a_head_stuck_on_another_branch_commit_moves_on_the_next_push() {
+    let mut state = State::default();
+    let active = Active::new();
+    let head = |state: &mut State| record(state, "substate/heads/trunk").head;
+    // Trunk's head was stored from a commit it never had; GitHub's push
+    // of `a` was missed, so the chain from the stored head is broken.
+    state.apply(&push("trunk", "base", "topic", &[]), 1, &active);
+    state.apply(&push("trunk", "a", "b", &[]), 2, &active);
+    assert_eq!(head(&mut state), "b");
+    let mut state = restore(&state);
+    state.apply(&push("trunk", "b", "c", &[]), 3, &active);
+    assert_eq!(head(&mut state), "c");
+    // Late deliveries of what the branch moved past cannot rewind it.
+    for (late, position) in [("topic", 4), ("a", 5), ("b", 6)] {
+        state.apply(&push("trunk", "base", late, &[]), position, &active);
+        assert_eq!(head(&mut state), "c");
+    }
+}
+
+#[test]
 fn deleting_a_ref_invalidates_current_advice_until_it_is_recreated() {
     let mut state = State::default();
     let active = Active::from([(session("a"), work("trunk", "bad", &[]))]);
@@ -388,10 +371,10 @@ fn deleting_a_ref_invalidates_current_advice_until_it_is_recreated() {
     state.apply(&push("trunk", "bad", &zero, &[]), 3, &active);
     assert!(state.apply(&initial, 4, &active).is_empty());
     assert!(state.current(vec![failure[0].1.clone()]).is_empty());
-    assert!(state.records(Some("branch/trunk/head")).is_empty());
+    assert!(state.records(Some("substate/heads/trunk")).is_empty());
     assert_eq!(record(&mut state, "push/bad").status, Failed);
     state.apply(&push("trunk", &zero, "new", &[]), 5, &active);
-    assert_eq!(record(&mut state, "branch/trunk/head").head, "new");
+    assert_eq!(record(&mut state, "substate/heads/trunk").head, "new");
 }
 
 #[test]
@@ -421,7 +404,7 @@ fn dashboard_orders_default_pushes_by_ref_transition_even_after_late_checks() {
     // The unqualified CLI key still reflects conflicting results across refs.
     assert_eq!(record(&mut state, "push/a").status, Unknown);
     let pinned = state.default_branch_records();
-    assert_eq!(pinned[0], record(&mut state, "branch/trunk/head"));
+    assert_eq!(pinned[0], record(&mut state, "substate/heads/trunk"));
     assert_eq!(pinned[1], record(&mut state, HEALTH));
     assert_eq!(pinned[1].status, Red);
 }

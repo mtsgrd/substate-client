@@ -1,7 +1,7 @@
 //! Check timestamps order updates to one named check, never two pushes.
 //! Only a verified ref transition can advance the branch head.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::Status;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -9,6 +9,10 @@ pub(super) struct Branch {
     pub head: Option<String>,
     pub position: u64,
     pub pushes: BTreeMap<String, Push>,
+    // Commits this branch is known to have moved past: earlier heads and
+    // every push's predecessor. A late delivery cannot bring one back.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    superseded: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -49,13 +53,25 @@ impl Branch {
             Some(current) => current == before,
             None => self.position == 0 || zero(before),
         };
-        if !follows || head == before || position <= self.position {
+        // Ingress accepts a push only while GitHub still reports its head as
+        // the branch tip, so a missed or ignored delivery breaks the chain
+        // without the newer push being stale. Take it unless its head is one
+        // the branch already moved past, or the stored head never recovers.
+        let recovers = self.head.as_deref() != Some(head) && !self.superseded.contains(head);
+        if !(follows || recovers) || head == before || position <= self.position {
             return false;
         }
         // Preserve the last known ref transition when advancing a legacy head.
-        if let Some(previous) = self.head.as_ref().and_then(|sha| self.pushes.get_mut(sha)) {
-            previous.push_position.get_or_insert(self.position);
+        if let Some(previous) = self.head.take() {
+            if let Some(push) = self.pushes.get_mut(&previous) {
+                push.push_position.get_or_insert(self.position);
+            }
+            self.superseded.insert(previous);
         }
+        if !zero(before) {
+            self.superseded.insert(before.into());
+        }
+        self.superseded.remove(head);
         self.position = position;
         if zero(head) {
             self.head = None;

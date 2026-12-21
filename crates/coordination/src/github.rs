@@ -7,7 +7,7 @@ use checks::Branch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::{Change, Fact, Kind, Notice, Operation, Record, Status};
-use substate_protocol::{SessionId, WorkingSet};
+use substate_protocol::{SessionId, WorkingSet, keys::BUILT_IN};
 
 type Active = BTreeMap<SessionId, WorkingSet>;
 type Deliveries = Vec<(SessionId, Notice)>;
@@ -18,7 +18,6 @@ pub struct State {
     branches: BTreeMap<String, Branch>,
     since_green: BTreeSet<String>,
     informed: BTreeSet<SessionId>,
-    holder: Option<SessionId>,
     health_position: u64,
     #[serde(default)]
     health_transition: u64,
@@ -99,9 +98,6 @@ impl State {
                 &self.since_green,
                 &mut self.informed,
             ));
-            if target.default && push.health() == Status::Green {
-                self.holder = None;
-            }
         }
         deliveries
     }
@@ -109,7 +105,6 @@ impl State {
     fn reset_health(&mut self) {
         self.since_green.clear();
         self.informed.clear();
-        self.holder = None;
     }
 
     fn health(&self) -> Status {
@@ -120,51 +115,16 @@ impl State {
     }
 
     fn health_key(&self) -> String {
-        format!("branch/{}/health", self.default_branch)
+        format!("{BUILT_IN}/{HEALTH}/{}", branch_words(&self.default_branch))
     }
 
-    /// Taking the fix is voluntary. Only the holder may release it, and
-    /// neither action updates the result of a check or echoes to the caller.
-    pub fn operate(
-        &mut self,
-        session: &SessionId,
-        operation: Operation,
-        position: u64,
-    ) -> Result<Vec<Record>, &'static str> {
-        let take = matches!(operation, Operation::Take { .. });
-        let key = match operation {
-            Operation::State { key } => return Ok(self.records(key.as_deref())),
-            Operation::Take { key } | Operation::Release { key } => key,
-        };
-        if key != self.health_key() {
-            return Err("only default branch health supports a fix owner");
-        }
-        if take {
-            if self.health() != Status::Red {
-                return Err("no failing default branch to fix");
-            }
-            if let Some(holder) = &self.holder {
-                if holder != session {
-                    return Err("fix already taken");
-                }
-                return Ok(self.records(Some(&key)));
-            }
-            self.holder = Some(session.clone());
-        } else {
-            if self.holder.as_ref() != Some(session) {
-                return Err("only the fix owner can release it");
-            }
-            self.holder = None;
-        }
-        self.health_position = position;
-        Ok(self.records(Some(&key)))
+    pub fn operate(&self, operation: Operation) -> Vec<Record> {
+        let Operation::State { key } = operation;
+        self.records(key.as_deref())
     }
 
     pub fn retire(&mut self, session: &SessionId) {
         self.informed.remove(session);
-        if self.holder.as_ref() == Some(session) {
-            self.holder = None;
-        }
     }
 
     /// Taking ownership or repeating a failed check does not start a new incident.
@@ -203,6 +163,72 @@ impl State {
             .flat_map(|(_, push)| push.results())
     }
 
+    /// What the built-in check keys hold: each check on the default branch's
+    /// head as a word, for that commit. Empty once access is revoked.
+    pub fn check_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
+        let Some((_, head)) = self.default_head() else {
+            return BTreeMap::new();
+        };
+        self.default_checks()
+            .map(|(name, status, _)| {
+                let word = match status {
+                    Status::Failed | Status::Red => "failed",
+                    Status::Passed | Status::Green => "passed",
+                    Status::Pending => "pending",
+                    Status::Unknown => "unknown",
+                };
+                let built_in = substate_protocol::keys::BuiltIn {
+                    value: word.into(),
+                    commit: Some(head.into()),
+                };
+                (check_word(name), built_in)
+            })
+            .collect()
+    }
+
+    /// Each branch's head commit, as built-in keys. A name too long for a
+    /// key, or one that folds onto an earlier branch's, is left out.
+    pub fn head_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
+        let mut keys = BTreeMap::new();
+        for (name, sha, ..) in self.heads() {
+            let word = branch_words(name);
+            if word.len() <= 160 {
+                keys.entry(word)
+                    .or_insert_with(|| substate_protocol::keys::BuiltIn {
+                        value: sha.into(),
+                        commit: Some(sha.into()),
+                    });
+            }
+        }
+        keys
+    }
+
+    /// Each branch's health, as built-in keys: red, green, pending or
+    /// unknown, for its current head. Named as its head key is.
+    pub fn health_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
+        let mut keys = BTreeMap::new();
+        for (name, branch) in &self.branches {
+            let Some((head, push)) = branch.current() else {
+                continue;
+            };
+            let word = branch_words(name);
+            let health = match push.health() {
+                Status::Red | Status::Failed => "red",
+                Status::Green | Status::Passed => "green",
+                Status::Pending => "pending",
+                Status::Unknown => "unknown",
+            };
+            if word.len() <= 160 {
+                keys.entry(word)
+                    .or_insert_with(|| substate_protocol::keys::BuiltIn {
+                        value: health.into(),
+                        commit: Some(head.into()),
+                    });
+            }
+        }
+        keys
+    }
+
     /// The verified default branch only. A check alone never creates a head.
     pub fn default_branch_records(&self) -> Vec<Record> {
         let Some((branch, head)) = self.default_head() else {
@@ -210,17 +236,15 @@ impl State {
         };
         vec![
             Record {
-                key: format!("branch/{}/head", self.default_branch),
+                key: format!("{BUILT_IN}/{HEADS}/{}", branch_words(&self.default_branch)),
                 head: head.into(),
                 status: Status::Unknown,
-                holder: None,
                 position: branch.position,
             },
             Record {
                 key: self.health_key(),
                 head: head.into(),
                 status: self.health(),
-                holder: self.holder.clone(),
                 position: self.health_position,
             },
         ]
@@ -320,10 +344,56 @@ fn push_record(head: &str, position: u64, status: Status) -> Record {
         key: format!("push/{head}"),
         head: head.into(),
         status,
-        holder: None,
         position,
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// The family of built-in keys for the default branch's checks.
+pub const CHECKS: &str = "checks";
+/// The family of built-in keys for each branch's head commit.
+pub const HEADS: &str = "heads";
+/// The family of built-in keys for the default branch's health.
+pub const HEALTH: &str = "health";
+
+/// A branch name as key words: each part between slashes as a check's name
+/// is made one. `Topic/Login Fix` is `topic/login-fix`.
+fn branch_words(name: &str) -> String {
+    name.split('/')
+        .map(check_word)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// A check's name as one key word: lower case, with a hyphen for each run
+/// of anything else. `Build (linux)` is `build-linux`.
+fn check_word(name: &str) -> String {
+    let mut word = String::new();
+    for c in name.chars().map(|c| c.to_ascii_lowercase()) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_' {
+            word.push(c);
+        } else if !word.is_empty() && !word.ends_with('-') {
+            word.push('-');
+        }
+    }
+    let word = word.trim_end_matches('-');
+    if word.is_empty() {
+        "check".into()
+    } else {
+        word.chars().take(100).collect()
+    }
+}
+
+#[test]
+fn a_check_name_becomes_one_key_word() {
+    for (name, word) in [
+        ("Build (linux)", "build-linux"),
+        ("unit", "unit"),
+        ("CI / e2e_tests v1.2", "ci-e2e_tests-v1.2"),
+        ("--", "check"),
+    ] {
+        assert_eq!(check_word(name), word);
+    }
+}

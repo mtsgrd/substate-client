@@ -7,7 +7,6 @@ if (token) sessionStorage.setItem('editor',token);
 history.replaceState(null, '', '/');
 const drafts = new Map();
 let items, item, doc, tab = 0, pending = 0, generation = 0, timer;
-const role = () => item.id.startsWith('role/');
 const esc = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 const changed = () => doc && doc.text !== doc.draft;
 
@@ -28,7 +27,7 @@ function notice(message, error = false) {
 }
 function menu() {
   $('menu').replaceChildren();
-  for (const [prefix, label] of [['role/', 'Roles'], ['event/', 'Events']]) {
+  for (const [prefix, label] of [['event/', 'Events']]) {
     const title = document.createElement('div');
     title.className = 'eyebrow';
     title.textContent = label;
@@ -37,11 +36,10 @@ function menu() {
       const button = document.createElement('button');
       const cached = drafts.get(entry.id);
       if (entry === item) button.className = 'on';
-      const symbols = { reviewer:0,fixer:1,'smoke-tester':2,'ci-failed':3,overlap:4,landed:5,report:6 };
+      const symbols = { 'ci-failed':3,overlap:4,landed:5,report:6 };
       button.innerHTML = icon(symbols[entry.id.split('/')[1]] ?? 7);
       button.append(document.createTextNode(entry.label));
       if (cached?.text !== cached?.draft) button.insertAdjacentHTML('beforeend','<span class="badge draft">Draft</span>');
-      else if (entry.template) button.insertAdjacentHTML('beforeend','<span class="badge demo">New</span>');
       button.onclick = () => select(entry);
       $('menu').append(button);
     }
@@ -68,11 +66,10 @@ async function select(entry) {
     $('main').hidden = $('preview').hidden = false;
     $('example').innerHTML = '<option>Example 1</option><option>Example 2</option>';
     $('example').onchange = preview;
-    $('syslabel').textContent = role() ? 'Assignment controls' : 'Delivery details';
-    $('system').textContent = role() ?
-      'The client supplies the assignment token, revision and expiry separately. Renew before reporting. Complete or release the claim when finished.' :
+    $('syslabel').textContent = 'Delivery details';
+    $('system').textContent =
       'Routing and wake facts are supplied by Substate. If the full line exceeds 240 characters, the client uses the built-in guidance.';
-    $('tag').textContent = role() ? 'Role' : 'Event';
+    $('tag').textContent = 'Event';
     $('subject').textContent = item.label;
     $('facts').textContent = doc.trigger;
     show(0);
@@ -122,7 +119,7 @@ function show(next) {
     $('save').onclick = review;
   } else if (tab === 1) {
     panel.innerHTML = '<h3 class="field">Repository file</h3><pre id="yaml" class="diff"></pre>' +
-      '<small>Change instructions here or edit the YAML in your checkout. To change the trigger, edit the role file and rejoin.</small>';
+      '<small>Change instructions here or edit the YAML in your checkout.</small>';
   } else {
     panel.innerHTML = '<p class="note">Loading Git history…</p>';
     versions(generation);
@@ -157,7 +154,7 @@ async function preview() {
   const dirty = changed();
   const custom = doc.original !== null && doc.default !== doc.text;
   $('kind').className = 'badge ' + (dirty ? 'draft' : custom ? 'custom' : '');
-  $('kind').textContent = dirty ? 'Draft' : item.template ? 'Template' : custom ? 'Customized' : 'Default';
+  $('kind').textContent = dirty ? 'Draft' : custom ? 'Customized' : 'Default';
   $('live').textContent = dirty ? 'Draft' : 'Sample';
   menu();
   if (!tab) {
@@ -172,7 +169,7 @@ async function preview() {
     if (tab === 1) $('yaml').textContent = dirty ? result.yaml : doc.yaml;
     if (!tab) {
       $('error').textContent = '';
-      $('save').disabled = !dirty && !item.template;
+      $('save').disabled = !dirty;
     }
   } catch(e) {
     if (current !== pending) return;
@@ -186,7 +183,7 @@ function review() {
   const modal = $('modal');
   modal.innerHTML = '<h2>Review instructions</h2><p><code>' + esc(doc.path) +
     '</code></p><p class="muted">Save to this checkout only. Instructions already delivered are unchanged.</p>' +
-    '<h3 class="field">Current</h3><pre class="old">' + esc(item.template ? 'No file yet' : doc.text) +
+    '<h3 class="field">Current</h3><pre class="old">' + esc(doc.text) +
     '</pre><h3>Proposed</h3><pre>' + esc(doc.draft) + '</pre><p id="failure" class="wrong"></p>' +
     '<div class="action"><button id="cancel">Keep editing</button><button class="primary" id="apply">Save to worktree</button></div>';
   $('cancel').onclick = () => modal.close();
@@ -195,7 +192,6 @@ function review() {
     modal.oncancel = e => e.preventDefault();
     try {
       const updated = await request('save',edit());
-      item.template = false;
       drafts.set(item.id,updated);
       modal.close();
       await select(item);

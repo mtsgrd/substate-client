@@ -9,7 +9,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 use substate_client::{
-    behavior::Link,
     fixture::{FakeService, Scenario},
     output,
     remote::{PAIRING_DENIED, Remote, UsageListener},
@@ -17,7 +16,7 @@ use substate_client::{
 use substate_protocol::{
     Batch, Service, SessionId,
     diagnostics::{Event, Mode},
-    keys::{self, Operation},
+    keys::Operation,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,13 +41,11 @@ struct Subscription {
     id: SessionId,
     action: Action,
     offered: Option<Batch>,
-    queued: bool,
-    lease: Option<Link>,
-    checking: bool,
     first: bool,
     invalidated: bool,
     subscribed: bool,
     announced: Option<u64>,
+    json: bool,
 }
 
 impl Peer {
@@ -96,7 +93,7 @@ impl Subscription {
     fn closed(&self, live: &Live, stream: &UnixStream) {
         if let Some(error) = live.rejection(&self.id) {
             let _ = send(stream, &Reply::Error(error.into()));
-        } else if matches!(self.action, Action::End | Action::Peek | Action::Codex) {
+        } else if matches!(self.action, Action::End | Action::Codex) {
             let _ = send(stream, &Reply::Done);
         }
     }
@@ -104,16 +101,16 @@ impl Subscription {
     // Some completes this poll and says whether to keep the peer connected.
     fn defer(&mut self, binding: &crate::live::Binding, stream: &UnixStream) -> Option<bool> {
         if binding.ending() && self.action != Action::End {
-            if matches!(self.action, Action::Peek | Action::Codex) {
+            if self.action == Action::Codex {
                 let _ = send(stream, &Reply::Done);
             }
             return Some(false);
         }
-        if self.offered.is_some() || self.checking {
+        if self.offered.is_some() {
             return Some(true);
         }
         if binding.offline() {
-            if self.action.blocks() {
+            if self.action.waits() {
                 return Some(true);
             }
             let _ = send(stream, &Reply::Error("service unavailable".into()));
@@ -158,23 +155,11 @@ impl<S: Service> Daemon<'_, S> {
         } else {
             None
         };
-        let checks = peers.iter().filter_map(|peer| {
-            let sub = peer.subscription.as_ref()?;
-            if !sub.action.blocks() || sub.checking || sub.offered.is_some() {
-                return None;
-            }
-            let binding = self.state.sessions.get(&sub.id)?.binding.as_ref()?;
-            if !binding.ready() || binding.offline() || binding.ending() {
-                return None;
-            }
-            binding.renew_at()
-        });
         peers
             .iter()
             .filter_map(|peer| peer.deadline)
             .chain(refresh)
             .chain(retry)
-            .chain(checks)
             .chain(exit.map(|timeout| now + timeout))
             .min()
     }
@@ -185,26 +170,6 @@ impl<S: Service> Daemon<'_, S> {
         {
             if sub.action.waits() {
                 s.waiting = false;
-            }
-            if let Action::Keys(Operation::Take {
-                key, wait: true, ..
-            }) = &sub.action
-            {
-                s.taking.remove(key);
-                // The CLI exited before it received a grant. Do not leave a
-                // ghost in the queue, even if it just reached the front.
-                if sub.queued
-                    && let Some(b) = &mut s.binding
-                    && !b.ending()
-                {
-                    if let Some(link) = sub.lease {
-                        self.trace
-                            .linked(Event::LeaseCancelled, now, Some(&sub.id), link);
-                    }
-                    let _ = self
-                        .service
-                        .keys(&b.actor, Operation::Release { key: key.clone() });
-                }
             }
             if let Some(batch) = &sub.offered {
                 s.printing = false;
@@ -246,10 +211,6 @@ impl<S: Service> Daemon<'_, S> {
         for key in &batch.keys {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
-            if key.kind == keys::Kind::Lost {
-                self.trace
-                    .event(Event::LeaseLost, now, Some(&sub.id), key.position);
-            }
         }
         for notice in &batch.notices {
             if !notice.wake {
@@ -319,14 +280,7 @@ impl<S: Service> Daemon<'_, S> {
             }
             session.waiting = true;
         }
-        if let Action::Keys(Operation::Take {
-            key, wait: true, ..
-        }) = &action
-            && !session.taking.insert(key.clone())
-        {
-            return Err("session is already waiting for this lease");
-        }
-        if action.blocks() {
+        if action.waits() {
             peer.deadline = None;
         }
         session.seen = Some(now);
@@ -344,13 +298,11 @@ impl<S: Service> Daemon<'_, S> {
                 id,
                 action,
                 offered: None,
-                queued: false,
-                lease: None,
-                checking: false,
                 first: true,
                 invalidated: true,
                 subscribed: false,
                 announced: None,
+                json: false,
             });
             return Ok(None);
         }
@@ -384,7 +336,7 @@ impl<S: Service> Daemon<'_, S> {
             .state
             .sessions
             .values()
-            .map(|s| usize::from(s.waiting) + s.taking.len())
+            .map(|s| usize::from(s.waiting))
             .sum();
         Reply::Text(format!(
             "running pid={} active={active} waits={waits} step={}\n",
@@ -466,32 +418,6 @@ impl<S: Service> Daemon<'_, S> {
         Ok(())
     }
 
-    fn subscription_command(
-        &mut self,
-        sub: &mut Subscription,
-        deadline: &mut Option<Duration>,
-        request: Request,
-        now: Duration,
-    ) -> Result<Option<Reply>, &'static str> {
-        if sub.checking && matches!(request, Request::Active) {
-            let session = self
-                .state
-                .sessions
-                .get_mut(&sub.id)
-                .ok_or("session ended")?;
-            let binding = session
-                .binding
-                .as_mut()
-                .filter(|b| !b.ending())
-                .ok_or("session ended")?;
-            binding.renew(&mut self.service, now, &session.taking);
-            sub.checking = false;
-            *deadline = None;
-            return Ok(None);
-        }
-        self.acknowledge(sub, request, now)
-    }
-
     fn observe(
         &self,
         peer: &mut Peer,
@@ -500,7 +426,7 @@ impl<S: Service> Daemon<'_, S> {
         checkout: (PathBuf, substate_protocol::RepositoryId),
         graph: bool,
     ) -> Result<Option<Reply>, &'static str> {
-        if crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard {
+        if crate::live::Binding::worktree_session(&self.state, &id, &checkout)? != guard {
             return Err("session changed");
         }
         peer.stream
@@ -525,7 +451,7 @@ impl<S: Service> Daemon<'_, S> {
         now: Duration,
     ) -> Result<Option<Reply>, &'static str> {
         if let Some(sub) = &mut peer.subscription {
-            return self.subscription_command(sub, &mut peer.deadline, request, now);
+            return self.acknowledge(sub, request, now);
         }
         match request {
             Request::Observe {
@@ -543,14 +469,14 @@ impl<S: Service> Daemon<'_, S> {
                 key,
             } => {
                 if self.path.is_some()
-                    || crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard
+                    || crate::live::Binding::worktree_session(&self.state, &id, &checkout)? != guard
                 {
                     return Err("expected the original local registration");
                 }
                 return self.local_status(&id, key, now).map(Some);
             }
-            Request::PublicRegistration { id, checkout } => {
-                let session = crate::live::Binding::public_session(&self.state, &id, &checkout)?;
+            Request::Registration { id, checkout } => {
+                let session = crate::live::Binding::worktree_session(&self.state, &id, &checkout)?;
                 return Ok(Some(Reply::Text(session.0)));
             }
             Request::FileView {
@@ -559,7 +485,7 @@ impl<S: Service> Daemon<'_, S> {
                 guard,
                 path,
             } => {
-                if crate::live::Binding::public_session(&self.state, &id, &checkout)? != guard {
+                if crate::live::Binding::worktree_session(&self.state, &id, &checkout)? != guard {
                     return Err("session changed");
                 }
                 let view = self.live.file_view(&self.state, &id, &path, now)?;
@@ -576,6 +502,7 @@ impl<S: Service> Daemon<'_, S> {
                 id,
                 dir,
                 fixture,
+                json,
             } => {
                 if let Some(expected) = guard
                     && !self
@@ -584,7 +511,11 @@ impl<S: Service> Daemon<'_, S> {
                 {
                     return Ok(Some(Reply::Done));
                 }
-                return self.session(peer, action, id, dir, fixture, now);
+                let reply = self.session(peer, action, id, dir, fixture, now);
+                if let Some(subscription) = &mut peer.subscription {
+                    subscription.json = json;
+                }
+                return reply;
             }
             Request::Reminder {
                 id,
@@ -609,7 +540,7 @@ impl<S: Service> Daemon<'_, S> {
                     String::from_utf8(bytes).expect("JSON Lines"),
                 )));
             }
-            Request::Active | Request::Printed | Request::Stop => return Err("unexpected command"),
+            Request::Printed | Request::Stop => return Err("unexpected command"),
         }
         Ok(Some(Reply::Done))
     }
@@ -654,18 +585,9 @@ impl<S: Service> Daemon<'_, S> {
         if let Some(binding) = &mut session.binding
             && binding.ready()
         {
-            if std::mem::take(&mut sub.first) {
-                binding.renew(&mut self.service, now, &session.taking);
-            } else if binding.renew_at().is_some_and(|at| at <= now) {
-                // A socket alone does not prove that the CLI is still running.
-                // Ask its process for fresh evidence before extending a term.
-                sub.checking = true;
-                peer.deadline = Some(now + REQUEST_TIMEOUT);
-                return Ok(send(&peer.stream, &Reply::CheckActivity).is_ok());
-            }
-            // Lease evidence has its own deadline. It is not a reason to
-            // reread advice or queue state. Retain a racing invalidation
-            // while another client completes its print handshake.
+            sub.first = false;
+            // Retain a racing invalidation while another client completes
+            // its print handshake.
             if !sub.invalidated || (session.printing && sub.action.waits()) {
                 return Ok(true);
             }
@@ -680,30 +602,15 @@ impl<S: Service> Daemon<'_, S> {
         }
         // Keep explicit keys until this waiter exits. A new registration
         // after server expiry needs its subscription installed again.
-        if !sub.subscribed && matches!(sub.action, Action::Repository(_) | Action::Keys(_)) {
-            let result = shared::execute(&mut self.service, &actor, session.binding.as_mut(), sub);
-            if let Action::Keys(Operation::Take { .. }) = &sub.action {
-                let event = match result {
-                    Ok(None) if sub.lease.is_some() => None,
-                    Ok(None) => Some(Event::LeaseQueued),
-                    Ok(Some(_)) => Some(Event::LeaseGranted),
-                    Err(_) => Some(Event::LeaseRefused),
-                };
-                if let Some(event) = event {
-                    let link = *sub.lease.get_or_insert_with(|| self.trace.link(0));
-                    self.trace.linked(event, now, Some(&sub.id), link);
-                }
-            }
+        if !sub.subscribed && matches!(sub.action, Action::Keys(_)) {
+            let result = shared::execute(&mut self.service, &actor, sub);
             match result {
-                Ok(None) if sub.queued => return Ok(true),
                 Ok(None) => sub.subscribed = true,
                 Ok(Some(text)) => {
-                    if send(&peer.stream, &Reply::Text(text)).is_ok() {
-                        sub.queued = false;
-                    }
+                    let _ = send(&peer.stream, &Reply::Text(text));
                     return Ok(false);
                 }
-                Err("service unavailable") if sub.queued || sub.action.waits() => {
+                Err("service unavailable") if sub.action.waits() => {
                     sub.invalidated = true;
                     if let Some(b) = &mut session.binding {
                         b.connection(false, now, &mut self.trace, &sub.id);
@@ -711,8 +618,7 @@ impl<S: Service> Daemon<'_, S> {
                     return Ok(true);
                 }
                 Err(message) => {
-                    let error = shared::error(&sub.action, message);
-                    let _ = send(&peer.stream, &Reply::Error(error));
+                    let _ = send(&peer.stream, &Reply::Error(message.into()));
                     return Ok(false);
                 }
             }
@@ -749,7 +655,7 @@ impl<S: Service> Daemon<'_, S> {
         }
         let batch = match result {
             Ok(batch) => batch,
-            Err(_) if sub.action.blocks() => {
+            Err(_) if sub.action.waits() => {
                 sub.invalidated = true;
                 return Ok(true);
             }
@@ -760,7 +666,7 @@ impl<S: Service> Daemon<'_, S> {
         };
         let replay = session.unconfirmed;
         let lookup = |event, values: output::hints::Values<'_>| {
-            if matches!(sub.action, Action::Peek | Action::Codex) {
+            if sub.action == Action::Codex {
                 return None;
             }
             crate::hints::event_text(&session.binding.as_ref()?.root, event, values)
@@ -782,10 +688,6 @@ impl<S: Service> Daemon<'_, S> {
             sub.announced = Some(batch.position);
             return Ok(send(&peer.stream, &Reply::Advice(sub.announced)).is_ok());
         }
-        if sub.action == Action::Peek {
-            let _ = send(&peer.stream, &Reply::Text(format!("{}\n", batch.position)));
-            return Ok(false);
-        }
         session.unconfirmed = true;
         session.printing = true;
         self.save()?;
@@ -799,8 +701,27 @@ impl<S: Service> Daemon<'_, S> {
             Some(id),
             batch.position,
         );
+        let reply = if sub.json {
+            let named = |n: &&substate_protocol::keys::Notice| {
+                n.kind == substate_protocol::keys::Kind::Changed
+                    && substate_protocol::keys::named_key(&n.key).is_ok()
+            };
+            let keys: Vec<_> = batch
+                .keys
+                .iter()
+                .filter(named)
+                .map(|n| n.key.clone())
+                .collect();
+            let other = keys.len() < batch.keys.len()
+                || !(batch.routes.is_empty()
+                    && batch.notices.is_empty()
+                    && batch.signals.is_empty());
+            Reply::Changed { keys, other, text }
+        } else {
+            Reply::Wake(text)
+        };
         sub.offered = Some(batch);
-        let sent = send(&peer.stream, &Reply::Wake(text)).is_ok();
+        let sent = send(&peer.stream, &reply).is_ok();
         peer.deadline = Some(now + REQUEST_TIMEOUT);
         Ok(sent)
     }

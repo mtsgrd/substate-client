@@ -127,13 +127,14 @@ fn reply(output: &mut std::process::ChildStdout, id: u64) -> io::Result<Value> {
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-fn rollout(thread: &str) -> io::Result<PathBuf> {
+pub(super) fn rollout(thread: &str) -> io::Result<PathBuf> {
     let root = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::home_dir().map(|h| h.join(".codex")))
         .ok_or_else(|| io::Error::other("missing Codex home"))?;
-    find(&root.join("sessions"), 3, &format!("-{thread}.jsonl"))?
-        .ok_or_else(|| io::Error::other("no local Codex turn events available; use substate read"))
+    find(&root.join("sessions"), 3, &format!("-{thread}.jsonl"))?.ok_or_else(|| {
+        io::Error::other("no local Codex turn events available; use substate watch --now")
+    })
 }
 
 fn find(dir: &Path, depth: usize, suffix: &str) -> io::Result<Option<PathBuf>> {

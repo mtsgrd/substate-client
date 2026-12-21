@@ -82,6 +82,7 @@ pub enum Event {
     OwnCommitted,
     OwnDirty,
     OwnUnresolved,
+    // Reservations are gone. These five stay so that older records read.
     LeaseQueued,
     LeaseGranted,
     LeaseRefused,
@@ -133,6 +134,7 @@ fixed!(
         /// A report gave one recipient something to act on.
         Decision,
         SessionExpired,
+        // Reservations are gone. These five stay so that older totals read.
         LeaseGranted,
         LeaseReleased,
         LeaseExpired,

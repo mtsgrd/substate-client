@@ -1,6 +1,6 @@
 //! Typed GitHub facts. Only the authenticated service ingress constructs Change.
 //! A working tree's GitContext is evidence, never authority.
-use crate::{Lines, SessionId};
+use crate::Lines;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -57,8 +57,6 @@ pub enum Change {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     State { key: Option<String> },
-    Take { key: String },
-    Release { key: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +64,6 @@ pub struct Record {
     pub key: String,
     pub head: String,
     pub status: Status,
-    pub holder: Option<SessionId>,
     pub position: u64,
 }
 

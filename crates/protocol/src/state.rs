@@ -135,6 +135,9 @@ impl Write {
                 Err("delete carries data")
             };
         }
+        if self.value.is_null() {
+            return Err("use delete instead of null");
+        }
         keys::validate_value(&self.value)?;
         if let Some(kind) = &self.kind {
             keys::validate_key(kind)?;

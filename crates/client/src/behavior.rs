@@ -320,6 +320,7 @@ mod tests {
             advice,
             path: PATH.into(),
             lines: Some(lines(2, 5)),
+            leader: None,
         }
     }
 

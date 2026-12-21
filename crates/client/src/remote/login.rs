@@ -33,6 +33,7 @@ fn fresh(home: &Path) -> Result<(), &'static str> {
             && name != "startup.lock"
             && name != super::analytics::INSTALL
             && name != super::analytics::KEPT_ACCOUNT
+            && name != super::TRACKING
         {
             return Err(HOME);
         }

@@ -1,6 +1,6 @@
 use crate::live::Binding;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,8 +22,6 @@ pub struct Session {
     #[serde(skip)]
     pub waiting: bool,
     #[serde(skip)]
-    pub taking: BTreeSet<String>,
-    #[serde(skip)]
     pub printing: bool,
     #[serde(skip)]
     pub expected: Option<u64>,
@@ -31,7 +29,7 @@ pub struct Session {
 
 impl Session {
     pub fn blocked(&self) -> bool {
-        self.waiting || !self.taking.is_empty()
+        self.waiting
     }
 
     pub fn away_at(&self) -> Option<Duration> {

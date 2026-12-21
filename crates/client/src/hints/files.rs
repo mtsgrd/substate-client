@@ -1,17 +1,16 @@
-use super::{Hint, roles};
+use super::Hint;
 use crate::discovery::git_bounded;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-pub(super) fn current(root: &Path, hint: Hint<'_>) -> io::Result<Option<String>> {
+pub(super) fn current(root: &Path, hint: Hint) -> io::Result<Option<String>> {
     let (kind, name) = hint.location();
-    let raw = roles::config_dir(root, kind, false)
-        .and_then(|dir| roles::read(&dir.join(format!("{name}.yaml"))));
+    let raw = config_dir(root, kind, false).and_then(|dir| read(&dir.join(format!("{name}.yaml"))));
     match raw {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -19,7 +18,7 @@ pub(super) fn current(root: &Path, hint: Hint<'_>) -> io::Result<Option<String>>
     }
 }
 
-pub(super) fn history(root: &Path, hint: Hint<'_>) -> io::Result<Value> {
+pub(super) fn history(root: &Path, hint: Hint) -> io::Result<Value> {
     let path = hint.path();
     let log = git_bounded(
         root,
@@ -55,7 +54,7 @@ pub(super) fn history(root: &Path, hint: Hint<'_>) -> io::Result<Value> {
 
 /// Replace only the instruction scalar. Reparse and compare the selector
 /// before offering the result. Unusual flow mappings stay read-only.
-pub(super) fn revised(hint: Hint<'_>, raw: &str, text: &str) -> io::Result<String> {
+pub(super) fn revised(hint: Hint, raw: &str, text: &str) -> io::Result<String> {
     let error = || io::Error::other("Use a top-level instructions field in block YAML");
     let start = raw
         .match_indices("instructions:")
@@ -97,22 +96,12 @@ pub(super) fn revised(hint: Hint<'_>, raw: &str, text: &str) -> io::Result<Strin
     if changed["text"].as_str().map(str::trim) != Some(text.trim()) {
         return Err(error());
     }
-    if let Hint::Role(name) = hint
-        && roles::parse(name, raw)?.when != roles::parse(name, &yaml)?.when
-    {
-        return Err(error());
-    }
     Ok(yaml)
 }
 
-pub(super) fn save(
-    root: &Path,
-    hint: Hint<'_>,
-    expected: Option<&str>,
-    yaml: &str,
-) -> io::Result<()> {
+pub(super) fn save(root: &Path, hint: Hint, expected: Option<&str>, yaml: &str) -> io::Result<()> {
     let (kind, name) = hint.location();
-    let dir = roles::config_dir(root, kind, true)?;
+    let dir = config_dir(root, kind, true)?;
     let path = dir.join(format!("{name}.yaml"));
     let tmp = dir.join(format!(
         ".hint-{}",
@@ -138,4 +127,42 @@ pub(super) fn save(
     })();
     let _ = fs::remove_file(tmp);
     result
+}
+
+pub(super) fn config_dir(root: &Path, kind: &str, create: bool) -> io::Result<PathBuf> {
+    let mut dir = root.to_owned();
+    for part in [".substate", kind] {
+        dir.push(part);
+        if create
+            && let Err(e) = fs::create_dir(&dir)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        if !dir.symlink_metadata()?.is_dir() {
+            return Err(io::Error::other("expected real .substate directories"));
+        }
+    }
+    Ok(dir)
+}
+
+pub(super) fn read(path: &Path) -> io::Result<String> {
+    if !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular file"));
+    }
+    let mut text = String::new();
+    fs::File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )?)
+    .take(16385)
+    .read_to_string(&mut text)?;
+    if text.len() > 16384 {
+        return Err(io::Error::other("file exceeds 16 KiB"));
+    }
+    Ok(text)
 }

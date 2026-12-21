@@ -40,12 +40,8 @@ impl Service for Local {
     }
 
     fn keys(&mut self, actor: &Registration, op: Operation) -> Result<Vec<Record>, &'static str> {
-        // A queued Take rechecks its place with State. Reading it must
-        // never schedule another pass over the same queue.
-        let write = !matches!(
-            op,
-            Operation::State { .. } | Operation::Get { .. } | Operation::Subscribe { .. }
-        );
+        // A read never schedules another pass.
+        let write = !matches!(op, Operation::State { .. } | Operation::Subscribe { .. });
         let setting = matches!(op, Operation::Set { .. });
         let result = self.memory.keys(actor, op)?;
         self.status_changed |= setting;

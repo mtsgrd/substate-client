@@ -5,7 +5,6 @@ pub mod groups;
 pub mod keys;
 pub mod memory;
 mod order;
-pub mod public;
 mod ranges;
 pub mod routing;
 mod tally;
@@ -23,6 +22,8 @@ pub use tally::Tally;
 #[derive(Default)]
 pub struct Coordinator {
     sessions: BTreeMap<SessionId, Files>,
+    // Names the leader in yield advice. Sessions that report none stay unnamed.
+    names: BTreeMap<SessionId, String>,
     generated: BTreeSet<String>,
     tally: Tally,
 }
@@ -112,6 +113,12 @@ impl Coordinator {
         position: u64,
         mut work: WorkingSet,
     ) -> Vec<(SessionId, Signal)> {
+        match work.session_name.as_deref() {
+            Some(name) => self
+                .names
+                .insert(session.clone(), keys::sessions::word(name)),
+            None => self.names.remove(session),
+        };
         let base: Arc<str> = work.base.into();
         let previous = self.sessions.get(session);
         let mut next = Files::new();
@@ -182,7 +189,8 @@ impl Coordinator {
             // ages of this session's ranges even if it reported first.
             let mut decisions = self.decisions(session, path, None, Some(file));
             if let Some(entries) = decisions.remove(session) {
-                signals.extend(on_path(path, 0, &ReportId("current".into()), entries));
+                let report = ReportId("current".into());
+                signals.extend(on_path(path, 0, &report, entries, &self.names));
             }
         }
         signals
@@ -228,12 +236,14 @@ impl Coordinator {
 
             self.tally.meet(self.sessions.values(), path, old, new);
             for (to, decisions) in self.decisions(session, path, old, new) {
-                for signal in on_path(path, position, &report, decisions) {
+                for signal in on_path(path, position, &report, decisions, &self.names) {
                     events.push((to.clone(), signal));
                 }
             }
         }
-        if !next.is_empty() {
+        if next.is_empty() {
+            self.names.remove(session);
+        } else {
             self.sessions.insert(session.clone(), next);
         }
         self.tally.decide(&events);
@@ -248,22 +258,27 @@ struct Change<'a> {
     peers: Vec<(&'a SessionId, &'a File)>,
 }
 
-type Entries = Vec<(Advice, Option<Lines>)>;
-type Decisions<'a> = BTreeMap<&'a SessionId, Entries>;
+// The leader is set on yields only.
+type Entries<'a> = Vec<(Advice, Option<Lines>, Option<&'a SessionId>)>;
+type Decisions<'a> = BTreeMap<&'a SessionId, Entries<'a>>;
 
 fn on_path(
     path: &str,
     position: u64,
     report: &ReportId,
-    entries: Entries,
+    entries: Entries<'_>,
+    names: &BTreeMap<SessionId, String>,
 ) -> impl Iterator<Item = Signal> {
-    entries.into_iter().map(move |(advice, lines)| Signal {
-        position,
-        report: report.clone(),
-        advice,
-        path: path.into(),
-        lines,
-    })
+    entries
+        .into_iter()
+        .map(move |(advice, lines, leader)| Signal {
+            position,
+            report: report.clone(),
+            advice,
+            path: path.into(),
+            lines,
+            leader: leader.and_then(|id| names.get(id)).cloned(),
+        })
 }
 
 impl<'a> Change<'a> {
@@ -317,8 +332,8 @@ impl<'a> Change<'a> {
                     warned.insert(to);
                 }
                 let entries = decisions.entry(to).or_default();
-                if !entries.contains(&(advice, None)) {
-                    entries.push((advice, None));
+                if !entries.contains(&(advice, None, None)) {
+                    entries.push((advice, None, None));
                 }
             }
         }

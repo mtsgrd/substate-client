@@ -1,4 +1,6 @@
 //! Exercise the real updater without contacting a release service.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -7,6 +9,8 @@ use std::process::{Command, Output};
 struct Install {
     root: tempfile::TempDir,
     cli: PathBuf,
+    // Test builds accept SUBSTATE_RELEASE_KEY in place of the release key.
+    key: Ed25519KeyPair,
 }
 
 fn executable(path: &Path, script: &str) {
@@ -32,19 +36,37 @@ set -eu
 while [ "$1" != --output ]; do shift; done
 case "$3" in
   */latest/download/VERSION) cp "$HOME/version" "$2" ;;
-  */download/v*/*.tar.gz.sha256) cp "$HOME/checksum" "$2" ;;
+  */download/v*/SHA256SUMS) cp "$HOME/sums" "$2" ;;
+  */download/v*/SHA256SUMS.sig) cp "$HOME/sums.sig" "$2" ;;
   */download/v*/*.tar.gz) cp "$HOME/release" "$2" ;;
   *) exit 2 ;;
 esac
 "#,
         );
-        Self { root, cli }
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        Self { root, cli, key }
+    }
+
+    // Publish checksums as the release would, signed by the test key.
+    fn publish(&self, sums: &[u8]) {
+        let root = self.root.path();
+        fs::write(root.join("sums"), sums).unwrap();
+        fs::write(root.join("sums.sig"), self.key.sign(sums)).unwrap();
     }
 
     fn command(&self, args: &[&str]) -> Command {
         let path = self.root.path();
         let mut cmd = Command::new(&self.cli);
+        let spki = [
+            &[
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ][..],
+            self.key.public_key().as_ref(),
+        ]
+        .concat();
         cmd.env_clear()
+            .env("SUBSTATE_RELEASE_KEY", STANDARD.encode(spki))
             .env("HOME", path)
             .env("SUBSTATE_HOME", path.join("fixture"))
             .env("SUBSTATE_FIXTURE", "login")
@@ -87,11 +109,25 @@ fn failed_verification_never_replaces_the_installation() {
     let install = Install::new();
     let version = install.version();
     let root = install.root.path();
-    fs::write(root.join("checksum"), "incorrect").unwrap();
+    let platform = if cfg!(target_os = "macos") {
+        "darwin-arm64"
+    } else {
+        "linux-x86_64"
+    };
+    let sums = format!(
+        "{}  substate-client-999.0.0-{platform}.tar.gz\n",
+        "0".repeat(64)
+    );
+    install.publish(sums.as_bytes());
     fs::write(root.join("release"), "damaged").unwrap();
     let result = install.update("999.0.0");
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("checksum mismatch"));
+    // Checksums that the release key did not sign are never used.
+    fs::write(root.join("sums"), sums.replace('0', "1")).unwrap();
+    let result = install.update("999.0.0");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("signature mismatch"));
     assert!(!install.update("999.0.0\n.invalid").status.success());
     assert_eq!(install.version(), version);
     assert!(!install.cli.with_extension("previous").exists());
@@ -110,9 +146,10 @@ fn a_package_manager_symlink_is_left_to_its_owner() {
     assert!(install.cli.is_symlink());
 }
 
-// This is intentionally unsigned. The macOS installer must reject it.
-// Linux exercises the full checksum, switch and rollback path offline.
-fn unsigned_release(install: &Install) {
+// Its checksums are signed, but the executable has no Apple code signature.
+// The macOS installer must reject it. Linux exercises the full signature,
+// checksum, switch and rollback path offline.
+fn uncodesigned_release(install: &Install) {
     let root = install.root.path();
     let bin = root.join("substate/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -148,7 +185,7 @@ fn unsigned_release(install: &Install) {
     };
     let out = checksum.current_dir(root).arg(&archive).output().unwrap();
     assert!(out.status.success());
-    fs::write(root.join("checksum"), out.stdout).unwrap();
+    install.publish(&out.stdout);
     fs::rename(root.join(archive), root.join("release")).unwrap();
 }
 
@@ -156,7 +193,7 @@ fn unsigned_release(install: &Install) {
 fn the_platform_verifier_controls_activation() {
     let install = Install::new();
     let original = install.version();
-    unsigned_release(&install);
+    uncodesigned_release(&install);
     let response = install.update("999.0.0");
     let backup = install.cli.with_extension("previous");
     if cfg!(target_os = "macos") {

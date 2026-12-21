@@ -97,14 +97,6 @@ impl Registration {
 }
 
 impl Reader {
-    pub(super) fn follow(
-        &self,
-        selector: Selector,
-        print: impl FnMut(Update) -> io::Result<()>,
-    ) -> io::Result<()> {
-        self.follow_checked(selector, || Ok(()), print)
-    }
-
     pub(crate) fn follow_checked(
         &self,
         selector: Selector,

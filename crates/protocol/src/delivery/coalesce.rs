@@ -101,6 +101,7 @@ mod tests {
                 start: start.try_into().unwrap(),
                 end: end.try_into().unwrap(),
             }),
+            leader: None,
         }
     }
 

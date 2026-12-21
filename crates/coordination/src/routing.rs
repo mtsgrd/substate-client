@@ -3,27 +3,8 @@
 use std::collections::BTreeMap;
 use substate_protocol::{
     SessionId, WorkingSet,
-    routing::{Decision, Report, Rule},
+    routing::{Decision, Report},
 };
-
-pub fn matches(rule: &Rule, source: &str, key: &str) -> bool {
-    if rule.source != source {
-        return false;
-    }
-    let mut segments = key.split('/');
-    for pattern in rule.pattern.split('/') {
-        let Some(segment) = segments.next() else {
-            return false;
-        };
-        match pattern {
-            "**" => return true,
-            "*" => (),
-            _ if pattern != segment => return false,
-            _ => (),
-        }
-    }
-    segments.next().is_none()
-}
 
 /// A branch shared by two worktrees cannot identify a single owner.
 /// An explicit wait still works on either of those sessions.
@@ -49,31 +30,12 @@ pub fn owner<'a>(
     (candidates.next().is_none() && work.git.as_ref()?.head == commit).then_some(id)
 }
 
-pub fn decide(
-    report: &Report,
-    work: &WorkingSet,
-    rules: &[Rule],
-    repeated: bool,
-    owns: bool,
-) -> Decision {
+pub fn decide(report: &Report, work: &WorkingSet, repeated: bool, owns: bool) -> Decision {
     if report.signal.is_none() {
         return Decision::Silent;
     }
-    let mut asked = false;
-    for rule in rules
-        .iter()
-        .filter(|rule| matches(rule, &report.source, &report.key))
-    {
-        if rule.mute {
-            return Decision::Muted;
-        }
-        asked = true;
-    }
     if repeated {
         return Decision::Repeat;
-    }
-    if asked {
-        return Decision::Asked;
     }
     if owns {
         return Decision::Yours;
@@ -90,33 +52,22 @@ pub fn decide(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use substate_protocol::routing::Operation;
+    use substate_protocol::roles::Selector;
 
     #[test]
-    fn patterns_are_bounded_by_source_and_segments() {
-        let mut rule = Rule {
-            source: "s1".into(),
-            pattern: "alert/*/19/**".into(),
-            mute: false,
+    fn role_keys_are_bounded_by_segments() {
+        let mut when = Selector {
+            key: "alert/*/19/**".into(),
+            equals: None,
         };
-        let valid = |rule: &Rule| {
-            Operation::Set {
-                rule: rule.clone(),
-                enabled: true,
-            }
-            .validate()
-            .is_ok()
-        };
-        assert!(valid(&rule));
-        assert!(matches(&rule, "s1", "alert/sentry/19/42"));
-        assert!(matches(&rule, "s1", "alert/custom/19/a/b"));
-        assert!(!matches(&rule, "s2", "alert/custom/19/a"));
-        assert!(!matches(&rule, "s1", "alert/custom/190/a"));
-        assert!(!matches(&rule, "s1", "alert/custom/19"));
+        assert!(when.validate().is_ok());
+        assert!(when.matches("alert/sentry/19/42"));
+        assert!(when.matches("alert/custom/19/a/b"));
+        assert!(!when.matches("alert/custom/190/a"));
+        assert!(!when.matches("alert/custom/19"));
         for bad in ["**", "x/**/z", "x/*z", "/abc", "x//", "x/"] {
-            rule.pattern = bad.into();
-            assert!(!valid(&rule));
+            when.key = bad.into();
+            assert!(when.validate().is_err());
         }
     }
 }

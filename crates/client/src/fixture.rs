@@ -114,6 +114,7 @@ impl Service for FakeService<'_> {
                     advice,
                     path,
                     lines,
+                    leader: None,
                 });
             }
             self.accepted += 1;

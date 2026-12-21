@@ -1,26 +1,8 @@
-use substate_client::output::{records, wake};
+use substate_client::output::wake;
 use substate_protocol::{
     Advice, Batch, Lines, ReportId, SessionId, Signal,
-    github::{Kind, Notice, Record, Status},
+    github::{Kind, Notice},
 };
-
-#[test]
-fn repository_state_bounds_untrusted_data_and_keeps_holder_ids_private() {
-    let record = Record {
-        key: format!("push/\n\x1b\u{202e}{}", "🥝".repeat(300)),
-        head: "a".repeat(80),
-        status: Status::Red,
-        holder: Some(SessionId("private-id".into())),
-        position: 99,
-    };
-    let text = records(&vec![record; 9], &SessionId("caller".into()));
-    assert_eq!(text.lines().count(), 8);
-    assert!(text.lines().all(|l| l.chars().count() <= 240));
-    assert!(text.starts_with("push/���"));
-    assert!(text.contains("Another session owns the fix"));
-    assert!(!text.contains("private-id"));
-    assert!(text.contains("2 more. Use substate state KEY"));
-}
 
 fn lines(start: u32, end: u32) -> Option<Lines> {
     Some(Lines {
@@ -48,6 +30,7 @@ fn signal(advice: Advice) -> Signal {
         advice,
         path: "src/lib.rs".into(),
         lines: lines(3, 5),
+        leader: None,
     }
 }
 
@@ -113,7 +96,7 @@ fn notes_never_wake_and_follow_both_kinds_of_actionable_advice() {
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 6);
     assert!(lines[0].contains("failed for abcdef1 on main"));
-    assert!(lines[1].contains("substate take branch/main/health --session NAME"));
+    assert!(lines[1].contains("fixer role"));
     assert!(lines[2].contains("Continue"));
     assert!(lines[3].contains("passed"));
     assert!(lines[4].contains("green again"));
@@ -164,7 +147,7 @@ fn hostile_data_and_replay_stay_within_the_wake_budget() {
         text.lines()
             .last()
             .unwrap()
-            .starts_with("3 more. Use substate state")
+            .starts_with("3 more. Use substate keys")
     );
     assert_eq!(shown.position, 50);
     assert_eq!(shown.signals.len(), 5);
@@ -197,7 +180,7 @@ fn reported_status_values_never_inherit_github_advice() {
         link: None,
         paths: vec![],
     };
-    let show = |r: &Key| state(std::slice::from_ref(r), &[], &actor);
+    let show = |r: &Key| state(std::slice::from_ref(r), &actor, true);
     assert_eq!(
         show(&record),
         "deploy/site  red  version=1  source=webhook/ci  at=100\n"
@@ -214,178 +197,6 @@ fn reported_status_values_never_inherit_github_advice() {
     let text = show(&record);
     assert_eq!(text.lines().count(), 2);
     assert!(!text.contains(['\x1b', '\u{202e}']));
-}
-
-#[test]
-fn lease_state_hides_identities_and_sanitises_metadata() {
-    use substate_protocol::keys::{Record as Key, Source, Writer};
-    let private = SessionId("opaque-private-session".into());
-    let mine = SessionId("local-id".into());
-    let key = Key {
-        value: None,
-        key: "lease/build".into(),
-        resource_created: true,
-        status: "held".into(),
-        commit: None,
-        holders: vec![private.clone()],
-        queue: vec![private.clone(), mine.clone()],
-        slots: 1,
-        term: 42,
-        version: 21,
-        position: 23,
-        source: Source {
-            kind: Writer::Session,
-            id: private.0.clone(),
-            at: 100,
-        },
-        detail: Some("ready\n\x1b".into()),
-        link: Some("https://example.test".into()),
-        paths: vec!["x\ny".into()],
-    };
-    let state = substate_client::output::state(&[key], &[], &mine);
-    for expected in [
-        "version=21",
-        "source=session",
-        "holders=1/1",
-        "queued=2",
-        "term=42s",
-        "#2 in line",
-        "ready��",
-        "x�y",
-    ] {
-        assert!(state.contains(expected), "{state}");
-    }
-    assert!(!state.contains(&private.0) && !state.contains(&mine.0));
-}
-
-#[test]
-fn lease_wakes_retain_key_changes_and_other_advice() {
-    use substate_protocol::keys::{Kind, Notice};
-    let event = |kind| Notice {
-        kind,
-        key: "lease/build".into(),
-        status: "ready".into(),
-        position: 99,
-    };
-    let batch = Batch {
-        routes: vec![],
-        position: 100,
-        keys: vec![
-            event(Kind::Lost),
-            event(Kind::Granted),
-            event(Kind::Changed),
-        ],
-        notices: vec![notice(substate_protocol::github::Kind::Green, false)],
-        signals: vec![signal(Advice::Yield)],
-    };
-    let (text, visible) = wake(batch, false).unwrap();
-    assert!(text.contains("lost lease/build") && text.contains("hold lease/build"));
-    assert!(text.contains("ready") && text.contains("precedence"));
-    assert!(text.lines().last().unwrap().contains("green again"));
-    assert_eq!(visible.keys.len(), 3);
-    assert_eq!(visible.position, 100);
-}
-
-#[test]
-fn public_preview_shows_all_eligible_paths_before_the_consent_ticket() {
-    use substate_protocol::public::{PRECEDENCE_SECONDS, State, View};
-
-    let mut view = View {
-        state: State::Preview,
-        fork: Some("example/fork".into()),
-        upstream: Some("public/upstream".into()),
-        identity: Some("contributor".into()),
-        expires_in: 47,
-        ticket: Some("test-ticket".into()),
-        ..View::default()
-    };
-    for n in 0..10 {
-        view.files.insert(format!("src/{n}.rs"), None);
-    }
-    let long_path = format!("{}tail.rs", "path/".repeat(101));
-    view.files.insert(long_path.clone(), None);
-    view.files.insert(
-        "src/lib.rs".into(),
-        Some(vec![lines(4, 5).unwrap(), lines(8, 9).unwrap()]),
-    );
-    let mut out = vec![];
-    substate_client::output::public::describe(&mut out, &view).unwrap();
-    let preview = String::from_utf8(out).unwrap();
-    assert!(preview.starts_with(
-        "public preview expires_in=47s\nfork=example/fork upstream=public/upstream\n"
-    ));
-    assert!(preview.contains("unpublished work"));
-    assert!(preview.contains(&format!("{PRECEDENCE_SECONDS}s with a cooldown")));
-    assert!(preview.contains("another contributor"));
-    assert!(preview.contains("--identify label=\"contributor\""));
-    assert_eq!(preview.matches("path only").count(), 11);
-    assert!(preview.contains(&long_path));
-    assert!(preview.contains("path=\"src/lib.rs\"  lines 4–5  lines 8–9"));
-    assert!(preview.ends_with("\nticket=test-ticket\n"));
-}
-
-#[test]
-fn workspace_groups_preserve_queue_order_and_identify_uncertain_slots() {
-    use substate_protocol::groups::{Group, Job, State};
-    let jobs = [
-        State::Waiting,
-        State::Uncertain,
-        State::Running,
-        State::Waiting,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, state)| Job {
-        id: format!("{index:032x}"),
-        state,
-    })
-    .collect();
-    let group = Group {
-        name: "org/123/build".into(),
-        limit: 2,
-        detail: Some("Mac\nbuilders\x1b".into()),
-        jobs,
-    };
-    let text = substate_client::output::groups(&[group]);
-    assert!(text.contains("org/123/build  limit=2  running=1  waiting=2  uncertain=1"));
-    assert!(text.contains("Mac�builders�"));
-    assert!(text.contains(&format!("{:032x}  uncertain (slot held)", 1)));
-    assert!(text.contains(&format!("{:032x}  waiting #1", 0)));
-    assert!(text.contains(&format!("{:032x}  waiting #2", 3)));
-    assert!(substate_client::output::groups(&[]).contains("substate create-group"));
-}
-
-#[test]
-fn public_matches_render_quoted_data_without_terminal_commands_or_ticket_replay() {
-    use substate_protocol::public::{Order, Overlap, State, View};
-
-    let overlap = Overlap {
-        label: Some("name\n\x1b\u{202e}".into()),
-        handle: "abc123".into(),
-        order: Order::YouFirst,
-        path: "path\"\nnext".into(),
-        lines: lines(1, 2),
-        expires_in: 12,
-    };
-    let mut view = View {
-        state: State::Sharing,
-        fork: Some("example/fork".into()),
-        upstream: Some("public/upstream".into()),
-        ticket: Some("old-ticket".into()),
-        matches: vec![overlap],
-        expires_in: 60,
-        ..View::default()
-    };
-    let mut out = vec![];
-    substate_client::output::public::describe(&mut out, &view).unwrap();
-    let text = String::from_utf8(out).unwrap();
-    assert!(!text.contains("old-ticket"));
-    assert!(text.contains("identity=another contributor"));
-    assert!(!text.contains(['\x1b', '\u{202e}']));
-    assert!(text.contains("Public advisory handle=abc123  You go first."));
-    assert!(text.ends_with("expires_in=12s  with=\"name���\"  path=\"path\\\"�next\" lines 1–2\n"));
-    view.matches[0].handle = "bad\nhandle".into();
-    assert!(substate_client::output::public::describe(&mut vec![], &view).is_err());
 }
 
 #[test]
@@ -417,6 +228,28 @@ fn one_instruction_per_file_keeps_exact_ranges_and_distinct_actions() {
 }
 
 #[test]
+fn yield_advice_names_the_session_that_goes_first() {
+    let named = |name: &str, from| Signal {
+        lines: lines(from, from + 1),
+        leader: Some(name.into()),
+        ..signal(Advice::Yield)
+    };
+    let batch = Batch {
+        routes: vec![],
+        position: 11,
+        keys: vec![],
+        notices: vec![],
+        signals: vec![named("expiry", 3), named("login", 9), signal(Advice::Yield)],
+    };
+    let (text, _) = wake(batch, false).unwrap();
+    // Yields to different sessions never merge into one line.
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(text.contains("expiry has precedence on src/lib.rs lines 3–4."));
+    assert!(text.contains("login has precedence on src/lib.rs lines 9–10."));
+    assert!(text.contains("Another session has precedence on src/lib.rs lines 3–5."));
+}
+
+#[test]
 fn integration_note_only_rides_along_on_an_independent_wake() {
     use substate_protocol::routing::{Decision, Notice as Routed};
     let mut batch = Batch {
@@ -436,13 +269,13 @@ fn integration_note_only_rides_along_on_an_independent_wake() {
         position: 6,
         source: "sentry".into(),
         key: "alert/sentry/19/43".into(),
-        reason: Decision::Asked,
+        reason: Decision::Yours,
     });
     let (text, display) = wake(batch, false).unwrap();
     assert!(text.contains("Touching"));
-    assert!(text.contains("Asked"));
+    assert!(text.contains("Yours"));
     assert!(text.contains("alert/sentry/19/43"));
-    assert_eq!(display.routes[0].reason, Decision::Asked);
+    assert_eq!(display.routes[0].reason, Decision::Yours);
 }
 
 #[test]

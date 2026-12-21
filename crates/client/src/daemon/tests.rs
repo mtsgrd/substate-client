@@ -136,9 +136,6 @@ impl Service for TestService {
                 if_version: Some(42),
                 ..
             } => Err("version conflict"),
-            keys::Operation::Take { .. } if self.record.lock().unwrap().is_none() => {
-                Err(substate_client::remote::UNKNOWN_RESOURCE)
-            }
             _ => Ok(self.record.lock().unwrap().clone().into_iter().collect()),
         }
     }
@@ -156,20 +153,15 @@ impl Service for TestService {
             .unwrap()
             .push((actor.session.clone(), operation.clone()));
         let mut record = Record {
-            key: "branch/main/health".into(),
+            key: "substate/health/main".into(),
             head: "abcdef123".into(),
             status: Status::Red,
-            holder: None,
             position: 100,
         };
         match operation {
-            Operation::State { key: Some(key) } if key == "branch/missing" => return Ok(vec![]),
+            Operation::State { key: Some(key) } if key == "push/missing" => return Ok(vec![]),
             Operation::State { key: Some(key) } => record.key = key,
-            Operation::Take { .. } => record.holder = Some(actor.session.clone()),
-            Operation::Release { key } if key == "branch/denied" => {
-                return Err("not the fix owner");
-            }
-            Operation::State { key: None } | Operation::Release { .. } => {}
+            Operation::State { key: None } => {}
         }
         Ok(vec![record])
     }
@@ -251,6 +243,7 @@ impl<'a> Server<'a> {
             id: SessionId(name.to_owned()),
             dir: dir.to_owned(),
             fixture: false,
+            json: false,
         })
     }
 }
@@ -277,6 +270,7 @@ fn exercise_overlap(
         path: FILE.into(),
         lines: Some(work.files[FILE].as_ref().unwrap()[0]),
         advice: Advice::Yield,
+        leader: None,
     };
     *service.pending.lock().unwrap() = Some((
         actor.clone(),
@@ -288,10 +282,6 @@ fn exercise_overlap(
             signals: vec![signal],
         },
     ));
-    assert_eq!(
-        server.session(Action::Peek, name, &repo.main).unwrap(),
-        "2\n"
-    );
     server
         .send(Request::Reminder {
             id: SessionId(name.to_owned()),
@@ -415,12 +405,12 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
                 fixture: false,
                 guard: Some(original.clone()),
                 action,
+                json: false,
             })
             .unwrap()
     };
     server.session(Action::End, name, &repo.main).unwrap();
     assert!(late(Action::Read).is_empty());
-    assert!(late(Action::Peek).is_empty());
     assert!(
         server
             .send(Request::Status)
@@ -429,7 +419,6 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
     );
     server.session(Action::Start, name, &repo.linked).unwrap();
     assert!(late(Action::Read).is_empty());
-    assert!(late(Action::Peek).is_empty());
     assert!(
         server
             .send(Request::Status)
@@ -452,6 +441,7 @@ fn losing_the_print_confirmation_does_not_repeat_a_listener() {
         action: Action::Wait,
         fixture: false,
         guard: None,
+        json: false,
     };
     // Drop the reply socket just after Printed, with the original
     // registration still available for an accidental second subscription.
@@ -481,6 +471,7 @@ fn a_disconnected_terminal_cannot_follow_a_reused_name() {
         action: Action::Wait,
         fixture: false,
         guard: None,
+        json: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
@@ -570,14 +561,6 @@ fn idle_sessions_have_only_the_away_deadline_and_make_no_background_calls() {
     }
     live.tick(&mut state, &mut service, &mut trace, Duration::ZERO);
     rx.try_recv().expect("initial report");
-    let binding = state
-        .sessions
-        .get_mut(&id)
-        .unwrap()
-        .binding
-        .as_mut()
-        .unwrap();
-    binding.track(&lease(vec![binding.actor.session.clone()], vec![]));
     let grace_end = state.sessions[&id].away_at().unwrap();
     assert_eq!(live.deadline(&state, Duration::ZERO), Some(grace_end));
     for now in [grace_end / 2, grace_end, grace_end * 2] {
@@ -591,53 +574,6 @@ fn idle_sessions_have_only_the_away_deadline_and_make_no_background_calls() {
         state.until_exit(grace_end),
         Some(substate_client::IDLE_TIMEOUT)
     );
-}
-
-#[test]
-fn repository_commands_use_the_registered_actor_and_leave_the_cursor_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let location = dir.path().join("home");
-    let home = Home::open(location.clone()).unwrap();
-    let (service, reports) = TestService::new();
-    let repo = Repo::new();
-    let server = Server::start(&location, &home, service.clone());
-    let name = "local-name";
-    let run = |words: &[&str]| server.session(Action::parse(words)?, name, &repo.main);
-    assert!(run(&["state"]).is_err());
-    run(&["start"]).unwrap();
-    let (id, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(run(&["state"]).unwrap().contains("branch/main/health"));
-    for key in ["branch/main/head", "branch/main/health", "push/abcdef123"] {
-        assert!(run(&["state", key]).unwrap().contains(key));
-    }
-    assert!(run(&["state", "branch/missing"]).unwrap().is_empty());
-    let key = "branch/main/health";
-    let claimed = run(&["take", key]).unwrap();
-    assert!(claimed.contains("red") && claimed.contains("You own the fix"));
-    assert!(!claimed.contains(&id.0));
-    assert!(
-        run(&["release", key])
-            .unwrap()
-            .contains("No one owns the fix")
-    );
-    assert_eq!(
-        run(&["release", "branch/denied"]).unwrap_err().to_string(),
-        "not the fix owner"
-    );
-    assert!(
-        server
-            .session(Action::parse(&["take", key]).unwrap(), name, &repo.linked)
-            .is_err()
-    );
-    let requests = service.operations.lock().unwrap();
-    assert_eq!(requests.len(), 8);
-    assert!(requests.iter().all(|(actor, _)| actor == &id));
-    assert_eq!(requests[0].1, Operation::State { key: None });
-    assert_eq!(requests[5].1, Operation::Take { key: key.into() });
-    assert_eq!(requests[6].1, Operation::Release { key: key.into() });
-    assert_eq!(service.waits.load(Ordering::Relaxed), 0);
-    let state = State::load(&home.checkpoint(false), None, session_clock().unwrap()()).unwrap();
-    assert_eq!(state.sessions[&SessionId(name.into())].cursor, 0);
 }
 
 #[test]
@@ -679,9 +615,6 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         ..note
     });
     *service.pending.lock().unwrap() = Some((actor, batch));
-    for _ in 0..2 {
-        assert_eq!(run(Action::Peek), "5\n");
-    }
     let id = SessionId(name.into());
     server
         .send(Request::Reminder {
@@ -698,6 +631,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         action: Action::Read,
         id,
         dir: repo.main.clone(),
+        json: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     assert_eq!(
@@ -744,17 +678,17 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
     }
 }
 
-fn lease(holders: Vec<SessionId>, queue: Vec<SessionId>) -> keys::Record {
+fn stored() -> keys::Record {
     keys::Record {
-        key: "lease/sim".into(),
+        key: "build/sim".into(),
         value: None,
-        resource_created: true,
-        status: "held".into(),
+        resource_created: false,
+        status: "ready".into(),
         commit: None,
-        holders,
-        queue,
-        slots: 1,
-        term: 4,
+        holders: vec![],
+        queue: vec![],
+        slots: 0,
+        term: 0,
         version: 2,
         position: 9,
         link: None,
@@ -782,104 +716,6 @@ fn wait_for_call(service: &TestService, matches: impl Fn(&keys::Operation) -> bo
     }
 }
 
-#[test]
-fn missing_resources_require_explicit_creation_and_creation_never_takes_a_slot() {
-    let dir = tempfile::tempdir().unwrap();
-    let home = Home::open(dir.path().join("home")).unwrap();
-    let (service, reports) = TestService::new();
-    let repo = Repo::new();
-    let server = Server::start(home.path(), &home, service.clone());
-    let run = |words: &[&str]| server.session(Action::parse(words)?, "one", &repo.main);
-    run(&["start"]).unwrap();
-    let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
-    for words in [&["take", "sim"][..], &["take", "sim", "--wait"]] {
-        let error = run(words).unwrap_err().to_string();
-        assert!(error.contains("substate create-resource sim --session NAME"));
-    }
-    // A legacy lease must not be accepted as a grant or tracked for renewal.
-    *service.record.lock().unwrap() = Some(keys::Record {
-        resource_created: false,
-        ..lease(vec![actor.clone()], vec![])
-    });
-    let legacy = run(&["take", "sim"]).unwrap_err();
-    assert!(legacy.to_string().contains("create-resource sim"));
-    let detail = "iOS devices";
-    *service.record.lock().unwrap() = Some(keys::Record {
-        status: "free".into(),
-        slots: 2,
-        detail: Some(detail.into()),
-        ..lease(vec![], vec![])
-    });
-    let created = run(&["create-resource", "sim", "--slots", "2", "--detail", detail]).unwrap();
-    assert!(created.contains("holders=0/2") && created.contains(detail));
-    let calls = service.key_calls.lock().unwrap();
-    assert_eq!(calls.len(), 4);
-    assert!(calls.iter().all(|(id, _)| id == &actor));
-    assert!(matches!(&calls[3].1,
-        keys::Operation::CreateResource { key, slots: Some(2), detail: Some(text) }
-        if key == "sim" && text == detail));
-    drop(calls);
-    *service.record.lock().unwrap() = Some(lease(vec![actor], vec![]));
-    assert!(run(&["take", "sim"]).unwrap().contains("You hold a slot"));
-}
-
-#[test]
-fn queued_take_does_not_consume_wakes_or_renew_a_different_holder() {
-    let dir = tempfile::tempdir().unwrap();
-    let location = dir.path().join("home");
-    let home = Home::open(location.clone()).unwrap();
-    let (service, reports) = TestService::new();
-    let repo = Repo::new();
-    let server = Server::start(&location, &home, service.clone());
-    let run = |words: &[&str], name: &str| {
-        let path = if name == "one" {
-            &repo.main
-        } else {
-            &repo.linked
-        };
-        server.session(Action::parse(words)?, name, path)
-    };
-    run(&["start"], "one").unwrap();
-    let (first, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
-    run(&["start"], "two").unwrap();
-    let (second, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
-    *service.record.lock().unwrap() = Some(lease(vec![first.clone()], vec![]));
-    assert!(
-        run(&["take", "sim", "--term", "4"], "one")
-            .unwrap()
-            .contains("You hold")
-    );
-    assert!(run(&["take", "sim"], "two").is_err());
-    *service.record.lock().unwrap() = Some(lease(vec![first.clone()], vec![second.clone()]));
-    thread::scope(|scope| {
-        let waiter = scope.spawn(|| run(&["take", "sim", "--wait"], "two"));
-        wait_for_call(&service, |op| {
-            matches!(op, keys::Operation::Take { wait: true, .. })
-        });
-        let status = run(&["state", "lease/sim"], "two").unwrap();
-        assert!(
-            status.contains("holders=1/1")
-                && status.contains("queued=1")
-                && !status.contains(&first.0)
-                && !status.contains(&second.0)
-        );
-        assert!(run(&["read"], "two").unwrap().is_empty());
-        assert!(!waiter.is_finished());
-        *service.record.lock().unwrap() = Some(lease(vec![second.clone()], vec![]));
-        service.invalidate();
-        assert!(waiter.join().unwrap().unwrap().contains("You hold"));
-    });
-    verify_renewals(&service, &first, &second);
-    run(&["end"], "two").unwrap();
-    assert!(
-        service
-            .key_calls
-            .lock()
-            .unwrap()
-            .contains(&(second, keys::Operation::End))
-    );
-}
-
 const DEPLOY_COMMIT: &str = "2170fde123456789012345678901234567890abc";
 
 fn seed_deployment(service: &TestService, key: &str) {
@@ -891,7 +727,7 @@ fn seed_deployment(service: &TestService, key: &str) {
         paths: vec![FILE.into()],
         detail: Some("deployed".into()),
         link: Some("https://example.test".into()),
-        ..lease(vec![], vec![])
+        ..stored()
     });
 }
 
@@ -933,7 +769,6 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
         let output = waiter.join().unwrap().unwrap();
         assert!(output.contains(key) && output.contains("ready"));
     });
-    assert!(run(&["read"]).unwrap().is_empty());
     let calls = service.key_calls.lock().unwrap();
     assert_eq!(
         calls
@@ -951,88 +786,16 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
     verify_key_diagnostics(&server, key);
 }
 
-#[test]
-fn an_unresponsive_waiter_cannot_renew_and_disconnect_cancels_the_queue() {
-    use std::io::{BufRead, BufReader};
-    let dir = tempfile::tempdir().unwrap();
-    let location = dir.path().join("home");
-    let home = Home::open(location.clone()).unwrap();
-    let (service, reports) = TestService::new();
-    let repo = Repo::new();
-    let server = Server::start(&location, &home, service.clone());
-    server.session(Action::Start, "agent", &repo.main).unwrap();
-    let (actor, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
-    *service.record.lock().unwrap() =
-        Some(lease(vec![SessionId("other".into())], vec![actor.clone()]));
-    let stream = home.client(false).unwrap().unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    send(
-        &stream,
-        &Request::Session {
-            guard: None,
-            fixture: false,
-            dir: repo.main.clone(),
-            id: SessionId("agent".into()),
-            action: Action::parse(&["take", "sim", "--wait"]).unwrap(),
-        },
-    )
-    .unwrap();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).unwrap();
-    assert!(matches!(
-        serde_json::from_str::<Reply>(&line).unwrap(),
-        Reply::CheckActivity
-    ));
-    assert!(server.send(Request::Status).unwrap().contains("waits=1"));
-    assert!(
-        !service
-            .key_calls
-            .lock()
-            .unwrap()
-            .contains(&(actor.clone(), keys::Operation::Renew))
-    );
-    send(&stream, &Request::Active).unwrap();
-    wait_for_call(&service, |op| matches!(op, keys::Operation::Renew));
-    drop(stream);
-    wait_for_call(
-        &service,
-        |op| matches!(op,keys::Operation::Release{key} if key=="sim"),
-    );
-    assert!(server.send(Request::Status).unwrap().contains("waits=0"));
-    verify_cancelled_request(&server);
-}
-
-fn verify_cancelled_request(server: &Server<'_>) {
-    let rows: Vec<Diagnostic> = server
-        .send(Request::Diagnostics)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .filter(|d: &Diagnostic| matches!(d.event, Event::LeaseQueued | Event::LeaseCancelled))
-        .collect();
-    assert_eq!(
-        rows.iter().map(|d| d.event).collect::<Vec<_>>(),
-        [Event::LeaseQueued, Event::LeaseCancelled]
-    );
-    assert!(rows[0].correlation > Diagnostic::HANDLES);
-    assert_eq!(rows[0].correlation, rows[1].correlation);
-}
-
 fn verify_custom_listing(
     service: &TestService,
     key: &str,
     run: &impl Fn(&[&str]) -> io::Result<String>,
 ) {
-    let status = run(&["state"]).unwrap();
-    assert!(status.contains(key) && status.contains("branch/main/health"));
+    let status = run(&["keys"]).unwrap();
+    assert!(status.contains(key) && !status.contains("GitHub"));
     assert!(status.contains("ready at 2170fde") && !status.contains(DEPLOY_COMMIT));
-    assert!(status.contains("source=GitHub"));
-    service.no_app.store(true, Ordering::Relaxed);
-    assert!(run(&["state", "branch/main/health"]).is_err());
-    assert!(run(&["state"]).unwrap().contains("version=2"));
-    let detail = run(&["state", key]).unwrap();
+    assert!(status.contains("version=2"));
+    let detail = run(&["read", key]).unwrap();
     assert!(detail.contains(&format!("commit={DEPLOY_COMMIT}")) && !detail.contains("GitHub"));
     assert_eq!(
         run(&["set", key, "ready", "--if-version", "42"])
@@ -1083,19 +846,6 @@ fn verify_key_diagnostics(server: &Server<'_>, key: &str) {
     );
 }
 
-fn verify_renewals(service: &TestService, first: &SessionId, second: &SessionId) {
-    let calls = service.key_calls.lock().unwrap().clone();
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(_, op)| matches!(op, keys::Operation::Take { wait: true, .. }))
-            .count(),
-        1
-    );
-    assert!(!calls.contains(&(first.clone(), keys::Operation::Renew)));
-    assert!(calls.contains(&(second.clone(), keys::Operation::Renew)));
-}
-
 fn refuse_other_events(server: &Server<'_>, id: &SessionId) {
     // An adapter can only describe its own reminder.
     let forged = Request::Reminder {
@@ -1107,7 +857,7 @@ fn refuse_other_events(server: &Server<'_>, id: &SessionId) {
 }
 
 #[test]
-fn public_lookup_only_reads_the_existing_worktree_registration() {
+fn registration_lookup_only_reads_the_existing_worktree_registration() {
     let dir = tempfile::tempdir().unwrap();
     let location = dir.path().join("home");
     let home = Home::open(location.clone()).unwrap();
@@ -1116,7 +866,7 @@ fn public_lookup_only_reads_the_existing_worktree_registration() {
     let server = Server::start(&location, &home, service.clone());
     let name = "private";
     let lookup = |dir: &Path| {
-        server.send(Request::PublicRegistration {
+        server.send(Request::Registration {
             id: SessionId(name.into()),
             checkout: substate_observation::discover(dir).unwrap(),
         })
@@ -1609,6 +1359,7 @@ fn switch_with_listener(action: Action) {
             action,
             id: SessionId("a".into()),
             dir: repo.main.clone(),
+            json: false,
         },
     )
     .unwrap();

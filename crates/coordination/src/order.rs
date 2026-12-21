@@ -123,13 +123,14 @@ impl<'a> Change<'a> {
                 let entries = decisions.entry(to.id).or_default();
                 // Adjacent yields to different leaders clear independently.
                 if last_leader.insert(to.id, leader) == Some(leader)
-                    && let Some((last, Some(prev))) = entries.last_mut()
+                    && let Some((last, Some(prev), _)) = entries.last_mut()
                     && *last == advice
                     && prev.end.checked_add(1) == Some(lines.start)
                 {
                     prev.end = lines.end;
                 } else {
-                    entries.push((advice, Some(lines)));
+                    let leader = leader.filter(|_| advice == Advice::Yield);
+                    entries.push((advice, Some(lines), leader));
                 }
             };
             for &peer in &members {

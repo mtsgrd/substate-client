@@ -20,20 +20,21 @@ use substate_protocol::{
     Batch, Registration, RepositoryId, Service, SessionId, WorkingSet, checks,
     github::{Operation, Record},
     groups::{OPERATOR, PAIRED as GROUPS_PAIRED},
-    keys, pairing, public,
+    keys, pairing,
     wire::{self, Frame, Request, Response},
 };
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
 pub const PAIRING_DENIED: &str =
     "machine access denied. To pair again, run substate login with a fresh private SUBSTATE_HOME";
-pub const UNKNOWN_RESOURCE: &str = "unknown resource";
 const HOSTED: &str = "https://substate.dev";
 const PAIRED: &str = "paired.json";
 const OPERATOR_TOKEN: &str = "token";
 
 // Only private directories with this exact shape can coexist with a new pairing.
 pub const LOCAL: &str = "l-";
+/// Which repositories the user chose to track or ignore. Not a credential.
+pub const TRACKING: &str = "repositories";
 pub const PREFIX_LEN: usize = 12;
 
 pub fn valid_prefix(s: &str) -> bool {
@@ -148,32 +149,22 @@ impl Transport {
             }
             ureq::Error::StatusCode(429) => "too many requests. Try again later",
             ureq::Error::StatusCode(403) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
-                "workspace access denied. Check machine access and membership. Only the organisation owner can create shared groups or resolve their jobs"
+                "queue access denied. Check machine access and membership. Only the store's owner or the job's own runner can clear a job"
             }
             ureq::Error::StatusCode(401 | 403) => "machine access denied",
             ureq::Error::StatusCode(400) => "request rejected",
             ureq::Error::StatusCode(413) => "request exceeds service limits",
             ureq::Error::StatusCode(404) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
-                "unknown workspace group or job. Use substate groups --workspace to check names and substate create-group to create a group"
+                "unknown queue or job. Read substate/queues/NAME for its jobs"
             }
             ureq::Error::StatusCode(409) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
-                "workspace group conflict. Check substate groups --workspace"
-            }
-            ureq::Error::StatusCode(422)
-                if endpoint == pairing::EXCHANGE
-                    || (endpoint.starts_with("/v1/")
-                        && !matches!(endpoint, wire::STREAM | OPERATOR)) =>
-            {
-                UNKNOWN_RESOURCE
+                "queue conflict. Read substate/queues/NAME for its jobs"
             }
             ureq::Error::StatusCode(409) if matches!(endpoint, wire::STREAM | pairing::STREAM) => {
                 events::STALE
             }
-            ureq::Error::StatusCode(409) if endpoint == public::ENDPOINT => {
-                "public state changed. Preview this worktree again"
-            }
             ureq::Error::StatusCode(409) => {
-                "key conflict. Check the current version or lease with substate state --session NAME"
+                "key conflict. Check the current version with substate read KEY --session NAME --json"
             }
             _ => "service unavailable",
         }
@@ -199,8 +190,7 @@ impl Transport {
         }
         if matches!(
             endpoint,
-            public::ENDPOINT
-                | pairing::START
+            pairing::START
                 | substate_protocol::analytics::ACCOUNT
                 | pairing::POLL
                 | pairing::EXCHANGE
@@ -417,12 +407,8 @@ impl Remote {
 
     /// Independent, read-only status lookup for a locally registered session.
     pub fn status(&self, id: &SessionId, key: &str) -> Result<Option<keys::Record>, &'static str> {
-        let operation = if key.starts_with("app/") {
-            keys::Operation::Get { key: key.into() }
-        } else {
-            keys::Operation::State {
-                key: Some(key.into()),
-            }
+        let operation = keys::Operation::State {
+            key: Some(key.into()),
         };
         self.snapshot(id, &operation)
     }
@@ -434,10 +420,10 @@ impl Remote {
         id: &SessionId,
         operation: &keys::Operation,
     ) -> Result<Option<keys::Record>, &'static str> {
-        use keys::Operation::{Delete, Get, Put, State};
+        use keys::Operation::{Set, State};
         let (key, reading) = match operation {
-            State { key: Some(key) } | Get { key } => (key, true),
-            Put { key, .. } | Delete { key, .. } => (key, false),
+            State { key: Some(key) } => (key, true),
+            Set { key, .. } => (key, false),
             _ => return Err("expected an exact key"),
         };
         operation.validate()?;
@@ -465,10 +451,6 @@ impl Remote {
             Response::Keys { records } => Ok(records),
             _ => Err("expected key response"),
         }
-    }
-
-    pub fn public(&self, request: &public::Request) -> Result<public::View, &'static str> {
-        self.post(public::ENDPOINT, request)
     }
 }
 
@@ -522,40 +504,13 @@ fn group_permission_errors_explain_roles_without_revoking_the_machine() {
     let connection = Endpoint::Hosted.connect();
     for endpoint in [OPERATOR, GROUPS_PAIRED] {
         let denied = connection.failure(endpoint, &StatusCode(403));
-        assert!(denied.contains("membership") && denied.contains("organisation owner"));
+        assert!(denied.contains("membership") && denied.contains("owner"));
         assert!(!connection.denied.load(Ordering::Relaxed));
     }
     assert_eq!(
         connection.failure(pairing::EXCHANGE, &StatusCode(403)),
         "machine access denied"
     );
-}
-
-#[test]
-fn missing_resources_have_a_distinct_error_on_both_machine_exchanges() {
-    use ureq::Error::StatusCode;
-    let connection = Endpoint::Hosted.connect();
-    for endpoint in [pairing::EXCHANGE, "/v1/operator"] {
-        assert_eq!(
-            connection.failure(endpoint, &StatusCode(422)),
-            UNKNOWN_RESOURCE
-        );
-        assert_ne!(
-            connection.failure(endpoint, &StatusCode(409)),
-            UNKNOWN_RESOURCE
-        );
-    }
-    for endpoint in [
-        wire::STREAM,
-        pairing::STREAM,
-        public::ENDPOINT,
-        pairing::POLL,
-    ] {
-        assert_ne!(
-            connection.failure(endpoint, &StatusCode(422)),
-            UNKNOWN_RESOURCE
-        );
-    }
 }
 
 #[test]
@@ -567,7 +522,6 @@ fn only_an_unauthorised_machine_exchange_disables_further_requests() {
         ("/v1/operator", 401),
         (pairing::EXCHANGE, 403),
         (pairing::EXCHANGE, 503),
-        (public::ENDPOINT, 401),
     ] {
         assert_ne!(
             connection.failure(endpoint, &StatusCode(status)),

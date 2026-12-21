@@ -41,7 +41,7 @@ fn separate_lines() -> WorkingSet {
 fn set(status: &str) -> Operation {
     Operation::Set {
         key: KEY.into(),
-        status: status.into(),
+        value: status.into(),
         commit: None,
         detail: None,
         link: None,

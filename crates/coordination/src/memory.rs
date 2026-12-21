@@ -133,6 +133,7 @@ impl Service for Memory {
             active: &stream.active,
         };
         let records = stream.keys.apply(session, operation, &ctx)?;
+        stream.keys.reflect_sessions(&ctx);
         // The store decides whether the operation advanced the stream, so a
         // read with no change takes no position.
         if stream.keys.position() == position {
@@ -143,6 +144,7 @@ impl Service for Memory {
 
     fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str> {
         work.validate()?;
+        let now = (self.clock)();
         let stream = self.streams.entry(personal(actor)?.clone()).or_default();
         let key = (actor.session.clone(), work.report.clone());
         if let Some((position, accepted)) = stream.accepted.get(&key) {
@@ -155,6 +157,13 @@ impl Service for Memory {
         stream.active.insert(actor.session.clone(), work.clone());
         let signals = stream.coordinator.apply(&actor.session, position, work);
         stream.deliver(signals);
+        // The built-in session keys follow the work, at the report's position.
+        let ctx = Context {
+            now,
+            position,
+            active: &stream.active,
+        };
+        stream.keys.reflect_sessions(&ctx);
         Ok(position)
     }
 

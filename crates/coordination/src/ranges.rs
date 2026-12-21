@@ -45,14 +45,6 @@ impl Ranges {
         *self.0.range(..=line).next_back()?.1
     }
 
-    pub(super) fn boundary_count(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(super) fn added_at(&self, position: u64) -> bool {
-        self.0.values().any(|first| *first == Some(position))
-    }
-
     fn boundaries(&self) -> impl Iterator<Item = u32> + '_ {
         self.0.keys().copied()
     }

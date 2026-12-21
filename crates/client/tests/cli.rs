@@ -259,7 +259,7 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     let (reader, writer) = UnixStream::pair().unwrap();
     drop(reader); // guarantee a broken pipe before the CLI can print
     let pending = run
-        .command(&["read", "--session", "expiry"])
+        .command(&["watch", "--session", "expiry"])
         .stdout(std::os::fd::OwnedFd::from(writer))
         .spawn()
         .unwrap();
@@ -304,32 +304,6 @@ fn wait_cancels_when_its_caller_exits() {
     drop(caller.stdin.take());
     caller.wait().unwrap();
     run.until("active=1 waits=0");
-}
-
-#[test]
-fn peek_only_notifies_and_read_drains_once_without_blocking() {
-    let run = Run::new();
-    let peek = run.start(&["peek", "--session", "expiry"]);
-    run.until("waits=1");
-    assert_eq!(run.cli(&["read", "--session", "expiry"]), "");
-    run.until("waits=1");
-    run.collision();
-    assert_eq!(success(finish(peek)), "3\n");
-    assert_eq!(run.cli(&["peek", "--session", "expiry"]), "3\n");
-    assert!(!run.diagnostics().contains(&Event::Acknowledged));
-    assert_eq!(
-        run.diagnostics()
-            .iter()
-            .filter(|&&e| e == Event::Expected)
-            .count(),
-        1
-    );
-    let output = run.cli(&["read", "--session", "expiry"]);
-    assert!(output.contains("precedence"));
-    assert_eq!(output.lines().count(), 1);
-    assert_eq!(run.cli(&["read", "--session", "expiry"]), "");
-    run.cli(&["daemon", "restart"]);
-    assert_eq!(run.cli(&["read", "--session", "expiry"]), "");
 }
 
 fn turn_file(run: &Run) -> PathBuf {
@@ -395,8 +369,15 @@ echo "$@" >> "$SUBSTATE_HOME/queue"
     )
     .unwrap();
     fs::set_permissions(stub, fs::Permissions::from_mode(0o700)).unwrap();
+    // The agent's two commands inside Desktop: the background watch, and the
+    // read it runs on a reminder.
     move |action| {
-        let mut cmd = run.command(&["codex", action, "--session", "expiry"]);
+        let args: &[&str] = match action {
+            "watch" => &["watch", "--session", "expiry"],
+            "read" => &["watch", "--now", "--session", "expiry"],
+            _ => unreachable!("expected watch or read"),
+        };
+        let mut cmd = run.command(args);
         cmd.env("CODEX_HOME", &run.home)
             .env("CODEX_THREAD_ID", "test-thread")
             .env("PATH", &run.home);
@@ -405,20 +386,20 @@ echo "$@" >> "$SUBSTATE_HOME/queue"
 }
 
 #[test]
-fn idle_watch_allows_stale_receives_and_has_only_one_waiter() {
+fn idle_watch_allows_stale_reads_and_has_only_one_waiter() {
     let run = Run::new();
     run.cli(&["start", "--session", "expiry"]);
     let tool = codex(&run);
     let watch = tool("watch").spawn().unwrap();
     run.until("waits=1");
-    for action in ["receive", "dismiss", "watch", "receive"] {
+    for action in ["read", "watch", "read"] {
         assert_eq!(success(finish(tool(action).spawn().unwrap())), "");
     }
     run.until("waits=1");
     run.collision();
     success(finish(watch));
-    let first = tool("receive").spawn().unwrap();
-    let second = tool("receive").spawn().unwrap();
+    let first = tool("read").spawn().unwrap();
+    let second = tool("read").spawn().unwrap();
     let output = success(finish(first)) + &success(finish(second));
     assert_eq!(output.matches("precedence").count(), 1);
     let messages = fs::read_to_string(run.home.join("queue")).unwrap();
@@ -437,21 +418,18 @@ fn terminal_wait_and_codex_watch_share_a_collision_and_rearm() {
     run.collision();
     assert!(success(finish(terminal)).contains("Continue"));
     success(finish(watch));
-    let receive = || success(finish(tool("receive").spawn().unwrap()));
-    assert!(receive().contains("precedence"));
-    assert!(receive().is_empty());
+    let read = || success(finish(tool("read").spawn().unwrap()));
+    assert!(read().contains("precedence"));
+    assert!(read().is_empty());
 
     let watch = tool("watch").spawn().unwrap();
     run.until("active=3 waits=1");
     run.cli(&ADVANCE);
     success(finish(watch));
-    assert!(receive().contains("resume"));
-    assert!(receive().is_empty());
+    assert!(read().contains("resume"));
+    assert!(read().is_empty());
     let reminders = fs::read_to_string(run.home.join("queue")).unwrap();
     assert_eq!(reminders.lines().count(), 2);
-    for name in ["login", "billing"] {
-        assert!(run.cli(&["read", "--session", name]).is_empty());
-    }
 }
 
 #[test]
@@ -461,7 +439,7 @@ fn terminal_and_codex_follow_restarts_without_duplicate_delivery() {
         run.cli(&["start", "--session", session]);
     }
     let tool = codex(&run);
-    let terminal = run.start(&["wait", "--session", "login"]);
+    let terminal = run.start(&["watch", "--session", "login"]);
     let desktop = tool("watch").spawn().unwrap();
     run.until("active=2 waits=2");
     for _ in 0..2 {
@@ -471,9 +449,8 @@ fn terminal_and_codex_follow_restarts_without_duplicate_delivery() {
     run.collision();
     assert_eq!(success(finish(terminal)).matches("Continue").count(), 1);
     success(finish(desktop));
-    assert!(success(finish(tool("receive").spawn().unwrap())).contains("precedence"));
-    assert!(run.cli(&["read", "--session", "login"]).is_empty());
-    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
+    assert!(success(finish(tool("read").spawn().unwrap())).is_empty());
     assert_eq!(
         fs::read_to_string(run.home.join("queue"))
             .unwrap()
@@ -493,8 +470,8 @@ fn restart_rechecks_unread_advice_during_a_busy_turn() {
     let _writer = finish_turn(&run);
     success(finish(watch));
     let tool = codex(&run);
-    assert!(success(finish(tool("receive").spawn().unwrap())).contains("precedence"));
-    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
+    assert!(success(finish(tool("read").spawn().unwrap())).is_empty());
 }
 
 #[test]
@@ -516,7 +493,7 @@ fn ended_session_ignores_queued_reminders_and_rearming() {
     let tool = codex(&run);
     success(finish(tool("watch").spawn().unwrap()));
     run.cli(&["end", "--session", "expiry"]);
-    for action in ["receive", "watch"] {
+    for action in ["read", "watch"] {
         assert_eq!(success(finish(tool(action).spawn().unwrap())), "");
         assert!(run.cli(&STATUS).contains("active=2 waits=0"));
     }
@@ -581,23 +558,7 @@ fn busy_turn_leaves_unread_advice_for_one_idle_reminder() {
             .count(),
         1
     );
-    assert!(success(finish(tool("receive").spawn().unwrap())).contains("resume"));
-}
-
-#[test]
-fn busy_turn_that_catches_up_stays_armed_for_new_advice() {
-    let run = Run::new();
-    let watch = busy_watch(&run);
-    assert!(
-        run.cli(&["read", "--session", "expiry"])
-            .contains("precedence")
-    );
-    let _writer = finish_turn(&run);
-    run.until("waits=1");
-    assert!(!run.home.join("queue").exists());
-    run.cli(&ADVANCE);
-    success(finish(watch));
-    assert!(success(finish(codex(&run)("receive").spawn().unwrap())).contains("resume"));
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("resume"));
 }
 
 #[test]
@@ -606,7 +567,8 @@ fn rejected_queue_retries_on_a_new_completed_turn_and_delivers_once() {
     run.collision();
     let tool = codex(&run);
     let watch = unloaded_watch(&run, &tool);
-    assert!(success(finish(tool("receive").spawn().unwrap())).is_empty());
+    // With no reminder queued, the read prints the waiting advice.
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
     success(finish(tool("watch").spawn().unwrap()));
     run.cli(&ADVANCE);
     fs::remove_file(run.home.join("unloaded")).unwrap();
@@ -620,9 +582,9 @@ fn rejected_queue_retries_on_a_new_completed_turn_and_delivers_once() {
             .count(),
         1
     );
-    let receive = || success(finish(tool("receive").spawn().unwrap()));
-    assert!(receive().contains("resume"));
-    assert!(receive().is_empty());
+    let read = || success(finish(tool("read").spawn().unwrap()));
+    assert!(read().contains("resume"));
+    assert!(read().is_empty());
     let events = run.diagnostics();
     for event in [Event::QueueFailed, Event::Queued, Event::Consumed] {
         assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
@@ -646,7 +608,8 @@ fn expect_rejection(run: &Run, watch: &mut Child) {
     let mut message = String::new();
     BufReader::new(err).read_line(&mut message).unwrap();
     assert!(
-        message.contains("substate read --session expiry") && !message.contains("thread/queue")
+        message.contains("substate watch --now --session expiry")
+            && !message.contains("thread/queue")
     );
     assert!(!run.home.join("codex-test-thread").exists());
     assert!(!run.diagnostics().contains(&Event::Acknowledged));
@@ -676,24 +639,6 @@ fn repeated_queue_rejections_keep_one_watcher_until_retirement() {
 }
 
 #[test]
-fn direct_read_after_queue_rejection_cancels_the_retry() {
-    let run = Run::new();
-    run.collision();
-    let tool = codex(&run);
-    let watch = unloaded_watch(&run, &tool);
-    assert!(
-        run.cli(&["read", "--session", "expiry"])
-            .contains("precedence")
-    );
-    fs::remove_file(run.home.join("unloaded")).unwrap();
-    let _writer = next_turn(&run);
-    run.cli(&["end", "--session", "expiry"]);
-    success(finish(watch));
-    assert!(!run.home.join("queue").exists());
-    assert!(!run.diagnostics().contains(&Event::Queued));
-}
-
-#[test]
 fn uncertain_queue_failure_leaves_advice_for_an_explicit_read() {
     let run = Run::new();
     run.collision();
@@ -702,11 +647,11 @@ fn uncertain_queue_failure_leaves_advice_for_an_explicit_read() {
     let result = finish(tool("watch").spawn().unwrap());
     assert!(!result.status.success());
     let error = String::from_utf8(result.stderr).unwrap();
-    assert!(error.contains("substate read --session expiry") && !error.contains("private"));
+    assert!(error.contains("substate watch --now --session expiry") && !error.contains("private"));
     assert!(run.diagnostics().contains(&Event::QueueFailed));
     assert!(!run.home.join("codex-test-thread").exists());
     assert!(
-        run.cli(&["read", "--session", "expiry"])
+        run.cli(&["watch", "--session", "expiry"])
             .contains("precedence")
     );
 }
@@ -717,13 +662,13 @@ fn failed_codex_read_keeps_the_reminder_and_counts_only_the_retry() {
     run.collision();
     let tool = codex(&run);
     success(finish(tool("watch").spawn().unwrap()));
-    let failed = tool("receive")
+    let failed = tool("read")
         .env("SUBSTATE_FIXTURE", "invalid")
         .output()
         .unwrap();
     assert!(!failed.status.success());
     assert!(!run.diagnostics().contains(&Event::Consumed));
-    let text = success(finish(tool("receive").spawn().unwrap()));
+    let text = success(finish(tool("read").spawn().unwrap()));
     assert!(text.contains("precedence"));
     assert_eq!(
         run.diagnostics()
@@ -735,143 +680,126 @@ fn failed_codex_read_keeps_the_reminder_and_counts_only_the_retry() {
 }
 
 #[test]
-fn codex_reminders_survive_direct_reads_and_manual_dismissal() {
+fn codex_reminders_survive_direct_reads_until_read_in_the_thread() {
     let run = Run::new();
     run.collision();
     let queue = run.home.join("queue");
     let tool = codex(&run);
     let invoke = |action| success(finish(tool(action).spawn().unwrap()));
-    assert!(
-        !tool("watch")
-            .env("PATH", "")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    invoke("watch");
-    for _ in 0..6 {
+    for _ in 0..7 {
         invoke("watch");
     }
     assert_eq!(fs::read_to_string(&queue).unwrap().lines().count(), 1);
-    invoke("dismiss");
-    invoke("watch");
+    // A read outside the thread prints the advice and keeps the reminder.
     assert!(
-        run.cli(&["read", "--session", "expiry"])
+        run.cli(&["watch", "--now", "--session", "expiry"])
             .contains("precedence")
     );
+    invoke("watch");
+    assert_eq!(fs::read_to_string(&queue).unwrap().lines().count(), 1);
+    // Reading in the thread clears it, also when the reminder was deleted.
+    assert_eq!(invoke("read"), "");
     run.cli(&ADVANCE);
     run.cli(&["daemon", "restart"]);
     invoke("watch");
-    assert!(invoke("receive").contains("resume"));
-    assert_eq!(invoke("receive"), "");
+    assert!(invoke("read").contains("resume"));
+    assert_eq!(invoke("read"), "");
     let messages = fs::read_to_string(queue).unwrap();
     assert_eq!(messages.lines().count(), 2);
+    assert!(messages.contains("substate watch --now --session expiry"));
     assert!(!messages.contains("session.ts"));
 }
 
 #[test]
-fn group_commands_require_a_scope_and_never_fall_back_to_local_execution() {
+fn watch_without_a_codex_cli_falls_back_to_exiting_on_advice() {
+    let run = Run::new();
+    run.collision();
+    let result = codex(&run)("watch").env("PATH", "").output().unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Codex reminders are unavailable"));
+    assert!(success(result).contains("precedence"));
+    assert!(!run.home.join("queue").exists());
+}
+
+#[test]
+fn a_queue_is_one_run_command_and_never_falls_back_to_local_execution() {
     let run = Run::new();
     let help = run.cli(&["--help"]);
-    assert!(help.contains("Plain names are personal") && help.contains("org/123/name"));
-    assert!(help.contains("organisation owner") && help.contains("Accepted members"));
-    for usage in [
+    assert!(help.contains("substate run --queue NAME --limit N -- CMD [ARG ...]"));
+    assert!(help.contains("substate run --queue NAME --clear JOB"));
+    assert!(help.contains("substate/queues/NAME"));
+    for gone in [
         "run --local",
-        "run --workspace",
-        "create-group",
-        "resolve-group",
+        "create-queue",
+        "resolve-queue",
+        "substate queues",
+        "--personal",
     ] {
-        assert!(help.contains(usage));
+        assert!(!help.contains(gone), "{gone}");
     }
     for args in [
         &["run", "build", "--", "/bin/true"][..],
-        &["run", "--local", "build", "--limit", "0", "--", "/bin/true"],
-        &["run", "--local", "build", "--limit", "2"],
-        &["run", "--workspace", "build", "--"],
+        &["run", "--local", "build", "--limit", "2", "--", "/bin/true"],
+        &["run", "--queue", "build", "--"],
+        &["run", "--queue", "build", "--", "/bin/true"],
+        &["run", "--queue", "build", "--limit", "0", "--", "/bin/true"],
+        &["run", "--queue", "build", "--limit", "2"],
+        &["run", "--queue", "build", "--clear", "bad"],
+        &["queues"],
+        &["create-queue", "build", "--limit", "2"],
         &[
-            "run",
-            "--workspace",
+            "resolve-queue",
             "build",
-            "--limit",
-            "2",
-            "--",
-            "/bin/true",
+            &"ab".repeat(16),
+            "--confirm-stopped",
         ],
-        &["groups"],
-        &["groups", "--local", "--workspace"],
-        &[
-            "create-group",
-            "build",
-            "--limit",
-            "2",
-            "--session",
-            "login",
-        ],
-        &["resolve-group", "build", &"ab".repeat(16)],
     ] {
         assert!(!finish(run.start(args)).status.success(), "{args:?}");
     }
     assert!(!run.home.exists());
     let marker = run.parent.path().join("started");
     let failed = run
-        .command(&["run", "--workspace", "deploy", "--", "/usr/bin/touch"])
+        .command(&[
+            "run",
+            "--queue",
+            "deploy",
+            "--limit",
+            "1",
+            "--",
+            "/usr/bin/touch",
+        ])
         .arg(&marker)
         .env_remove("SUBSTATE_FIXTURE")
         .output()
         .unwrap();
     assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("--repository"));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("substate login"));
     assert!(!marker.exists() && !run.home.join("daemon.sock").exists());
-    let offline = run
-        .command(&["groups", "--workspace"])
-        .env_remove("SUBSTATE_FIXTURE")
-        .output()
-        .unwrap();
-    assert!(!offline.status.success());
-    assert!(String::from_utf8_lossy(&offline.stderr).contains("substate login"));
 }
 
 #[test]
-fn status_watch_requires_one_named_key_and_a_registered_live_session() {
+fn watch_takes_keys_and_prefixes_and_wait_is_no_longer_a_command() {
     let run = Run::new();
     assert!(
         run.cli(&["--help"])
-            .contains("watch KEY --session NAME --json")
+            .contains("substate watch [KEY ...] --session NAME [--json]")
     );
-    for (args, reason) in [
-        // The old listener spelling must not turn into a JSON viewer.
-        (
-            &["wait", "test/login", "--session", "login", "--json"][..],
-            "substate watch [KEY ...] --session NAME",
-        ),
-        (&["watch", "--json", "--session", "login"], "usage:"),
-        (
-            &["watch", "test/*", "--session", "login", "--json"],
-            "invalid key",
-        ),
-        (
-            &["watch", "lease/build", "--json", "--session", "login"],
-            "named status",
-        ),
-        (
-            &["watch", "test/login", "--session", "login", "--json"],
-            "live worktree",
-        ),
+    for args in [
+        &["wait", "--session", "login"][..],
+        &["wait", "test/login", "--session", "login", "--json"],
+        &["watch", "test/*", "--session", "login", "--json"],
+        &["watch", "test//", "--session", "login"],
     ] {
         let output = finish(run.start(args));
-        assert!(!output.status.success());
+        assert!(!output.status.success(), "{args:?}");
         assert!(output.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
     }
-    assert!(!run.home.exists());
 }
 
 #[test]
 fn set_commit_rejects_bad_ids_and_duplicates_before_daemon_start() {
     let run = Run::new();
     let help = run.cli(&["--help"]);
-    assert!(help.contains("substate set KEY STATUS [--commit ID]"));
+    assert!(help.contains("substate set KEY VALUE [--commit ID]"));
     let id = "a".repeat(40);
     for flags in [
         &["--commit"][..],
@@ -893,70 +821,30 @@ fn set_commit_rejects_bad_ids_and_duplicates_before_daemon_start() {
 }
 
 #[test]
-fn resource_help_and_take_rejection_direct_capacity_changes_to_creation() {
+fn reservation_commands_are_gone() {
     let run = Run::new();
     let help = run.cli(&["--help"]);
-    assert!(
-        help.contains("substate create-resource NAME [--slots N] [--detail TEXT] --session NAME")
-    );
-    assert!(help.contains("substate take NAME [--wait] [--term SECONDS] --session NAME"));
-    let output = finish(run.start(&["take", "sim", "--slots", "2", "--session", "login"]));
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("substate create-resource"));
+    for verb in ["create-resource", "take", "release"] {
+        assert!(!help.contains(&format!("substate {verb} ")));
+        let output = finish(run.start(&[verb, "sim", "--session", "login"]));
+        assert!(!output.status.success());
+    }
     assert!(!run.home.exists());
 }
 
 #[test]
-fn repository_cli_requires_a_session_and_explicit_claim_key() {
+fn read_requires_a_session_and_one_key() {
     let run = Run::new();
     for args in [
-        &["state"][..],
-        &["take", "--session", "login"],
-        &["release", "--session", "login"],
-        &["take", "", "--session", "login"],
-        &["state", "bad\nkey", "--session", "login"],
-        &["state", "a", "b", "--session", "login"],
+        &["read"][..],
+        &["read", "--session", "login"],
+        &["read", "bad\nkey", "--session", "login"],
+        &["read", "a", "b", "--session", "login"],
+        &["keys", "a", "b", "--session", "login"],
     ] {
         assert!(!finish(run.start(args)).status.success());
     }
     assert!(!run.home.exists());
-    for operation in ["state", "take", "release"] {
-        let output = finish(run.start(&[operation, "branch/main/health", "--session", "login"]));
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("repository service unavailable"));
-    }
-}
-
-#[test]
-fn public_commands_never_start_the_daemon_or_create_a_session() {
-    let run = Run::new();
-    for verb in ["watch", "preview", "status"] {
-        let output = run
-            .command(&["public", verb, "--session", "login"])
-            .env_remove("SUBSTATE_FIXTURE")
-            .output()
-            .unwrap();
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-    }
-    assert_eq!(run.cli(&STATUS), "stopped\n");
-    assert!(!run.home.join("live.json").exists());
-    let preview = run
-        .command(&["public", "preview", "--session", "login"])
-        .output()
-        .unwrap();
-    assert!(!preview.status.success());
-}
-
-fn init_repo(dir: &std::path::Path) {
-    assert!(
-        Command::new("git")
-            .current_dir(dir)
-            .args(["init", "-q"])
-            .status()
-            .unwrap()
-            .success()
-    );
 }
 
 #[test]
@@ -1321,7 +1209,7 @@ fn command_counts_carry_one_install_value_and_the_invoking_shell_can_disable_the
 #[test]
 fn a_read_is_not_counted() {
     let (home, socket, usage) = counting_daemon();
-    let child = session_command(home.path(), "read").spawn().unwrap();
+    let child = session_command(home.path(), "keys").spawn().unwrap();
     reply_to_start(&socket, true);
     finish(child);
     assert_eq!(
@@ -1394,31 +1282,13 @@ fn login_routes_linked_worktrees_without_replacing_the_first_pairing() {
     assert_eq!(fs::read(home.join("paired.json")).unwrap(), primary);
 }
 
-#[test]
-fn checks_validate_revision_and_require_live_registration_before_output() {
-    let run = Run::new();
-    let sha = "a".repeat(40);
-    for (args, reason) in [
-        (
-            vec!["checks", "abc", "--json", "--session", "tester"],
-            "full lowercase commit",
-        ),
-        (
-            vec!["checks", &sha, "--session", "tester", "--json"],
-            "live worktree",
-        ),
-        (
-            vec!["checks", &sha, "--watch", "--json", "--session", "tester"],
-            "live worktree",
-        ),
-        (
-            vec!["checks", &sha, "--watch", "--json"],
-            "usage: substate checks",
-        ),
-    ] {
-        let result = finish(run.start(&args));
-        assert!(!result.status.success());
-        assert!(result.stdout.is_empty());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
-    }
+fn init_repo(dir: &std::path::Path) {
+    assert!(
+        Command::new("git")
+            .current_dir(dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
 }

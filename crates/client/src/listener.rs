@@ -38,7 +38,7 @@ impl<'a> Replies<'a> {
         mut request: Request,
         home: Option<&'a Home>,
     ) -> io::Result<Self> {
-        let blocking = matches!(&request, Request::Session { action, .. } if action.blocks());
+        let blocking = matches!(&request, Request::Session { action, .. } if action.waits());
         let mut resume = None;
         if let Some(home) = home
             && !home.is_embedded()
@@ -79,12 +79,6 @@ impl<'a> Replies<'a> {
     // None means the daemon changed. No output or tool errors reach the retry path.
     pub fn next(&mut self) -> io::Result<Option<Reply>> {
         let error = match read_reply(&mut self.reader) {
-            Ok(Reply::CheckActivity) if self.blocking => {
-                match send(self.stream(), &Request::Active) {
-                    Ok(()) => return Ok(Some(Reply::CheckActivity)),
-                    Err(error) => error,
-                }
-            }
             Ok(reply) => return Ok(Some(reply)),
             Err(error) => error,
         };
