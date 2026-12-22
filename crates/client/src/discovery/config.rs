@@ -127,7 +127,6 @@ fn publish(root: &Path, name: &str, version: &str) -> io::Result<()> {
         commit: None,
         detail: None,
         link: None,
-        paths: Vec::new(),
         if_version: Some(if_version),
     };
     operation.validate().map_err(io::Error::other)?;

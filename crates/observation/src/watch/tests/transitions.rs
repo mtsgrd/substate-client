@@ -21,7 +21,7 @@ fn rebase_with_autostash_moves_ranges_and_keeps_uncommitted_work() {
     repo.git(&["commit", "-am", "topic"]);
     repo.write("old", "uncommitted\n");
     let (observer, before) = next(repo.observe());
-    assert_eq!(before.files[FILE], Some(vec![lines(6, 6)]));
+    assert_eq!(before.files[FILE], Some(vec![lines(6, 7)]));
 
     fs::write(repo.main.join(FILE), format!("zero\n{ORIGINAL}")).unwrap();
     git(&repo.main, &["commit", "-am", "shift the base"]);
@@ -29,8 +29,8 @@ fn rebase_with_autostash_moves_ranges_and_keeps_uncommitted_work() {
     repo.git(&["rebase", "--autostash", "main"]);
     let (observer, after) = next(observer);
     assert_eq!(after.base, base);
-    assert_eq!(after.files[FILE], Some(vec![lines(7, 7)]));
-    assert_eq!(after.files["old"], Some(vec![lines(1, 1)]));
+    assert_eq!(after.files[FILE], Some(vec![lines(7, 8)]));
+    assert_eq!(after.files["old"], Some(vec![lines(1, 2)]));
     assert_ne!(before.origins[FILE], after.origins[FILE]);
     assert_eq!(after.origins[FILE], repo.git(&["rev-parse", "HEAD"]));
     assert!(!after.origins.contains_key("old"));
@@ -64,16 +64,17 @@ fn rebase_conflict_tracks_resolution_edits_and_reattaches_to_the_branch() {
         repo.git(&["rev-parse", "REBASE_HEAD"]),
         before.origins["old"]
     );
-    let (observer, conflicted) = next(observer);
-    assert!(conflicted.git.unwrap().branch.is_none());
-    assert_eq!(conflicted.files["old"], None);
+    // Conflict markers are no edit yet: the last report stands until the
+    // conflicts are resolved, rather than ranges nobody can compare.
+    let mut observer = observer;
+    assert_eq!(observer.rescan().unwrap(), before);
 
     repo.write("old", "resolved\n");
     repo.git(&["add", "old"]);
     repo.write(FILE, &ORIGINAL.replace("two", "TWO"));
     let (observer, edited) = next(observer);
-    assert_eq!(edited.files["old"], Some(vec![lines(1, 1)]));
-    assert_eq!(edited.files[FILE], Some(vec![lines(2, 2)]));
+    assert_eq!(edited.files["old"], Some(vec![lines(1, 2)]));
+    assert_eq!(edited.files[FILE], Some(vec![lines(2, 3)]));
     assert!(edited.origins.is_empty());
     repo.git(&["add", FILE]);
     repo.git(&["-c", "core.editor=true", "rebase", "--continue"]);
@@ -99,7 +100,7 @@ fn switching_during_diff_never_publishes_files_under_the_previous_branch() {
     assert_eq!(observer.scan.last.as_ref(), Some(&before));
     let (_, recovered) = next(observer);
     assert_eq!(recovered.git.unwrap().branch.as_deref(), Some("second"));
-    assert_eq!(recovered.files["old"], Some(vec![lines(1, 1)]));
+    assert_eq!(recovered.files["old"], Some(vec![lines(1, 2)]));
 }
 
 #[cfg(unix)]
@@ -123,7 +124,7 @@ fn restoring_the_index_and_disk_during_diff_never_combines_two_states() {
     assert!(raced.is_err());
     assert_eq!(observer.scan.last.as_ref(), Some(&before));
     let (_, after) = next(observer);
-    assert_eq!(after.files, [(FILE.into(), Some(vec![lines(2, 2)]))].into());
+    assert_eq!(after.files, [(FILE.into(), Some(vec![lines(2, 3)]))].into());
 }
 
 #[cfg(unix)]
@@ -150,13 +151,13 @@ fn live_rebase_during_diff_recovers_on_the_new_base_without_a_false_report() {
     assert_eq!(recovered.base, base);
     assert_eq!(
         recovered.files,
-        [("old".into(), Some(vec![lines(1, 1)]))].into()
+        [("old".into(), Some(vec![lines(1, 2)]))].into()
     );
     assert!(observer.fingerprints().dirty("old"));
     assert!(
         observer
             .fingerprints()
-            .get(&base, "old", lines(1, 1))
+            .get(&base, "old", lines(1, 2))
             .is_some()
     );
 }

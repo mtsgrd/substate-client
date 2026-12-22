@@ -1,5 +1,5 @@
 //! Public source-scoped records. Identity comes from a grant, never a body.
-mod value;
+pub mod value;
 use crate::{checks, keys};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,8 +51,6 @@ pub struct Write {
     pub evidence: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<Signal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -81,8 +79,6 @@ pub struct Evidence {
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -128,7 +124,6 @@ impl Write {
                 && self.kind.is_none()
                 && self.evidence.is_none()
                 && self.signal.is_none()
-                && self.expires_at.is_none()
             {
                 Ok(())
             } else {
@@ -148,15 +143,7 @@ impl Write {
             }
             keys::validate_detail(e.title.as_deref())?;
             keys::validate_detail(e.branch.as_deref())?;
-            if e.title.as_ref().is_some_and(|s| s.len() > 200)
-                || e.paths.len() > 64
-                || e.paths.iter().any(|path| {
-                    path.len() > 1024
-                        || path.contains(['\\', ':'])
-                        || path.contains(char::is_control)
-                        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
-                })
-            {
+            if e.title.as_ref().is_some_and(|s| s.len() > 200) {
                 return Err("invalid evidence");
             }
         }
@@ -251,7 +238,7 @@ mod tests {
             r#"{"key":"a","value":[{"n":1,"\u006e":2}],"ifVersion":0,"id":"x"}"#,
             r#"{"key":"lab","value":null,"ifVersion":0,"id":"x"}"#,
             r#"{"key":"lab","value":3,"ifVersion":0,"id":"x","remove":true}"#,
-            r#"{"key":"lab","value":3,"ifVersion":0,"id":"x","evidence":{"paths":["../bad"]}}"#,
+            r#"{"key":"lab","value":3,"ifVersion":0,"id":"x","evidence":{"paths":["src/a"]}}"#,
         ] {
             assert!(!serde_json::from_str::<Write>(payload).is_ok_and(|w| w.validate().is_ok()));
         }

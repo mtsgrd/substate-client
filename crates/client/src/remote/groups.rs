@@ -22,7 +22,15 @@ impl Remote {
         self.post(self.group_endpoint(), request)
     }
 
-    pub fn admit(&self, name: &str, limit: u32, job: &str) -> io::Result<EventStream> {
+    /// Wait for a slot in queue `name`. `waiting` runs once, if the service
+    /// queues the job before granting it.
+    pub fn admit(
+        &self,
+        name: &str,
+        limit: u32,
+        job: &str,
+        waiting: impl FnOnce() + Send + 'static,
+    ) -> io::Result<EventStream> {
         let request = Request::Run {
             name: name.into(),
             limit,
@@ -34,7 +42,7 @@ impl Remote {
             let input = remote
                 .event_source(remote.group_endpoint(), &request)
                 .map_err(io::Error::other)
-                .and_then(await_grant);
+                .and_then(|input| await_grant(input, waiting));
             match input {
                 Ok(mut input) => {
                     if sender.send(Ok(())).is_ok() {
@@ -55,10 +63,15 @@ impl Remote {
     }
 }
 
-fn await_grant(mut input: impl BufRead) -> io::Result<impl BufRead> {
+fn await_grant(mut input: impl BufRead, waiting: impl FnOnce()) -> io::Result<impl BufRead> {
+    let mut waiting = Some(waiting);
     loop {
         match next_event(&mut input)?.as_deref() {
-            Some(groups::WAITING) => {}
+            Some(groups::WAITING) => {
+                if let Some(waiting) = waiting.take() {
+                    waiting();
+                }
+            }
             Some(groups::GRANTED) => return Ok(input),
             _ => return Err(io::Error::other("workspace stream ended without a grant")),
         }
@@ -75,6 +88,19 @@ fn incomplete_ambiguous_or_unexpected_events_never_grant() {
         "data: granted later\n\n",
         ": data: granted\n\n",
     ] {
-        assert!(await_grant(bytes.as_bytes()).is_err());
+        assert!(await_grant(bytes.as_bytes(), || {}).is_err());
+    }
+}
+
+#[test]
+fn a_queued_job_is_told_once_that_it_waits() {
+    use std::cell::Cell;
+    for (bytes, told) in [
+        ("data: granted\n\n", 0),
+        ("data: waiting\n\ndata: waiting\n\ndata: granted\n\n", 1),
+    ] {
+        let count = Cell::new(0);
+        assert!(await_grant(bytes.as_bytes(), || count.set(count.get() + 1)).is_ok());
+        assert_eq!(count.get(), told);
     }
 }

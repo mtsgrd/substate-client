@@ -9,7 +9,9 @@ use substate_protocol::{
 };
 
 const MAX_LINES: usize = 8;
-const MAX_CHARS: usize = 240;
+// Room for a yield naming a branch and a session with the full guidance,
+// so the instruction itself is never cut. The hint editor states it too.
+const MAX_CHARS: usize = 400;
 
 // Never let data inject terminal controls, line breaks or direction changes.
 // Count Unicode scalar values so clipping never splits a UTF-8 character.
@@ -32,6 +34,24 @@ fn field(value: &str, limit: usize) -> String {
         text.push('…');
     }
     text
+}
+
+/// A session's name whole, since agents type it back into commands; names
+/// are already short and safe, so only unsafe characters are replaced.
+fn session(name: &str) -> String {
+    field(name, substate_protocol::MAX_SESSION_NAME)
+}
+
+/// The other session as advice names it: its branch first, which says
+/// whose work it is, then the session agents type back into commands.
+fn other(signal: &Signal) -> String {
+    let name = signal.other.as_deref().map(session);
+    match (signal.branch.as_deref().map(|b| field(b, 64)), name) {
+        (Some(branch), Some(name)) => format!("{branch} (session {name})"),
+        (Some(branch), None) => branch,
+        (None, Some(name)) => name,
+        (None, None) => "Another session".into(),
+    }
 }
 
 fn listing<T>(
@@ -70,6 +90,7 @@ fn key_record(r: &keys::Record, actor: &SessionId) -> String {
         keys::Writer::Session => "session".to_owned(),
         keys::Writer::Webhook => format!("webhook/{}", field(&r.source.id, 32)),
         keys::Writer::Service => "service".to_owned(),
+        keys::Writer::Source => format!("source/{}", field(&r.source.id, 32)),
     };
     let revision = r
         .commit
@@ -98,9 +119,6 @@ pub fn state(keys: &[keys::Record], actor: &SessionId, read: bool) -> String {
         }
         if let Some(link) = &r.link {
             lines.push(format!("  link={link}"));
-        }
-        if !r.paths.is_empty() {
-            lines.push(format!("  paths={}", r.paths.join(", ")));
         }
     }
     listing(
@@ -147,7 +165,20 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
 }
 
 fn range(lines: Lines) -> String {
-    format!("lines {}–{}", lines.start, lines.end)
+    let word = if lines.start == lines.end {
+        "line"
+    } else {
+        "lines"
+    };
+    format!("{word} {}", span(lines.start, lines.end))
+}
+
+fn span<T: std::fmt::Display + PartialEq>(start: T, end: T) -> String {
+    if start == end {
+        format!("{start}")
+    } else {
+        format!("{start}–{end}")
+    }
 }
 
 fn location(path: &str, lines: Option<Lines>) -> String {
@@ -155,6 +186,16 @@ fn location(path: &str, lines: Option<Lines>) -> String {
     match lines {
         Some(r) => format!("{path} {}", range(r)),
         None => path,
+    }
+}
+
+/// A wake headed with the work it is for, as one listener for several
+/// sessions prints it: the branch first, then the session.
+pub fn for_session(branch: Option<&str>, session: &str, text: &str) -> String {
+    let session = field(session, 64);
+    match branch.map(|b| field(b, 64)) {
+        Some(branch) => format!("For {branch} (session {session}):\n{text}"),
+        None => format!("For session {session}:\n{text}"),
     }
 }
 
@@ -167,29 +208,29 @@ fn instruction(signal: &Signal, path: &str, lookup: &Lookup<'_>) -> String {
     let raw = &signal.path;
     match signal.advice {
         Advice::Continue => format!("You reported {path} first. Continue there."),
+        Advice::Yield if signal.rebase => format!(
+            "{} changed since you built on it and has precedence on {path}. Rebase onto it before you push again, and land after it.",
+            other(signal)
+        ),
         Advice::Yield => format!(
-            "{} has precedence on {path}. {}",
-            signal
-                .other
-                .as_deref()
-                .map_or_else(|| "Another session".into(), |name| field(name, 36)),
+            "{} is ahead of you in line on {path}. {}",
+            other(signal),
             guidance(hints::OVERLAP, &[("path", raw)], lookup)
         ),
-        Advice::Possible => match signal.other.as_deref() {
-            Some(name) => format!(
-                "Possible overlap in {path} with {}. No one has precedence: settle it with them before editing further.",
-                field(name, 36)
-            ),
-            None => format!("Possible overlap in {path}. No one has precedence."),
-        },
-        Advice::Note => format!(
-            "{} changed {path}. Carry on.",
-            signal
-                .other
-                .as_deref()
-                .map_or_else(|| "Another session".into(), |name| field(name, 36))
+        Advice::Possible if signal.other.is_none() && signal.branch.is_none() => {
+            format!("Possible overlap in {path}. No one has precedence.")
+        }
+        Advice::Possible => format!(
+            "Possible overlap in {path} with {}. No one has precedence: settle it with them before editing further.",
+            other(signal)
         ),
-        Advice::Resume => format!("The overlap in {path} cleared. Review your edits and resume."),
+        Advice::Note => format!(
+            "{} changed {path}. Carry on: where your lines meet, the first to push goes first.",
+            other(signal)
+        ),
+        Advice::Resume => {
+            format!("No one is ahead of you now on {path}. Review your edits and resume.")
+        }
     }
 }
 
@@ -216,17 +257,19 @@ fn notice(n: &Notice, lookup: &Lookup<'_>) -> String {
     }
 }
 
-// Group by the original path before clipping. Different instructions on
-// different parts of a file must never be combined into a single action.
+// One line per other session and instruction, naming every place it covers,
+// so a wake states each instruction once. Notes and continues need no action:
+// each kind is one line, whoever the others are.
 fn groups_for_display(signals: Vec<(usize, Signal)>) -> Vec<Item> {
     let mut index = std::collections::BTreeMap::new();
     let mut groups = Vec::<Vec<(usize, Signal)>>::new();
     for (order, signal) in signals {
+        let quiet = matches!(signal.advice, Advice::Note | Advice::Continue);
         let key = (
-            signal.path.clone(),
             signal.advice as u8,
-            signal.lines.is_some(),
-            signal.other.clone(),
+            if quiet { None } else { signal.other.clone() },
+            if quiet { None } else { signal.branch.clone() },
+            signal.rebase,
         );
         let i = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -237,29 +280,62 @@ fn groups_for_display(signals: Vec<(usize, Signal)>) -> Vec<Item> {
     groups.into_iter().map(Item::Signals).collect()
 }
 
-fn grouped(signals: &[(usize, Signal)], lookup: &Lookup<'_>) -> String {
-    let first = &signals[0].1;
-    if signals.len() == 1 || first.lines.is_none() {
-        return instruction(first, &location(&first.path, first.lines), lookup);
+/// Each path once, in the order told, with its line ranges.
+fn places(signals: &[(usize, Signal)], label: impl Fn(&Signal) -> Option<String>) -> String {
+    let mut paths = Vec::<(&str, std::collections::BTreeSet<(u32, u32)>, Option<String>)>::new();
+    for (_, s) in signals {
+        let i = paths
+            .iter()
+            .position(|(p, ..)| *p == s.path)
+            .unwrap_or_else(|| {
+                paths.push((&s.path, std::collections::BTreeSet::new(), label(s)));
+                paths.len() - 1
+            });
+        if let Some(r) = s.lines {
+            paths[i].1.insert((r.start.get(), r.end.get()));
+        }
     }
-    let ranges: std::collections::BTreeSet<_> = signals
-        .iter()
-        .filter_map(|(_, s)| s.lines.map(|r| (r.start, r.end)))
-        .collect();
-    let mut location = field(&first.path, 96);
-    location.push_str(" lines ");
-    for (i, (start, end)) in ranges.iter().enumerate() {
-        let span = format!("{start}–{end}");
-        if location.chars().count() + span.len() > 137 {
-            location.push_str(&format!(" (+{} more)", ranges.len() - i));
+    let mut text = String::new();
+    for (i, (path, ranges, label)) in paths.iter().enumerate() {
+        let mut place = field(path, 96);
+        if !ranges.is_empty() {
+            let one = ranges.len() == 1 && ranges.first().is_some_and(|(s, e)| s == e);
+            place.push_str(if one { " line " } else { " lines " });
+            let spans: Vec<String> = ranges.iter().map(|(s, e)| span(s, e)).collect();
+            place.push_str(&spans.join(", "));
+        }
+        if let Some(label) = label {
+            place.push_str(&format!(" ({label})"));
+        }
+        if text.chars().count() + place.chars().count() > 240 {
+            text.push_str(&format!(" (+{} more)", paths.len() - i));
             break;
         }
         if i > 0 {
-            location.push_str(", ");
+            text.push_str("; ");
         }
-        location.push_str(&span);
+        text.push_str(&place);
     }
-    instruction(first, &location, lookup)
+    text
+}
+
+fn grouped(signals: &[(usize, Signal)], lookup: &Lookup<'_>) -> String {
+    let first = &signals[0].1;
+    match first.advice {
+        Advice::Note => format!(
+            "Others changed {}. Carry on: where your lines meet, the first to push goes first.",
+            places(signals, |s| s
+                .branch
+                .as_deref()
+                .or(s.other.as_deref())
+                .map(|b| field(b, 64)))
+        ),
+        Advice::Continue => format!(
+            "You reported {} first. Continue there.",
+            places(signals, |_| None)
+        ),
+        _ => instruction(first, &places(signals, |_| None), lookup),
+    }
 }
 
 // Each item keeps the order it was told in, so what was shown can be
@@ -275,7 +351,11 @@ impl Item {
         match self {
             Self::Key(i) => keys[*i].kind == keys::Kind::Changed,
             Self::Notice(_, n) => n.kind == Kind::Landed,
-            Self::Signals(s) => s[0].1.advice != Advice::Note,
+            // A repeat only updates advice the session already acts on.
+            Self::Signals(s) => {
+                !matches!(s[0].1.advice, Advice::Note | Advice::Continue)
+                    && !s.iter().all(|(_, signal)| signal.repeat)
+            }
         }
     }
 
@@ -395,4 +475,35 @@ pub fn wake_with(batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<(Str
             position,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render;
+    use std::num::NonZeroU32;
+    use substate_protocol::{Advice, Lines, ReportId, Signal};
+
+    #[test]
+    fn advice_names_the_other_session_whole_so_it_can_be_typed_back() {
+        let name = format!("auto-{}", "0123456789abcdef".repeat(4));
+        for advice in [Advice::Yield, Advice::Possible, Advice::Note] {
+            let signal = Signal {
+                position: 1,
+                report: ReportId("r".into()),
+                advice,
+                path: "src/articles.ts".into(),
+                lines: Some(Lines {
+                    start: NonZeroU32::MIN,
+                    end: NonZeroU32::MIN,
+                }),
+                other: Some(name.clone()),
+                branch: None,
+                repeat: false,
+                rebase: false,
+            };
+            let text = render(&signal);
+            assert!(text.contains(&name), "{text}");
+            assert!(!text.contains('…'), "{text}");
+        }
+    }
 }

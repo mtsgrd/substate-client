@@ -8,22 +8,67 @@ use std::process::Command;
 
 const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 
-// Size and SHA-256 of each earlier bundled SKILL.md, newest first. Add
-// the outgoing guide here when shipping a new one. Never trust a heading,
-// a version string or a marker alongside a potentially edited guide.
-const PREVIOUS: &[(u64, &str)] = &[
+// Size and SHA-256 of each SKILL.md a release shipped, newest first. A
+// release build refuses a guide missing here (substate/scripts/bundle.py),
+// so each release can replace the one before. Never trust a heading, a
+// version string or a marker alongside a potentially edited guide.
+const RELEASED: &[(u64, &str)] = &[
+    // 0.6.0
+    (
+        12554,
+        "b59ed05c5a5ea66260d315bdfbc0ed99d1c12e843045db57fce23be4efe9e301",
+    ),
+    // 0.5.1
+    (
+        9594,
+        "40751e7df5a8290a98e231f0884480b272e6fdef99e28fdcef51517785263087",
+    ),
+    // 0.5.0
+    (
+        9020,
+        "5a2433297ed7eb89f1cb06264e409242ad2b676d1ceaa2c487b98006e2b6a1dc",
+    ),
+    // 0.4.2
+    (
+        9036,
+        "654297dd76ec3f90ac75239e145cb448d441fc81635e5875595629cd8a9fcda1",
+    ),
+    // 0.4.0 and 0.4.1
     (
         8438,
         "8439211b194fa52bdfda0322ede9bdb0b6e68e612c6f870fdb301730c4d7f8b9",
     ),
+    // 0.3.1
+    (
+        6453,
+        "dc4946d4fc2bc4f3b555b05fbc4bd32a3335dbf4e75792af3352c40a124f80ab",
+    ),
+    // 0.3.0
+    (
+        6261,
+        "619780495583ae8a49fe8c7c25971a2b611dcbf81e384259468ead8cb7f37517",
+    ),
+    // 0.2.1
+    (
+        5396,
+        "2eb9d3390dfd8702da165064182c0c8cf68b2c3fd1139804591a259d5db313b6",
+    ),
+    // 0.1.0 to 0.2.0
+    (
+        3897,
+        "432a840bc00c3e9d7ee449fac5a7157540def53d583e80a2ee6447fc900a3a07",
+    ),
+    // development
     (
         3372,
         "9a24e51af0e6c31398be1f77da4340a0a372453df0506611d727ff52c59e367e",
     ),
+    // development
     (
         2165,
         "662d76ecf55304d6597e4bf13f0788cc47e93afcbf673db3b3c3cfd2e5b163f8",
     ),
+    // development
     (
         1898,
         "36033c686176c24fc3a9ae27ce7c5e6687e65d812f6f7bc0354de164aaffeef7",
@@ -119,7 +164,7 @@ fn manage(config: &Path, root: &Path, action: Action) -> io::Result<&'static str
             return Ok("not installed");
         }
     }
-    update(&folder, action, PREVIOUS)
+    update(&folder, action, RELEASED)
 }
 
 // Only a candidate for an older release needs the platform checksum tool.

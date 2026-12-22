@@ -6,7 +6,6 @@ use crate::{
     keys::{Context, Store},
 };
 use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 use substate_protocol::{
     Audience, Batch, Registration, ReportId, Scope, Service, SessionId, Signal, Told, WorkingSet,
     keys,
@@ -19,11 +18,7 @@ pub struct Memory {
 
 impl Default for Memory {
     fn default() -> Self {
-        Self::with_clock(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_secs())
-        })
+        Self::with_clock(substate_protocol::now)
     }
 }
 

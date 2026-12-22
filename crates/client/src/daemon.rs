@@ -46,6 +46,7 @@ struct Subscription {
     subscribed: bool,
     announced: Option<u64>,
     json: bool,
+    labelled: bool,
 }
 
 impl Peer {
@@ -162,6 +163,27 @@ impl<S: Service> Daemon<'_, S> {
             .chain(retry)
             .chain(exit.map(|timeout| now + timeout))
             .min()
+    }
+
+    /// A newer listener for a session takes over from the one it had, which
+    /// ends saying so. Advice it was printing is offered again.
+    fn replace_wait(
+        &mut self,
+        peers: &mut Vec<Peer>,
+        id: &SessionId,
+        now: Duration,
+    ) -> io::Result<()> {
+        let Some(index) = peers.iter().position(|peer| {
+            peer.subscription
+                .as_ref()
+                .is_some_and(|sub| &sub.id == id && sub.action.waits())
+        }) else {
+            return Ok(());
+        };
+        let old = peers.swap_remove(index);
+        self.close(&old, now)?;
+        let _ = send(&old.stream, &Reply::Replaced);
+        Ok(())
     }
 
     fn close(&mut self, peer: &Peer, now: Duration) -> io::Result<()> {
@@ -295,6 +317,7 @@ impl<S: Service> Daemon<'_, S> {
                 subscribed: false,
                 announced: None,
                 json: false,
+                labelled: false,
             });
             return Ok(None);
         }
@@ -495,6 +518,7 @@ impl<S: Service> Daemon<'_, S> {
                 dir,
                 fixture,
                 json,
+                labelled,
             } => {
                 if let Some(expected) = guard
                     && !self
@@ -506,6 +530,7 @@ impl<S: Service> Daemon<'_, S> {
                 let reply = self.session(peer, action, id, dir, fixture, now);
                 if let Some(subscription) = &mut peer.subscription {
                     subscription.json = json;
+                    subscription.labelled = labelled;
                 }
                 return reply;
             }
@@ -663,7 +688,8 @@ impl<S: Service> Daemon<'_, S> {
             }
             crate::hints::event_text(&session.binding.as_ref()?.root, event, values)
         };
-        let Some((text, batch)) = batch.and_then(|b| output::wake_with(b, replay, &lookup)) else {
+        let Some((mut text, batch)) = batch.and_then(|b| output::wake_with(b, replay, &lookup))
+        else {
             if sub.action == Action::Read {
                 self.trace
                     .event(Event::Silent, now, Some(id), session.cursor);
@@ -672,6 +698,14 @@ impl<S: Service> Daemon<'_, S> {
             }
             return Ok(true);
         };
+        if sub.labelled {
+            // One listener for several sessions says which work each wake is for.
+            let branch = session
+                .binding
+                .as_ref()
+                .and_then(|b| self.live.branch(&b.root));
+            text = output::for_session(branch, &id.0, &text);
+        }
         if session.expected.replace(batch.position) != Some(batch.position) {
             self.trace
                 .event(Event::Expected, now, Some(id), batch.position);
@@ -1041,6 +1075,11 @@ fn serve<S: Connection>(
                 return send(&peer.stream, &Reply::Done);
             }
             Ok(Some(request)) => {
+                if let Request::Session { id, action, .. } = &request
+                    && action.waits()
+                {
+                    daemon.replace_wait(&mut peers, id, now)?;
+                }
                 // Acknowledgments are saved on close with the wait's final evidence.
                 let persist = matches!(request, Request::Session { .. } | Request::Advance);
                 match daemon.command(&mut peer, request, now) {

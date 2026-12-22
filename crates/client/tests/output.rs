@@ -31,6 +31,9 @@ fn signal(advice: Advice) -> Signal {
         path: "src/lib.rs".into(),
         lines: lines(3, 5),
         other: None,
+        branch: None,
+        repeat: false,
+        rebase: false,
     }
 }
 
@@ -80,7 +83,12 @@ fn landing_replaces_only_the_corresponding_resume() {
         signal(Advice::Yield),
     ];
     let (text, display) = wake(told(15, vec![landed.clone()], &signals), false).unwrap();
-    assert_eq!(text.matches("resume").count(), 2);
+    // Both remaining clearances, one line naming each place.
+    assert_eq!(text.matches("resume").count(), 1, "{text}");
+    assert!(
+        text.contains("now on other lines 3–5; src/lib.rs lines 7–9."),
+        "{text}"
+    );
     assert_eq!(shown(&display), signals[1..]);
 
     // Only a landing replaces it, never a note about the branch's checks.
@@ -104,10 +112,12 @@ fn notes_never_wake_and_follow_actionable_advice() {
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
     assert!(lines[0].contains("abcdef1 landed on main"));
-    assert!(lines[1].contains("Continue"));
-    assert!(lines[2].contains("green again"));
-    assert!(lines[3].contains("fixer role"));
-    assert!(lines[4].contains("Carry on"));
+    // Going first, like a note, rides along after what woke the session.
+    assert!(lines[1].contains("green again"));
+    assert!(lines[2].contains("fixer role"));
+    assert!(lines[3..].iter().any(|l| l.contains("Continue")), "{text}");
+    assert!(lines[3..].iter().any(|l| l.contains("Carry on")), "{text}");
+    assert!(wake(told(17, vec![], &[signal(Advice::Continue)]), false).is_none());
 }
 
 #[test]
@@ -123,9 +133,11 @@ fn hostile_data_and_replay_stay_within_the_wake_budget() {
     let mut warning = signal(Advice::Yield);
     warning.path = hostile;
     warning.lines = landed.lines;
+    // Seven sessions, so seven lines: one session's places share a line.
     let signals: Vec<_> = (0..7)
         .map(|i| Signal {
             path: format!("{i}{}", warning.path),
+            other: Some(format!("s{i}")),
             ..warning.clone()
         })
         .collect();
@@ -134,7 +146,7 @@ fn hostile_data_and_replay_stay_within_the_wake_budget() {
     assert_eq!(text.lines().count(), 8);
     assert!(!text.contains("more."));
     assert!(text.lines().all(|l| {
-        l.chars().count() <= 240
+        l.chars().count() <= 400
             && !l
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2028}'))
@@ -176,7 +188,6 @@ fn reported_status_values_never_inherit_github_advice() {
         },
         detail: None,
         link: None,
-        paths: vec![],
     };
     let show = |r: &Key| state(std::slice::from_ref(r), &actor, true);
     assert_eq!(
@@ -214,7 +225,7 @@ fn one_instruction_per_file_keeps_exact_ranges_and_distinct_actions() {
     let batch = told(11, vec![], &signals);
     let (text, display) = wake(batch.clone(), true).unwrap();
     assert_eq!(text.lines().count(), 3);
-    assert!(text.contains("src/lib.rs lines 3–5, 9–12."));
+    assert!(text.contains("is ahead of you in line on src/lib.rs lines 3–5, 9–12."));
     assert!(text.contains("lines 20–21 first"));
     assert_eq!(display, batch);
 }
@@ -230,9 +241,26 @@ fn yield_advice_names_the_session_that_goes_first() {
     let (text, _) = wake(told(11, vec![], &signals), false).unwrap();
     // Yields to different sessions never merge into one line.
     assert_eq!(text.lines().count(), 3, "{text}");
-    assert!(text.contains("expiry has precedence on src/lib.rs lines 3–4."));
-    assert!(text.contains("login has precedence on src/lib.rs lines 9–10."));
-    assert!(text.contains("Another session has precedence on src/lib.rs lines 3–5."));
+    assert!(text.contains("expiry is ahead of you in line on src/lib.rs lines 3–4."));
+    assert!(text.contains("login is ahead of you in line on src/lib.rs lines 9–10."));
+    assert!(text.contains("Another session is ahead of you in line on src/lib.rs lines 3–5."));
+    // One session's places in several files share one line and one instruction.
+    let files = [
+        named("expiry", 3),
+        Signal {
+            path: "src/api.rs".into(),
+            ..named("expiry", 20)
+        },
+    ];
+    let (text, _) = wake(told(11, vec![], &files), false).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains(
+            "expiry is ahead of you in line on src/lib.rs lines 3–4; src/api.rs lines 20–21."
+        ),
+        "{text}"
+    );
+    assert_eq!(text.matches("Push yours").count(), 1, "{text}");
 }
 
 #[test]
@@ -310,6 +338,54 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
     assert!(text.starts_with("Replaying an unconfirmed wake.\nChecks failed for abcdef1 on main."));
     assert!(text.contains("Repository hint: Inspect main at abcdef123456."));
     assert_eq!(shown.position, 15);
-    let fallback = wake_with(batch.clone(), false, &|_, _| Some("x".repeat(240))).unwrap();
+    let fallback = wake_with(batch.clone(), false, &|_, _| Some("x".repeat(400))).unwrap();
     assert_eq!(fallback.0, wake(batch, false).unwrap().0);
+}
+
+#[test]
+fn advice_names_the_branch_before_the_session_and_repeats_stay_quiet() {
+    let leader = Signal {
+        other: Some("auto-31c3".into()),
+        branch: Some("bob/pinned".into()),
+        lines: lines(7, 7),
+        ..signal(Advice::Yield)
+    };
+    let (text, _) = wake(told(11, vec![], std::slice::from_ref(&leader)), false).unwrap();
+    assert!(
+        text.contains(
+            "bob/pinned (session auto-31c3) is ahead of you in line on src/lib.rs line 7."
+        ),
+        "{text}"
+    );
+    // A full session id and branch leave the instruction whole.
+    let long = Signal {
+        other: Some(format!("auto-{}", "0123456789".repeat(4))),
+        branch: Some("bob/comment-likes-and-more".into()),
+        ..leader.clone()
+    };
+    let (text, _) = wake(told(11, vec![], &[long]), false).unwrap();
+    assert!(text.contains("land after it."), "{text}");
+    let branch_only = Signal {
+        other: None,
+        ..leader.clone()
+    };
+    let (text, _) = wake(told(11, vec![], &[branch_only]), false).unwrap();
+    assert!(text.contains("bob/pinned is ahead of you"), "{text}");
+    // A branch built on the leader's, which has changed since, rebases.
+    let rebase = Signal {
+        rebase: true,
+        ..leader.clone()
+    };
+    let (text, _) = wake(told(11, vec![], &[rebase]), false).unwrap();
+    assert!(
+        text.contains("bob/pinned (session auto-31c3) changed since you built on it"),
+        "{text}"
+    );
+    assert!(text.contains("Rebase onto it"), "{text}");
+    // Only a repeat: nothing wakes, so it waits for the next wake.
+    let repeat = Signal {
+        repeat: true,
+        ..leader
+    };
+    assert!(wake(told(11, vec![], &[repeat]), false).is_none());
 }

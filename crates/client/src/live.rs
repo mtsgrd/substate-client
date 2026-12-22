@@ -263,6 +263,13 @@ pub struct Live {
     rejected: BTreeMap<SessionId, &'static str>,
 }
 
+impl Live {
+    /// The branch the worktree at `root` last reported.
+    pub fn branch(&self, root: &std::path::Path) -> Option<&str> {
+        self.trees.get(root)?.last.as_ref()?.branch.as_deref()
+    }
+}
+
 impl crate::FileView {
     // The viewer displays worktree coordinates. Only an unchanged viewer
     // path on the same comparison base can use the peer's base lines.
@@ -427,7 +434,9 @@ impl Live {
         let (root, repository) = git_setup::discover(dir)?;
         state.check_repository(&repository)?;
         if let Some(binding) = state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
-            if binding.root != root {
+            // One listener can wait for sessions in several worktrees of the
+            // repository. Anything else acts from the session's own worktree.
+            if binding.root != root && !action.waits() {
                 return Err("session is registered in another worktree");
             }
             if action == &Action::End {
@@ -441,6 +450,7 @@ impl Live {
             if binding.ending() {
                 return Err("session is still ending");
             }
+            let root = binding.root.clone();
             self.open(&root, &binding.actor.scope)?;
             return binding.update_labels(action, &self.trees[&root]);
         }

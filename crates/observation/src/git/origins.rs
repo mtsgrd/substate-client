@@ -27,6 +27,8 @@ struct Scan {
     touched: BTreeSet<String>,
     /// False if commits were left out, so an untouched path proves nothing.
     complete: bool,
+    /// The commits scanned, newest first.
+    commits: Vec<String>,
 }
 
 /// What a reported path has instead of contents. A path in neither set has
@@ -37,6 +39,8 @@ pub(super) struct Evidence {
     pub cherry_picks: Origins,
     /// Local only. Edits that no commit holds yet.
     pub dirty: BTreeSet<String>,
+    /// The branch's commits beyond its base, newest first.
+    pub commits: Vec<String>,
 }
 
 struct Change {
@@ -95,6 +99,7 @@ impl History {
             origins,
             dirty,
             cherry_picks,
+            commits: self.scan.commits.clone(),
         }
     }
 }

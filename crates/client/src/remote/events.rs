@@ -227,7 +227,7 @@ mod tests {
                 groups::OPERATOR
             };
             std::thread::scope(|scope| {
-                let admission = scope.spawn(|| client.admit(&name, 2, &job));
+                let admission = scope.spawn(|| client.admit(&name, 2, &job, || {}));
                 let mut stream = receive(&server, route, paired, true, &run);
                 stream.write_all(HEADERS).unwrap();
                 if paired {
@@ -264,7 +264,8 @@ mod tests {
         };
         for missing in [true, false] {
             let (client, server) = fixture(true);
-            let entry = std::thread::spawn(move || client.admit("test", 1, &"11".repeat(16)));
+            let entry =
+                std::thread::spawn(move || client.admit("test", 1, &"11".repeat(16), || {}));
             let mut stream = receive(&server, groups::PAIRED, true, true, &request);
             if missing {
                 stream

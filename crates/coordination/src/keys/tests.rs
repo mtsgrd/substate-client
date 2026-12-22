@@ -27,6 +27,10 @@ fn active() -> BTreeMap<SessionId, WorkingSet> {
                 insertions: Default::default(),
                 cherry_picks: Default::default(),
                 bases: BTreeMap::new(),
+                rebased: Default::default(),
+                pushed: false,
+                branch: None,
+                commits: Vec::new(),
                 origins: BTreeMap::new(),
                 git: None,
                 report: ReportId("r".into()),
@@ -49,7 +53,6 @@ fn set_at(status: &str, version: Option<u64>, commit: Option<String>) -> Operati
         commit,
         detail: Some("latest result".into()),
         link: Some("https://example.test/1".into()),
-        paths: vec!["src/a".into()],
         if_version: version,
     }
 }
@@ -150,7 +153,7 @@ fn only_changing_the_commit_publishes_a_new_version_and_wakes_interested_session
     let changes = store.notices(&id("d"), previous.position);
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].position, updated.position);
-    // b edits a path the key names; a key's paths are data and wake no one.
+    // Nobody else watches the key.
     assert!(store.events("b").is_empty());
     assert!(store.events("a").is_empty());
     assert!(store.events("c").is_empty());
@@ -173,7 +176,7 @@ fn webhook_commits_survive_history_and_omission_clears_the_current_value() {
     let saved = serde_json::to_string(&history).unwrap();
     let cleared = store.one("a", set("ready", Some(1)), 3);
     assert_eq!((cleared.version, cleared.commit.as_deref()), (2, None));
-    // Nobody watches the key, and its paths pick no one.
+    // Nobody watches the key.
     assert!(store.events("b").is_empty());
     store.restore();
     assert_eq!(store.one("b", state(KEY), 4), cleared);
@@ -198,7 +201,7 @@ fn older_stored_statuses_without_a_commit_remain_readable() {
 }
 
 #[test]
-fn exact_paths_and_subscriptions_coalesce_without_own_echoes() {
+fn exact_subscriptions_coalesce_without_own_echoes() {
     let mut store = Store::default();
     store.run("a", subscribe(KEY), 1);
     store.run("b", subscribe(KEY), 2);
@@ -269,7 +272,6 @@ fn json(value: serde_json::Value, version: Option<u64>) -> Operation {
         commit: None,
         detail: None,
         link: None,
-        paths: vec![],
         if_version: version,
     }
 }
@@ -380,7 +382,6 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
         commit: None,
         detail: None,
         link: None,
-        paths: vec![],
         if_version: None,
     };
     store.one("a", named(KEY, "ready"), 1);
@@ -427,7 +428,6 @@ fn check(key: &str, value: &str, commit: &str) -> Operation {
         commit: Some(commit.repeat(40)),
         detail: None,
         link: None,
-        paths: vec![],
         if_version: None,
     }
 }

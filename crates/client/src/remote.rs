@@ -484,7 +484,12 @@ impl Service for Remote {
 
     fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str> {
         work.validate()?;
-        match self.exchange(&actor.session, Request::Report { work })? {
+        match self.exchange(
+            &actor.session,
+            Request::Report {
+                work: Box::new(work),
+            },
+        )? {
             Response::Report { position } => Ok(position),
             _ => Err("expected report response"),
         }

@@ -118,6 +118,10 @@ mod tests {
             git: None,
             cherry_picks: Default::default(),
             bases: Default::default(),
+            rebased: Default::default(),
+            pushed: true,
+            branch: None,
+            commits: Vec::new(),
             origins: commit
                 .map(|c| ("a".to_owned(), c.to_string().repeat(40)))
                 .into_iter()

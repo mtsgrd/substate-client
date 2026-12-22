@@ -48,7 +48,7 @@ fn blob(root: &Path, header: &str) -> Option<String> {
     let oid = header
         .strip_prefix("100644 blob ")
         .or_else(|| header.strip_prefix("100755 blob "))?;
-    if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !substate_protocol::is_object_id(oid) {
         return None;
     }
     git(root, &["cat-file", "blob", oid])
@@ -161,10 +161,7 @@ impl Scan {
 pub(super) fn head(root: &Path) -> Option<String> {
     let revision = git(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let rev = revision.trim();
-    if !matches!(rev.len(), 40 | 64) || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(rev.to_owned())
+    substate_protocol::is_object_id(rev).then(|| rev.to_owned())
 }
 
 pub(super) fn scan(root: &Path) -> Option<Report> {

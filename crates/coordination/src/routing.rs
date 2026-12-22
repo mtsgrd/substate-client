@@ -1,20 +1,5 @@
-//! A signal is eligible for at most one explanation per active session.
-//! Worktree and preference evidence can affect delivery, never authorisation.
-use std::collections::BTreeMap;
-use substate_protocol::{
-    SessionId, WorkingSet,
-    routing::{Decision, Report},
-};
-
-/// The owner of a report that names a branch and a commit.
-pub fn unique_owner<'a>(
-    report: &Report,
-    sessions: &'a BTreeMap<SessionId, WorkingSet>,
-) -> Option<&'a SessionId> {
-    let commit = report.commit.as_ref()?;
-    substate_protocol::checks::validate_commit(commit).ok()?;
-    owner(report.branch.as_ref()?, commit, sessions)
-}
+//! Who a key about a branch and a commit wakes.
+use substate_protocol::{SessionId, WorkingSet};
 
 /// The one owner rule: the one active session on this branch whose HEAD is
 /// this commit. Two worktrees there cannot identify a single owner; one on
@@ -32,20 +17,6 @@ pub fn owner<'a>(
     });
     let (id, _) = candidates.next()?;
     candidates.next().is_none().then_some(id)
-}
-
-/// A report's paths are data: only the owner rule picks who hears it.
-pub fn decide(report: &Report, repeated: bool, owns: bool) -> Decision {
-    if report.signal.is_none() {
-        return Decision::Silent;
-    }
-    if repeated {
-        return Decision::Repeat;
-    }
-    if owns {
-        return Decision::Yours;
-    }
-    Decision::NoMatch
 }
 
 #[cfg(test)]
@@ -67,7 +38,10 @@ mod tests {
         when.is = Some(serde_json::json!({"state": "red"}));
         assert!(when.takes(&serde_json::json!({"state": "red"})));
         assert!(!when.takes(&serde_json::json!("red")));
-        for bad in ["**", "x/**/z", "x/*z", "/abc", "x//", "x/"] {
+        // A role can cover every key.
+        when.key = "**".into();
+        assert!(when.validate().is_ok() && when.matches("alert/custom/19"));
+        for bad in ["x/**/z", "x/*z", "/abc", "x//", "x/"] {
             when.key = bad.into();
             assert!(when.validate().is_err());
         }

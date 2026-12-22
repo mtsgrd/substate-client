@@ -97,6 +97,11 @@ impl Drop for Run {
     }
 }
 
+fn stop(child: &mut Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
 fn finish(mut child: Child) -> Output {
     let deadline = Instant::now() + Duration::from_secs(5);
     while child.try_wait().unwrap().is_none() {
@@ -192,17 +197,20 @@ fn refuses_permissive_or_symlinked_home_and_preserves_a_non_socket() {
 #[test]
 fn observation_outlives_the_wait_and_a_second_session_sees_the_edit() {
     let run = Run::new();
-    let login = run.start(&["watch", "--session", "login"]);
+    let mut login = run.start(&["watch", "--session", "login"]);
     run.until("active=1 waits=1");
     run.cli(&ADVANCE);
     for id in ["billing", "expiry"] {
         run.cli(&["start", "--session", id]);
         run.cli(&ADVANCE);
     }
-    assert!(success(finish(login)).contains("Continue"));
+    // Going first doesn't wake login: its wait goes on until stopped.
+    run.until("active=3 waits=1");
+    stop(&mut login);
+    run.until("active=3 waits=0");
     assert!(
         run.cli(&["watch", "--session", "expiry"])
-            .contains("precedence")
+            .contains("ahead of you in line")
     );
     let expiry = run.start(&["watch", "--session", "expiry"]);
     run.until("active=3 waits=1");
@@ -225,15 +233,136 @@ fn observation_outlives_the_wait_and_a_second_session_sees_the_edit() {
 }
 
 #[test]
+fn a_followed_watch_prints_each_wake_and_listens_on_until_taken_over() {
+    let run = Run::new();
+    run.collision();
+    let mut follow = run.start(&[
+        "watch",
+        "--follow",
+        "--session",
+        "login",
+        "--session",
+        "expiry",
+    ]);
+    let (lines, read) = std::sync::mpsc::channel();
+    let stdout = follow.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stdout)) {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |text: &str| loop {
+        let line = read.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!line.contains("This watch has ended"), "{line}");
+        if line.contains(text) {
+            break;
+        }
+    };
+    wait_for("ahead of you in line");
+    // Still listening: the next wake comes from the same process.
+    run.until("active=3 waits=2");
+    assert!(follow.try_wait().unwrap().is_none());
+    run.cli(&ADVANCE);
+    wait_for("resume");
+    run.until("active=3 waits=2");
+    // A newer listener for both sessions ends it.
+    let mut newer = run.start(&["watch", "--session", "login", "--session", "expiry"]);
+    wait_for("A newer listener now waits for");
+    assert!(finish(follow).status.success());
+    stop(&mut newer);
+}
+
+#[test]
+fn one_watch_listens_for_several_sessions_and_ends_with_the_first_wake() {
+    let run = Run::new();
+    run.collision();
+    let both = ["watch", "--session", "login", "--session", "expiry"];
+    let output = run.command(&both).output().unwrap();
+    let text = success(output.clone());
+    assert!(text.contains("ahead of you in line"), "{text}");
+    // Each wake says which of the sessions it is for.
+    let head = text.lines().next().unwrap();
+    assert!(
+        head.starts_with("For ")
+            && (head.contains("session login") || head.contains("session expiry")),
+        "{text}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("substate watch --session login --session expiry")
+    );
+    let watch = run.start(&both);
+    run.until("active=3 waits=2");
+    run.cli(&ADVANCE);
+    assert!(success(finish(watch)).contains("resume"));
+    // Leaving ends the other session's wait too.
+    run.until("active=3 waits=0");
+    assert!(
+        !run.command(&[
+            "watch",
+            "--session",
+            "login",
+            "--session",
+            "expiry",
+            "--json"
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn a_listener_for_several_sessions_keeps_those_no_newer_one_took() {
+    let run = Run::new();
+    run.collision();
+    let both = ["watch", "--session", "login", "--session", "expiry"];
+    // The overlap wakes the first listener at once; the next one waits.
+    run.cli(&both);
+    let mut older = run.start(&both);
+    run.until("active=3 waits=2");
+    let mut newer = run.start(&["watch", "--session", "login"]);
+    run.until("active=3 waits=2");
+    // Had it stopped when login was taken, it would name login alone below.
+    assert!(
+        older.try_wait().unwrap().is_none(),
+        "the older listener still waits for expiry"
+    );
+    let mut last = run.start(&["watch", "--session", "expiry"]);
+    let ended = finish(older);
+    assert!(ended.status.success());
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(
+        said.contains("A newer listener now waits for login, expiry. Don't rearm this one."),
+        "{said}"
+    );
+    for child in [&mut newer, &mut last] {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+}
+
+#[test]
 fn cancelled_wait_keeps_observation_until_explicit_end() {
     let run = Run::new();
-    let mut child = run.start(&["watch", "--session", "login"]);
+    let older = run.start(&["watch", "--session", "login"]);
     run.until("waits=1");
+    // A newer listener takes over, and the older one says so and that it
+    // isn't to be rearmed.
+    let mut child = run.start(&["watch", "--session", "login"]);
+    let replaced = finish(older);
+    assert!(replaced.status.success());
+    let said = String::from_utf8_lossy(&replaced.stderr);
     assert!(
-        !finish(run.start(&["watch", "--session", "login"]))
-            .status
-            .success()
+        said.contains("A newer listener now waits for login. Don't rearm this one."),
+        "{said}"
     );
+    assert!(!said.contains("rearm it"), "{said}");
+    run.until("waits=1");
     child.kill().unwrap();
     child.wait().unwrap();
     run.until("active=1 waits=0");
@@ -252,10 +381,6 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     let mut daemon = run.start(&["--serve"]);
     run.until("running");
     run.collision();
-    assert!(
-        run.cli(&["watch", "--session", "login"])
-            .contains("Continue")
-    );
     let (reader, writer) = UnixStream::pair().unwrap();
     drop(reader); // guarantee a broken pipe before the CLI can print
     let pending = run
@@ -270,7 +395,7 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     assert!(run.home.join("daemon.sock").exists());
 
     let replay = run.cli(&["watch", "--session", "expiry"]);
-    assert!(replay.contains("Replaying") && replay.contains("precedence"));
+    assert!(replay.contains("Replaying") && replay.contains("ahead of you in line"));
     assert!(run.diagnostics().contains(&Event::Recovered));
     run.cli(&ADVANCE);
     run.cli(&["daemon", "restart"]);
@@ -401,7 +526,7 @@ fn idle_watch_allows_stale_reads_and_has_only_one_waiter() {
     let first = tool("read").spawn().unwrap();
     let second = tool("read").spawn().unwrap();
     let output = success(finish(first)) + &success(finish(second));
-    assert_eq!(output.matches("precedence").count(), 1);
+    assert_eq!(output.matches("ahead of you in line").count(), 1);
     let messages = fs::read_to_string(run.home.join("queue")).unwrap();
     assert_eq!(messages.lines().count(), 1);
     run.until("waits=0");
@@ -412,14 +537,16 @@ fn terminal_wait_and_codex_watch_share_a_collision_and_rearm() {
     let run = Run::new();
     run.cli(&["start", "--session", "expiry"]);
     let tool = codex(&run);
-    let terminal = run.start(&["watch", "--session", "login"]);
+    let mut terminal = run.start(&["watch", "--session", "login"]);
     let watch = tool("watch").spawn().unwrap();
     run.until("active=2 waits=2");
     run.collision();
-    assert!(success(finish(terminal)).contains("Continue"));
     success(finish(watch));
+    // Going first doesn't wake the terminal's login session.
+    run.until("waits=1");
+    stop(&mut terminal);
     let read = || success(finish(tool("read").spawn().unwrap()));
-    assert!(read().contains("precedence"));
+    assert!(read().contains("ahead of you in line"));
     assert!(read().is_empty());
 
     let watch = tool("watch").spawn().unwrap();
@@ -439,7 +566,7 @@ fn terminal_and_codex_follow_restarts_without_duplicate_delivery() {
         run.cli(&["start", "--session", session]);
     }
     let tool = codex(&run);
-    let terminal = run.start(&["watch", "--session", "login"]);
+    let mut terminal = run.start(&["watch", "--session", "login"]);
     let desktop = tool("watch").spawn().unwrap();
     run.until("active=2 waits=2");
     for _ in 0..2 {
@@ -447,9 +574,11 @@ fn terminal_and_codex_follow_restarts_without_duplicate_delivery() {
         run.until("active=2 waits=2");
     }
     run.collision();
-    assert_eq!(success(finish(terminal)).matches("Continue").count(), 1);
     success(finish(desktop));
-    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
+    // Going first doesn't wake the terminal's login session, restarts or not.
+    run.until("waits=1");
+    stop(&mut terminal);
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("ahead of you in line"));
     assert!(success(finish(tool("read").spawn().unwrap())).is_empty());
     assert_eq!(
         fs::read_to_string(run.home.join("queue"))
@@ -470,7 +599,7 @@ fn restart_rechecks_unread_advice_during_a_busy_turn() {
     let _writer = finish_turn(&run);
     success(finish(watch));
     let tool = codex(&run);
-    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("ahead of you in line"));
     assert!(success(finish(tool("read").spawn().unwrap())).is_empty());
 }
 
@@ -568,7 +697,7 @@ fn rejected_queue_retries_on_a_new_completed_turn_and_delivers_once() {
     let tool = codex(&run);
     let watch = unloaded_watch(&run, &tool);
     // With no reminder queued, the read prints the waiting advice.
-    assert!(success(finish(tool("read").spawn().unwrap())).contains("precedence"));
+    assert!(success(finish(tool("read").spawn().unwrap())).contains("ahead of you in line"));
     success(finish(tool("watch").spawn().unwrap()));
     run.cli(&ADVANCE);
     fs::remove_file(run.home.join("unloaded")).unwrap();
@@ -652,7 +781,7 @@ fn uncertain_queue_failure_leaves_advice_for_an_explicit_read() {
     assert!(!run.home.join("codex-test-thread").exists());
     assert!(
         run.cli(&["watch", "--session", "expiry"])
-            .contains("precedence")
+            .contains("ahead of you in line")
     );
 }
 
@@ -669,7 +798,7 @@ fn failed_codex_read_keeps_the_reminder_and_counts_only_the_retry() {
     assert!(!failed.status.success());
     assert!(!run.diagnostics().contains(&Event::Consumed));
     let text = success(finish(tool("read").spawn().unwrap()));
-    assert!(text.contains("precedence"));
+    assert!(text.contains("ahead of you in line"));
     assert_eq!(
         run.diagnostics()
             .iter()
@@ -693,7 +822,7 @@ fn codex_reminders_survive_direct_reads_until_read_in_the_thread() {
     // A read outside the thread prints the advice and keeps the reminder.
     assert!(
         run.cli(&["watch", "--now", "--session", "expiry"])
-            .contains("precedence")
+            .contains("ahead of you in line")
     );
     invoke("watch");
     assert_eq!(fs::read_to_string(&queue).unwrap().lines().count(), 1);
@@ -716,7 +845,7 @@ fn watch_without_a_codex_cli_falls_back_to_exiting_on_advice() {
     run.collision();
     let result = codex(&run)("watch").env("PATH", "").output().unwrap();
     assert!(String::from_utf8_lossy(&result.stderr).contains("Codex reminders are unavailable"));
-    assert!(success(result).contains("precedence"));
+    assert!(success(result).contains("ahead of you in line"));
     assert!(!run.home.join("queue").exists());
 }
 

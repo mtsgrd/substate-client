@@ -101,10 +101,12 @@ impl GitContext {
     }
 
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
-        let sha = |v: &str| v.len() == 40 && crate::is_lower_hex(v);
         if !Self::valid_slug(&self.slug)
-            || !sha(&self.head)
-            || self.upstream_head.as_deref().is_some_and(|head| !sha(head))
+            || !crate::is_object_id(&self.head)
+            || self
+                .upstream_head
+                .as_deref()
+                .is_some_and(|head| !crate::is_object_id(head))
             || self
                 .branch
                 .as_ref()

@@ -5,13 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const LIMIT: usize = 64;
 pub const TOO_MANY: &str = "too many checks for one revision";
 
+/// A full object ID that names a commit: Git's all-zero ID names none.
 pub fn validate_commit(commit: &str) -> Result<(), &'static str> {
-    if matches!(commit.len(), 40 | 64)
-        && commit
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        && commit.bytes().any(|b| b != b'0')
-    {
+    if crate::is_object_id(commit) && commit.bytes().any(|b| b != b'0') {
         Ok(())
     } else {
         Err("expected a full lowercase commit ID")

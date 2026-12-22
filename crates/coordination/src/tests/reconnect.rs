@@ -55,15 +55,17 @@ fn a_base_switch_replaces_stale_order_only_where_peers_still_overlap() {
     s.edit("a", &[(1, 6)]);
     s.edit("b", &[(1, 10)]);
     s.edit("c", &[(4, 10)]);
-    // On 1–3 the old claim is now uncertain. On 4–6 B takes over,
-    // and on 7–10 B was already first. Both parts must survive replay.
+    // On 1–3 the old claim is now uncertain. On 4–6 B takes over, which
+    // wakes it, and on 7–10 B was already first. Both parts must survive
+    // replay.
     s.base = "other";
     assert_eq!(
         s.edit("a", &[(1, 6)]),
         [
             (id("a"), Possible, None),
             (id("b"), Possible, None),
-            on("b", Continue, 4, 10),
+            on("b", Resume, 4, 6),
+            on("b", Continue, 7, 10),
             (id("c"), Possible, None),
             on("c", Yield, 4, 10),
         ]
@@ -114,7 +116,7 @@ fn repeated_leader_expiry_and_reconnect_keep_one_order_without_extra_wakes() {
         let expected: Vec<_> = sessions
             .iter()
             .filter(|name| *name != leaving)
-            .map(|name| on(name, if name == next { Continue } else { Yield }, 1, 8))
+            .map(|name| on(name, if name == next { Resume } else { Yield }, 1, 8))
             .collect();
         assert_eq!(s.expire(leaving), expected);
         assert!(s.expire(leaving).is_empty());
@@ -153,7 +155,7 @@ fn a_new_waiter_only_alerts_the_leader_on_newly_contested_lines() {
     assert_eq!(
         s.expire("a"),
         [
-            on("b", Continue, 3, 7),
+            on("b", Resume, 3, 7),
             on("c", Resume, 1, 2),
             on("c", Yield, 3, 7),
             on("c", Resume, 8, 9),
@@ -246,6 +248,9 @@ fn expected(position: u64, name: &str, advice: Advice) -> (SessionId, Signal) {
             path: "src/auth.ts".into(),
             lines: Some(lines(30, 40)),
             other: None,
+            branch: None,
+            repeat: false,
+            rebase: false,
         },
     )
 }

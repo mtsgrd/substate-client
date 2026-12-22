@@ -99,7 +99,7 @@ pub enum Request {
     Checks { commit: String },
     Keys { operation: crate::keys::Operation },
     Repository { operation: crate::github::Operation },
-    Report { work: WorkingSet },
+    Report { work: Box<WorkingSet> },
     Wait { after: u64 },
 }
 
@@ -162,7 +162,7 @@ impl Frame<Request> {
                 }
                 work.validate()?;
                 Response::Report {
-                    position: service.report(authenticated, work)?,
+                    position: service.report(authenticated, *work)?,
                 }
             }
             Request::Wait { after } => Response::Wait {

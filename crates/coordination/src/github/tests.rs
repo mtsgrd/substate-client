@@ -31,6 +31,10 @@ fn work(branch: &str, head: &str, paths: &[&str]) -> WorkingSet {
         insertions: Default::default(),
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),
+        rebased: Default::default(),
+        pushed: false,
+        branch: None,
+        commits: Vec::new(),
         origins: BTreeMap::new(),
         git: Some(GitContext {
             slug: "Org/Repo".into(),

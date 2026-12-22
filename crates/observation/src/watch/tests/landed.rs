@@ -65,7 +65,7 @@ fn a_busy_default_branch_does_not_bring_back_landed_work() {
     let mut observer = repo.observe();
     let work = observer.rescan().unwrap();
     assert_eq!(work.files.len(), 1);
-    assert_eq!(work.files[FILE], Some(vec![lines(3, 3)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(3, 4)]));
     assert_eq!(work.bases[FILE], first);
     assert_eq!(work.origins[FILE], local);
 
@@ -133,7 +133,7 @@ fn independent_edits_in_the_same_file_survive_a_rebase_without_stale_warnings() 
     repo.write(FILE, ORIGINAL);
     repo.write("old", "old\n");
     let work = observer.rescan().unwrap();
-    assert_eq!(work.files[FILE], Some(vec![lines(6, 6)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(6, 7)]));
     // The upstream insertion shifts line numbers. Only the exact sibling
     // can safely share its published line coordinates.
     assert_eq!(work.bases[FILE], head);
@@ -154,7 +154,7 @@ fn a_conflicting_file_does_not_bring_back_its_landed_sibling() {
     let mut observer = repo.observe();
     let work = observer.rescan().unwrap();
     assert_eq!(work.files.len(), 1);
-    assert_eq!(work.files[FILE], Some(vec![lines(2, 2)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(2, 3)]));
     assert_eq!(work.bases[FILE], repo.base);
 
     // Reverting the verified sibling to the fork is still new work.
@@ -182,5 +182,44 @@ fn an_edit_already_in_the_parent_does_not_prove_the_whole_patch_landed() {
     // A forward merge alone gives the same final bytes. Undoing the
     // topic would also undo the independently published first change.
     let work = repo.observe().rescan().unwrap();
-    assert_eq!(work.files[FILE], Some(vec![lines(2, 2), lines(6, 6)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(2, 3), lines(6, 7)]));
+}
+
+#[test]
+fn a_branch_counts_as_pushed_only_while_its_upstream_holds_it_as_it_stands() {
+    let repo = Repo::new();
+    let mut observer = repo.observe();
+    // With no remote there is nothing to push to: edits count as they come.
+    repo.write(FILE, "local\n");
+    assert!(observer.rescan().unwrap().pushed);
+
+    repo.remote("origin", "git@github.com:team/test.git", "main", &repo.base);
+    let mut observer = repo.observe();
+    repo.git(&["commit", "-qam", "work"]);
+    assert!(!observer.rescan().unwrap().pushed);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["update-ref", "refs/remotes/origin/topic", &head]);
+    repo.git(&["branch", "--set-upstream-to", "origin/topic"]);
+    let pushed = observer.rescan().unwrap();
+    assert!(pushed.pushed);
+    assert_eq!(pushed.branch.as_deref(), Some("topic"));
+
+    // An edit after the push, or a commit the upstream lacks, unpushes it.
+    repo.write(FILE, "edited again\n");
+    assert!(!observer.rescan().unwrap().pushed);
+    repo.git(&["commit", "-qam", "more"]);
+    assert!(!observer.rescan().unwrap().pushed);
+}
+
+#[test]
+fn a_report_lists_the_branchs_commits_beyond_its_base() {
+    let repo = Repo::new();
+    let mut observer = repo.observe();
+    repo.write(FILE, &ORIGINAL.replace("two", "first"));
+    repo.git(&["commit", "-qam", "first"]);
+    let first = repo.git(&["rev-parse", "HEAD"]);
+    repo.write(FILE, &ORIGINAL.replace("two", "second"));
+    repo.git(&["commit", "-qam", "second"]);
+    let second = repo.git(&["rev-parse", "HEAD"]);
+    assert_eq!(observer.rescan().unwrap().commits, [second, first]);
 }

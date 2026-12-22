@@ -154,6 +154,20 @@ impl Selection {
         Ok((utf8(&base)?.trim_end().to_owned(), tip))
     }
 
+    /// Whether the checked-out branch is on its upstream as it stands:
+    /// pushed, with nothing committed since. None without a remote.
+    pub(super) fn pushed(&self, dir: &Path, state: &CheckoutState) -> io::Result<Option<bool>> {
+        let Some(remote) = &self.remote else {
+            return Ok(None);
+        };
+        let reference = utf8(&state.reference)?;
+        if !reference.starts_with("refs/heads/") {
+            return Ok(Some(false));
+        }
+        let upstream = tracking_head(dir, remote, reference)?;
+        Ok(Some(upstream.as_deref() == Some(state.head.as_str())))
+    }
+
     pub(super) fn context(
         &self,
         dir: &Path,

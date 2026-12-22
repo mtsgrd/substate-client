@@ -1,15 +1,18 @@
 //! Read a single workflow as data. Keep parser errors private because they
 //! can quote repository contents, including credentials.
-use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Number, Value};
-use std::fmt;
+use serde::de::IgnoredAny;
+use serde_json::Value;
+use substate_protocol::state::value::strict;
+
+/// How deeply a manifest or workflow may nest, checked while reading.
+const DEPTH: usize = 24;
 
 pub(super) fn json(text: &str) -> Option<Value> {
     if text.len() as u64 > super::MAX_BYTES {
         return None;
     }
     let mut de = serde_json::Deserializer::from_str(text);
-    let root = Node(24).deserialize(&mut de).ok()?;
+    let root = strict(&mut de, DEPTH).ok()?;
     de.end().ok()?;
     Some(root)
 }
@@ -26,80 +29,20 @@ pub(super) fn workflow(text: &str) -> Option<Value> {
         let probe = text.replace(['&', '*', '!'], "@");
         serde_norway::from_str::<IgnoredAny>(&probe).ok()?;
     }
-    let root = Node(24)
-        .deserialize(serde_norway::Deserializer::from_str(text))
-        .ok()?;
+    let root = strict(serde_norway::Deserializer::from_str(text), DEPTH).ok()?;
+    // Norway hands a merge key over as an ordinary one. Never follow one.
+    if merges(&root) {
+        return None;
+    }
     root.get("jobs")?.as_object()?;
     Some(root)
 }
 
-// Enforce the depth limit while reading. Deserializing straight to a JSON
-// object would also let duplicate keys silently replace earlier values.
-#[derive(Clone, Copy)]
-struct Node(u8);
-
-impl<'de> DeserializeSeed<'de> for Node {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
-        let remaining = self
-            .0
-            .checked_sub(1)
-            .ok_or_else(|| D::Error::custom("deep workflow"))?;
-        de.deserialize_any(Node(remaining))
-    }
-}
-
-impl<'de> Visitor<'de> for Node {
-    type Value = Value;
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("workflow data")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        let mut object = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "<<" || object.contains_key(&key) {
-                return Err(A::Error::custom("merge or duplicate key"));
-            }
-            object.insert(key, map.next_value_seed(self)?);
-        }
-        Ok(Value::Object(object))
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(self)? {
-            items.push(item);
-        }
-        Ok(Value::Array(items))
-    }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Value, E> {
-        Ok(value.into())
-    }
-
-    fn visit_f64<E: Error>(self, value: f64) -> Result<Value, E> {
-        Number::from_f64(value)
-            .map(Value::Number)
-            .ok_or_else(|| E::custom("nonfinite number"))
+fn merges(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.contains_key("<<") || fields.values().any(merges),
+        Value::Array(items) => items.iter().any(merges),
+        _ => false,
     }
 }
 

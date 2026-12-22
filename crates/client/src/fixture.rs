@@ -115,6 +115,9 @@ impl Service for FakeService<'_> {
                     path,
                     lines,
                     other: None,
+                    branch: None,
+                    repeat: false,
+                    rebase: false,
                 });
             }
             self.accepted += 1;

@@ -86,9 +86,11 @@ fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
                 .next()
                 .filter(|s| validate_key(s).is_ok());
             add("status", key.map(String::from));
-        } else if let Some((prefix, args)) = line.split_once(" ops/say.sh ")
-            && prefix.starts_with("ZIRC_")
-        {
+        } else if let Some(args) = line.strip_prefix("ops/say.sh ").or_else(|| {
+            line.split_once(" ops/say.sh ")
+                .filter(|(prefix, _)| prefix.starts_with("ZIRC_"))
+                .map(|(_, args)| args)
+        }) {
             if args.starts_with("\"$channel\" landing ") {
                 add("landing", None);
             } else if args.starts_with("\"$(agents)\" deploy ") {
@@ -102,14 +104,10 @@ fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
     }
 }
 
-fn oid(id: &str) -> bool {
-    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
     let unavailable =
         || io::Error::other("cannot inspect committed publisher sources within limits");
-    if !oid(revision) {
+    if !substate_protocol::is_object_id(revision) {
         return Err(unavailable());
     }
     let tree = git_bounded(root, &["ls-tree", "-rlz", revision], 4 * 1024 * 1024)
@@ -129,7 +127,10 @@ pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
         if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob") {
             continue;
         }
-        let id = fields.next().filter(|id| oid(id)).ok_or_else(unavailable)?;
+        let id = fields
+            .next()
+            .filter(|id| substate_protocol::is_object_id(id))
+            .ok_or_else(unavailable)?;
         let size = fields
             .next()
             .and_then(|n| n.parse::<usize>().ok())
@@ -213,6 +214,18 @@ mod tests {
         assert_eq!(found[0].key.as_deref(), Some("ci"));
         assert!(found[1].key.is_none());
         assert_eq!(found[2].key.as_deref(), Some("deploy/web"));
+    }
+
+    #[test]
+    fn finds_landing_and_deploy_lines_with_or_without_settings() {
+        let mut found = Vec::new();
+        inspect(
+            "ops/land.sh",
+            "ops/say.sh \"$channel\" landing \"$1\"\nZIRC_STATE=passed ops/say.sh \"$(agents)\" deploy \"x\"\nX=1 ops/say.sh \"$channel\" landing \"y\"",
+            &mut found,
+        );
+        let kinds: Vec<_> = found.iter().map(|c| (c.line, c.kind.as_str())).collect();
+        assert_eq!(kinds, [(1, "landing"), (2, "deployment")]);
     }
 
     #[test]

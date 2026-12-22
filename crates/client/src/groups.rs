@@ -63,7 +63,10 @@ pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
         Action::Run { name, limit } => {
             let job = unique_id().map_err(io::Error::other)?;
             let remote = workspace()?;
-            let _stream = remote.admit(name, limit, &job)?;
+            let queue = name.to_owned();
+            let _stream = remote.admit(name, limit, &job, move || {
+                eprintln!("substate: waiting for a slot in queue {queue}");
+            })?;
             // On stderr, so the command's own output stays its own. The ID is
             // what --clear takes if this runner is lost.
             eprintln!("substate: job {job} is running in queue {name}");

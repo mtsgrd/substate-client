@@ -1,12 +1,23 @@
-//! The typed envelope already rejects duplicate fields. Apply the same rule
-//! inside arbitrary JSON before a signed write can be reduced to a receipt.
+//! Untrusted JSON, or YAML read through the same data model, as a value.
+//! Deserializing straight to a value would let a repeated key silently
+//! replace the first, and would build a tree of any depth before anything
+//! could measure it.
 use crate::keys::MAX_VALUE_DEPTH;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
+/// A signed write's value. The typed envelope already rejects duplicate
+/// fields: this applies the same rule inside the value before a write can
+/// be reduced to a receipt.
 pub(super) fn decode<'de, D: Deserializer<'de>>(input: D) -> Result<Value, D::Error> {
-    Node(MAX_VALUE_DEPTH).deserialize(input)
+    strict(input, MAX_VALUE_DEPTH)
+}
+
+/// A value with at most `depth` arrays and objects nested in each other,
+/// refusing a repeated object key and a number JSON cannot hold.
+pub fn strict<'de, D: Deserializer<'de>>(input: D, depth: usize) -> Result<Value, D::Error> {
+    Node(depth).deserialize(input)
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +43,7 @@ impl<'de> Visitor<'de> for Node {
     type Value = Value;
 
     fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("JSON with unique object keys")
+        out.write_str("a value with unique object keys")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
@@ -40,7 +51,7 @@ impl<'de> Visitor<'de> for Node {
         let mut fields = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if fields.contains_key(&key) {
-                return Err(A::Error::custom("duplicate value field"));
+                return Err(A::Error::custom("duplicate object key"));
             }
             fields.insert(key, map.next_value_seed(child)?);
         }

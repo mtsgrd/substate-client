@@ -54,7 +54,7 @@ pub(super) fn verified(root: &Path, head: &str, scan: &Scan) -> Option<Origins> 
             continue;
         }
         if let Some(source) = trailer(change.message) {
-            if source.len() == change.id.len() && source.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if source.len() == change.id.len() && substate_protocol::is_object_id(source) {
                 pairs.insert(change.id, source);
             }
         } else {

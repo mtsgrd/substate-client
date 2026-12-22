@@ -36,7 +36,7 @@ pub const OVERLAP: Event = Event {
     id: "overlap",
     label: "Overlapping edits",
     trigger: "Another session has precedence",
-    instructions: "Keep your edits and work elsewhere until it clears.",
+    instructions: "Push yours only after it lands, then rebase onto it. If it is your own work, build on its branch and land after it.",
     fields: &["path"],
 };
 pub const REPORT: Event = Event {

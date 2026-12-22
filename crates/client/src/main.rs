@@ -11,6 +11,7 @@ mod hints;
 mod identity;
 mod listener;
 mod live;
+mod mcp;
 mod paint;
 mod registration;
 mod roles;
@@ -88,6 +89,10 @@ enum Request {
         /// Answer a wake as the keys that changed, for `watch --json`.
         #[serde(default)]
         json: bool,
+        /// Head a wake with the branch it is for, when one listener waits
+        /// for several sessions.
+        #[serde(default)]
+        labelled: bool,
     },
     Reminder {
         id: SessionId,
@@ -113,6 +118,8 @@ enum Reply {
     FileView(FileView),
     Done,
     Text(String),
+    /// A newer listener now waits for this session: this wait ends.
+    Replaced,
     Advice(Option<u64>),
     Wake(String),
     /// A wake for `watch --json`: the keys to print, and whether the text
@@ -187,6 +194,12 @@ fn communicate(
             Reply::Done => return Ok(()),
             Reply::Error(message) => return Err(io::Error::other(message)),
             Reply::Text(text) => return out.write_all(text.as_bytes()),
+            Reply::Replaced => {
+                if let Some(name) = &name {
+                    taken_over().push(name.clone());
+                }
+                return Ok(());
+            }
             Reply::Wake(text) => {
                 out.write_all(text.as_bytes())?;
                 out.flush()?;
@@ -334,23 +347,20 @@ fn run(args: &[&str]) -> io::Result<()> {
             return watch::set(words, name);
         }
         ["watch-file", ..] => return watch_command(args),
+        ["mcp", "--session", name] => return mcp::serve(name),
+        ["watch", sessions @ ..]
+            if sessions.len() > 2
+                && sessions
+                    .chunks(2)
+                    .all(|p| p[0] == "--session" && p.len() == 2) =>
+        {
+            if json {
+                return Err(io::Error::other("watch --json takes one session"));
+            }
+            return watch_sessions(sessions.iter().skip(1).step_by(2).copied());
+        }
         ["start" | "set", ..] | ["watch" | "end"] | ["watch", "--now"] | [.., "--session", _] => {
-            let (action, id) = args::session(args)?;
-            let fixture = fixture_mode()?;
-            if action.starts() && !fixture {
-                tracking::check()?;
-            }
-            if fixture {
-                Scenario::login().actor(&id).map_err(io::Error::other)?;
-            }
-            Request::Session {
-                guard: None,
-                fixture,
-                action,
-                id,
-                dir: std::env::current_dir()?,
-                json,
-            }
+            session_request(args, json)?
         }
         ["fixture", "advance"] if fixture_mode()? => Request::Advance,
         ["daemon", "status" | "restart"] => Request::Status,
@@ -358,10 +368,107 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["daemon", "diagnostics"] => Request::Diagnostics,
         _ => return Err(io::Error::other(HELP)),
     };
-    send_request(args, request)
+    let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
+    send_request(args, request, out)
 }
 
-fn send_request(args: &[&str], request: Request) -> io::Result<()> {
+/// A session command's request, as the command line sends it.
+fn session_request(args: &[&str], json: bool) -> io::Result<Request> {
+    let (action, id) = args::session(args)?;
+    let fixture = fixture_mode()?;
+    if action.starts() && !fixture {
+        tracking::check()?;
+    }
+    if fixture {
+        Scenario::login().actor(&id).map_err(io::Error::other)?;
+    }
+    Ok(Request::Session {
+        guard: None,
+        fixture,
+        action,
+        id,
+        dir: std::env::current_dir()?,
+        json,
+        labelled: false,
+    })
+}
+
+/// Send a session command as the command line does, its output to `out`.
+fn session_command(args: &[&str], json: bool, out: impl Write) -> io::Result<()> {
+    send_request(args, session_request(args, json)?, out)
+}
+
+/// One listener for several sessions, each in its own checkout. It ends
+/// with the first wake for any of them, as a watch of one does. A wake that
+/// arrives as it ends is never printed, so it comes again.
+fn watch_sessions<'a>(names: impl Iterator<Item = &'a str>) -> io::Result<()> {
+    static PRINTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// Takes the right to print at its first write and keeps it.
+    struct Held(Option<std::sync::MutexGuard<'static, ()>>);
+    impl Write for Held {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.0.is_none() {
+                self.0 = Some(
+                    PRINTING
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+            io::stdout().write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            io::stdout().flush()
+        }
+    }
+    let home = std::sync::Arc::new(Home::select(false)?);
+    let fixture = fixture_mode()?;
+    let dir = std::env::current_dir()?;
+    let (done, ended) = std::sync::mpsc::channel();
+    let mut waiting = 0;
+    for name in names {
+        waiting += 1;
+        let id = SessionId(name.into());
+        if fixture {
+            Scenario::login().actor(&id).map_err(io::Error::other)?;
+        }
+        let request = Request::Session {
+            guard: None,
+            fixture,
+            action: Action::Wait,
+            id,
+            dir: dir.clone(),
+            json: false,
+            labelled: true,
+        };
+        let stream = home
+            .client(true)?
+            .ok_or_else(|| io::Error::other("daemon stopped"))?;
+        let (home, done, name) = (home.clone(), done.clone(), name.to_owned());
+        std::thread::spawn(move || {
+            let out = paint::Lines::new(Held(None), paint::wanted());
+            let _ = done.send((name, communicate(stream, request, Some(&home), out)));
+        });
+    }
+    // A session a newer listener took over leaves this one waiting for the
+    // rest. The others still wait when one wakes; leaving ends them.
+    loop {
+        let (name, result) = ended.recv().map_err(io::Error::other)?;
+        waiting -= 1;
+        if waiting == 0 || result.is_err() || !taken_over().contains(&name) {
+            return result;
+        }
+    }
+}
+
+/// The sessions whose wait a newer listener took over while this one ran.
+fn taken_over() -> std::sync::MutexGuard<'static, Vec<String>> {
+    static TAKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn send_request(args: &[&str], request: Request, out: impl Write) -> io::Result<()> {
     let bare = args == ["start"];
     let home = Home::select(bare)?;
     let checkout_command = matches!(args, ["watch" | "end"] | ["watch", "--now"])
@@ -399,7 +506,6 @@ fn send_request(args: &[&str], request: Request) -> io::Result<()> {
                 Request::Session { id, .. } if bare => Some(id.clone()),
                 _ => None,
             };
-            let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
             let result = communicate(stream, request, Some(&home), out);
             if !home.is_embedded()
                 && let Some(command) = command
@@ -498,6 +604,9 @@ fn dispatch() -> io::Result<i32> {
         let _job = update::job()?;
         return groups::run(flags, &command);
     }
+    if let ["watch", "--follow", rest @ ..] = words.as_slice() {
+        return follow(rest);
+    }
     run(&words)?;
     if let Some(line) = moved(&words) {
         eprintln!("{}", paint::warning(&line));
@@ -507,6 +616,61 @@ fn dispatch() -> io::Result<i32> {
         eprintln!("{line}");
     }
     Ok(0)
+}
+
+/// `watch --follow`: one watch after another, each wake printed whole as it
+/// comes, for a tool that turns printed lines into messages. It ends only on
+/// an error, or once newer listeners have taken over all its sessions.
+fn follow(rest: &[&str]) -> io::Result<i32> {
+    let mut words = vec!["watch"];
+    words.extend(rest);
+    let mut told_moved = None;
+    loop {
+        let began = std::time::Instant::now();
+        run(&words)?;
+        let moved = moved(&words);
+        if moved.is_some() && moved != told_moved {
+            println!("{}", moved.as_deref().unwrap_or_default());
+        }
+        told_moved = moved;
+        io::stdout().flush()?;
+        // Sessions a newer listener took over are its now: listen on for the
+        // rest, and stop once none is left.
+        let taken = taken_over().clone();
+        if !taken.is_empty() {
+            let (named, kept) = without_sessions(&words, &taken);
+            if named == 0 || !kept.contains(&"--session") {
+                println!(
+                    "A newer listener now waits for {}. This one has stopped.",
+                    taken.join(", ")
+                );
+                return Ok(0);
+            }
+            words = kept;
+            taken_over().clear();
+        }
+        // A wait that ends at once, without a wake, is never retried in a spin.
+        if began.elapsed() < std::time::Duration::from_secs(1) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+/// `words` without the sessions in `taken`, and how many it named at all.
+fn without_sessions<'a>(words: &[&'a str], taken: &[String]) -> (usize, Vec<&'a str>) {
+    let (mut named, mut kept, mut iter) = (0, Vec::new(), words.iter());
+    while let Some(&word) = iter.next() {
+        if word == "--session" {
+            let Some(&name) = iter.next() else { break };
+            named += 1;
+            if !taken.iter().any(|t| t == name) {
+                kept.extend(["--session", name]);
+            }
+        } else {
+            kept.push(word);
+        }
+    }
+    (named, kept)
 }
 
 /// What a watch that just exited says last: the same command, to run again
@@ -547,13 +711,43 @@ fn refused(e: &clap::Error) -> i32 {
 }
 
 fn rearm(words: &[&str]) -> Option<String> {
-    match words {
-        ["watch", rest @ ..] if rest.first() != Some(&"--now") => Some(format!(
-            "This watch has ended. Act on it, then rearm it in the background: substate {}",
-            words.join(" ")
-        )),
-        _ => None,
+    let ["watch", rest @ ..] = words else {
+        return None;
+    };
+    if rest.first() == Some(&"--now") {
+        return None;
     }
+    rearm_without(words, &taken_over())
+}
+
+/// The rearm line, leaving out sessions a newer listener took over: run
+/// again with them, it would take them back. With none left, say so.
+fn rearm_without(words: &[&str], taken: &[String]) -> Option<String> {
+    let mut kept = Vec::with_capacity(words.len());
+    let mut sessions = 0;
+    let mut iter = words.iter();
+    while let Some(&word) = iter.next() {
+        if word == "--session" {
+            let name = iter.next()?;
+            if taken.iter().any(|t| t == name) {
+                continue;
+            }
+            sessions += 1;
+            kept.extend(["--session", name]);
+        } else {
+            kept.push(word);
+        }
+    }
+    if !taken.is_empty() && sessions == 0 {
+        return Some(format!(
+            "A newer listener now waits for {}. Don't rearm this one.",
+            taken.join(", ")
+        ));
+    }
+    Some(format!(
+        "This watch has ended. Act on it, then rearm it in the background: substate {}",
+        kept.join(" ")
+    ))
 }
 
 fn main() -> ExitCode {
@@ -574,5 +768,19 @@ mod tests {
         assert!(line.ends_with("substate watch --role fixer --session a"));
         assert!(super::rearm(&["watch", "--now", "--session", "a"]).is_none());
         assert!(super::rearm(&["watch-file", "src/a.rs", "--json"]).is_none());
+    }
+
+    #[test]
+    fn a_watch_a_newer_listener_took_over_rearms_only_what_it_kept() {
+        let words = ["watch", "--session", "a", "--session", "b"];
+        let line = super::rearm_without(&words, &["a".into()]).unwrap();
+        assert!(line.ends_with("substate watch --session b"), "{line}");
+        let line = super::rearm_without(&words, &["a".into(), "b".into()]).unwrap();
+        assert_eq!(
+            line,
+            "A newer listener now waits for a, b. Don't rearm this one."
+        );
+        let line = super::rearm_without(&["watch"], &["a".into()]).unwrap();
+        assert!(line.starts_with("A newer listener"), "{line}");
     }
 }

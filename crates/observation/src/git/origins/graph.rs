@@ -24,7 +24,7 @@ struct Entry<'a> {
     object: &'a str,
 }
 
-const COMMITS: usize = 128;
+const COMMITS: usize = substate_protocol::MAX_COMMITS;
 
 pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
     let commits = output(
@@ -57,6 +57,12 @@ pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
         .flat_map(|parent| parent.changed.keys().copied())
         .collect();
     Some(Scan {
+        commits: utf8(&commits)
+            .ok()?
+            .lines()
+            .filter_map(|line| line.split_ascii_whitespace().next())
+            .map(str::to_owned)
+            .collect(),
         changes: paths
             .iter()
             .filter_map(|path| Some(((*path).to_owned(), resolve(&graph, head, path)?)))

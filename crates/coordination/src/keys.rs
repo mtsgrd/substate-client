@@ -99,7 +99,6 @@ enum Value {
         commit: Option<String>,
         detail: Option<String>,
         link: Option<String>,
-        paths: Vec<String>,
     },
     /// A reservation from before 0.5.0, kept as it was stored. Nothing reads
     /// or lists it, and nothing can make another.
@@ -130,7 +129,6 @@ impl Entry {
             commit: None,
             detail: None,
             link: None,
-            paths: Vec::new(),
             version: self.version,
             position: self.position,
             source: self.source.clone(),
@@ -140,14 +138,12 @@ impl Entry {
             commit,
             detail,
             link,
-            paths,
         } = &self.value
         {
             record.value = (!value.is_null()).then(|| value.clone());
             record.commit.clone_from(commit);
             record.detail.clone_from(detail);
             record.link.clone_from(link);
-            record.paths.clone_from(paths);
         }
         record
     }
@@ -362,7 +358,6 @@ impl Store {
             commit,
             detail,
             link,
-            paths,
             if_version,
         } = op
         else {
@@ -386,7 +381,6 @@ impl Store {
                 commit,
                 detail,
                 link,
-                paths,
             },
             source,
             ctx,
@@ -451,7 +445,6 @@ impl Store {
                     commit: None,
                     detail: None,
                     link: None,
-                    paths: vec![],
                 };
                 self.publish(
                     &key,
@@ -491,7 +484,6 @@ impl Store {
                 commit: None,
                 detail: None,
                 link: None,
-                paths: vec![],
             };
             self.publish(
                 &key,
@@ -522,7 +514,6 @@ impl Store {
             commit,
             detail: None,
             link: None,
-            paths: vec![],
         };
         let mut changes = Vec::new();
         let mut kept = BTreeSet::new();
@@ -643,7 +634,6 @@ impl Store {
             commit,
             detail,
             link: None,
-            paths: vec![],
         };
         self.publish(key, value, ctx.source(Writer::Service, RULE_SOURCE), ctx);
     }
@@ -651,7 +641,7 @@ impl Store {
     fn publish(&mut self, key: &str, value: Value, source: Source, ctx: &Context<'_>) {
         let own = |id: &SessionId| source.kind == Writer::Session && source.id == id.0;
         let mut changed = BTreeSet::new();
-        // Watchers hear the change. A key's paths are data and wake no one.
+        // Watchers hear the change.
         for id in ctx.active.keys() {
             if !own(id)
                 && self

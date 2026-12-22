@@ -13,7 +13,10 @@ const PROGRAM: &str = "substate";
 /// The commands under their headings, in the order `substate --help` lists them.
 const GROUPS: [(&str, &[&str]); 4] = [
     ("Set up", &["track", "ignore", "login", "start", "end"]),
-    ("Shared state", &["set", "read", "keys", "watch", "rule"]),
+    (
+        "Shared state",
+        &["set", "read", "keys", "watch", "rule", "mcp"],
+    ),
     ("Take turns", &["run"]),
     ("This machine", &["update", "skills", "daemon"]),
 ];
@@ -163,9 +166,6 @@ enum Command {
         /// A link to more, such as a build.
         #[arg(long, value_name = "URL")]
         link: Option<String>,
-        /// Files the value is about, separated by commas.
-        #[arg(long, value_name = "PATH,...")]
-        paths: Vec<String>,
         #[command(flatten)]
         session: Session,
         /// Print the saved value and its version as JSON. Needs --session.
@@ -211,6 +211,11 @@ enum Command {
         /// Print waiting wakes and exit at once, silently if none.
         #[arg(long, conflicts_with_all = ["keys", "role"])]
         now: bool,
+        /// Keep listening: print each wake as it comes and never exit, for a
+        /// tool that turns each printed line into a message, such as Claude
+        /// Code's Monitor. A newer listener for the session ends it.
+        #[arg(long, conflicts_with_all = ["now", "role", "json"])]
+        follow: bool,
         /// Wait for this session's work in a role, print it as JSON and exit.
         #[arg(
             long,
@@ -222,8 +227,10 @@ enum Command {
         /// Hand what this session holds in the role back to another listener.
         #[arg(long, requires = "role")]
         release: bool,
-        #[command(flatten)]
-        session: Session,
+        /// The session to act as. Without it, the session this checkout
+        /// started. Name several to wake on the first wake for any of them.
+        #[arg(long, value_name = "NAME")]
+        session: Vec<String>,
         /// Print each changed key as a JSON line, and anything else as a wake.
         #[arg(long)]
         json: bool,
@@ -250,6 +257,18 @@ enum Command {
         /// Remove the rule.
         #[arg(long, conflicts_with_all = ["all", "is"])]
         remove: bool,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Serve this session's keys to an agent over MCP
+    #[command(
+        long_about = "Serve this session's keys over MCP on standard input and output, for an\n\
+            agent to start: substate mcp --session NAME. Every key change is the event\n\
+            substate.key_changed (MCP Events, push or poll), with the line watch --json\n\
+            prints. Subscribing watches ** for the session. The tools read_key and\n\
+            set_key read and set one key."
+    )]
+    Mcp {
         #[command(flatten)]
         session: Named,
     },
@@ -457,7 +476,8 @@ impl Cli {
             | Command::Read { .. }
             | Command::Keys { .. }
             | Command::Watch { .. }
-            | Command::Rule { .. }) => state(command, &mut word),
+            | Command::Rule { .. }
+            | Command::Mcp { .. }) => state(command, &mut word),
             Command::Run {
                 queue,
                 limit,
@@ -505,7 +525,6 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             if_version,
             detail,
             link,
-            paths,
             session,
             json,
         } => {
@@ -516,9 +535,6 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             flag(&mut word, "--if-version", if_version.as_deref());
             flag(&mut word, "--detail", detail.as_deref());
             flag(&mut word, "--link", link.as_deref());
-            for path in &paths {
-                flag(&mut word, "--paths", Some(path));
-            }
             flag(&mut word, "--session", session.session.as_deref());
             if json {
                 word("--json");
@@ -539,30 +555,7 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             }
             flag(&mut word, "--session", Some(&session.session));
         }
-        Command::Watch {
-            keys,
-            now,
-            role,
-            release,
-            session,
-            json,
-        } => {
-            word("watch");
-            if now {
-                word("--now");
-            }
-            flag(&mut word, "--role", role.as_deref());
-            if release {
-                word("--release");
-            }
-            for key in &keys {
-                word(key);
-            }
-            flag(&mut word, "--session", session.session.as_deref());
-            if json {
-                word("--json");
-            }
-        }
+        Command::Watch { .. } => watch(command, &mut word),
         Command::Rule {
             key,
             all,
@@ -584,7 +577,48 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             }
             flag(&mut word, "--session", Some(&session.session));
         }
+        Command::Mcp { session } => {
+            for part in ["mcp", "--session", &session.session] {
+                word(part);
+            }
+        }
         _ => unreachable!("state is only called with its own commands"),
+    }
+}
+
+/// The watch command's words.
+fn watch(command: Command, mut word: impl FnMut(&str)) {
+    let Command::Watch {
+        keys,
+        now,
+        follow,
+        role,
+        release,
+        session,
+        json,
+    } = command
+    else {
+        unreachable!("watch is only called with its own command")
+    };
+    word("watch");
+    if follow {
+        word("--follow");
+    }
+    if now {
+        word("--now");
+    }
+    flag(&mut word, "--role", role.as_deref());
+    if release {
+        word("--release");
+    }
+    for key in &keys {
+        word(key);
+    }
+    for name in &session {
+        flag(&mut word, "--session", Some(name));
+    }
+    if json {
+        word("--json");
     }
 }
 

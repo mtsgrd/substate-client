@@ -65,11 +65,7 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
 }
 
 pub fn validate_job(job: &str) -> Result<(), &'static str> {
-    if job.len() != 32
-        || !job
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if job.len() != 32 || !crate::is_lower_hex(job) {
         return Err("invalid job ID");
     }
     Ok(())

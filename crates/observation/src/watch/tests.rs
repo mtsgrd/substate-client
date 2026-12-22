@@ -72,7 +72,7 @@ fn branch_index_and_worktree_use_the_same_base_lines() {
     assert_eq!(work.files.len(), 1);
     assert_eq!(
         work.files[FILE],
-        Some(vec![lines(1, 1), lines(3, 4), lines(7, 7)])
+        Some(vec![lines(1, 2), lines(3, 5), lines(7, 8)])
     );
 }
 
@@ -85,8 +85,8 @@ fn staged_edits_survive_an_unstaged_restore_without_duplicate_ranges() {
     repo.write("old", "old\n");
     repo.write(FILE, "one\nTWO\nTHREE\nfour\nfive\nsix\nseven\n");
     let (_, work) = next(repo.observe());
-    assert_eq!(work.files[FILE], Some(vec![lines(1, 3)]));
-    assert_eq!(work.files["old"], Some(vec![lines(1, 1)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(1, 4)]));
+    assert_eq!(work.files["old"], Some(vec![lines(1, 2)]));
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn untracked_is_opt_in_and_respects_standard_excludes() {
 }
 
 #[test]
-fn renames_binary_and_pure_insertions_do_not_invent_lines() {
+fn renames_and_binary_do_not_invent_lines_and_insertions_touch_their_neighbours() {
     let repo = Repo::new();
     let renamed = "renamed \"file\" β";
     repo.git(&["mv", "old", renamed]);
@@ -116,26 +116,27 @@ fn renames_binary_and_pure_insertions_do_not_invent_lines() {
     assert_eq!(work.insertions[renamed], vec![lines(1, 1)]);
     assert_eq!(work.insertions.len(), 2);
     assert_eq!(work.files.len(), 5);
-    assert_eq!(work.files["old"], Some(vec![lines(1, 1)]));
-    for path in [renamed, FILE, "empty", "data"] {
+    assert_eq!(work.files["old"], Some(vec![lines(1, 2)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(1, 1)]));
+    for path in [renamed, "empty", "data"] {
         assert_eq!(work.files[path], None);
     }
 }
 
 #[test]
-fn inserted_lines_follow_the_worktree_without_changing_base_ranges() {
+fn inserted_lines_follow_the_worktree_and_touch_the_base_lines_beside_them() {
     let repo = Repo::new();
     repo.write(FILE, &format!("{ORIGINAL}staged only\n"));
     repo.git(&["add", FILE]);
     repo.write(FILE, ORIGINAL);
     let (observer, staged) = next(repo.observe());
     assert!(staged.insertions.is_empty());
-    assert_eq!(staged.files[FILE], None);
+    assert_eq!(staged.files[FILE], Some(vec![lines(7, 8)]));
 
     repo.write(FILE, &ORIGINAL.replace("two", "two\nnew\nmore"));
     let (observer, added) = next(observer);
     assert_eq!(added.insertions[FILE], vec![lines(3, 4)]);
-    assert_eq!(added.files[FILE], None);
+    assert_eq!(added.files[FILE], Some(vec![lines(2, 3), lines(7, 8)]));
 
     repo.write(
         FILE,
@@ -145,7 +146,11 @@ fn inserted_lines_follow_the_worktree_without_changing_base_ranges() {
     );
     let (_, mixed) = next(observer);
     assert_eq!(mixed.insertions[FILE], vec![lines(3, 3)]);
-    assert_eq!(mixed.files[FILE], Some(vec![lines(6, 6)]));
+    assert_eq!(
+        mixed.files[FILE],
+        // The change to line 6 reaches line 7, beside the insertion.
+        Some(vec![lines(2, 3), lines(6, 8)])
+    );
 }
 
 #[test]
@@ -156,7 +161,7 @@ fn worktree_and_index_events_wake_and_reverts_clear() {
     repo.write("unsaved", "replacement\n");
     fs::rename(repo.linked.join("unsaved"), repo.linked.join(FILE)).unwrap();
     let (observer, edited) = next(observer);
-    assert_eq!(edited.files[FILE], Some(vec![lines(1, 7)]));
+    assert_eq!(edited.files[FILE], Some(vec![lines(1, 8)]));
     assert_ne!(initial.report, edited.report);
 
     repo.write(FILE, ORIGINAL);
@@ -169,7 +174,7 @@ fn worktree_and_index_events_wake_and_reverts_clear() {
     let (_, staged) = next(observer);
     assert_eq!(
         staged.files,
-        [("old".into(), Some(vec![lines(1, 1)]))].into()
+        [("old".into(), Some(vec![lines(1, 2)]))].into()
     );
 }
 
@@ -224,7 +229,7 @@ fn shared_refs_and_branch_switches_recompute_the_merge_base() {
     repo.git(&["pack-refs", "--all"]);
     let (observer, work) = next(GitObserver::new(&repo.linked, remote).unwrap());
     assert_eq!(work.base, repo.base);
-    assert_eq!(work.files["old"], Some(vec![lines(1, 1)]));
+    assert_eq!(work.files["old"], Some(vec![lines(1, 2)]));
 
     git(&repo.main, &["update-ref", remote, &tip]);
     let (observer, advanced) = next(observer);
@@ -351,7 +356,7 @@ fn reconnect_reconciles_without_consuming_any_events() {
     repo.write("old", "changed\n");
     let changed = observer.rescan().unwrap();
     assert_ne!(clean.report, changed.report);
-    assert_eq!(changed.files["old"], Some(vec![lines(1, 1)]));
+    assert_eq!(changed.files["old"], Some(vec![lines(1, 2)]));
     // Same ranges and base, different contents. No new report.
     repo.write("old", "another change\n");
     assert_eq!(observer.rescan().unwrap(), changed);
@@ -372,8 +377,8 @@ fn overflow_recovers_missed_edits_and_suppresses_duplicate_reports() {
     fs::remove_file(repo.linked.join(FILE)).unwrap();
     signal.event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
     let (mut observer, recovered) = next(observer);
-    assert_eq!(recovered.files["old"], Some(vec![lines(1, 1)]));
-    assert_eq!(recovered.files[FILE], Some(vec![lines(1, 7)]));
+    assert_eq!(recovered.files["old"], Some(vec![lines(1, 2)]));
+    assert_eq!(recovered.files[FILE], Some(vec![lines(1, 8)]));
 
     repo.write("private", "ignored\n");
     for _ in 0..100 {
@@ -409,7 +414,7 @@ fn type_changes_do_not_shift_later_hunks() {
     repo.write(FILE, "one\nTWO\nthree\nfour\nfive\nsix\nseven\n");
     let (_, work) = next(repo.observe());
     assert_eq!(work.files["data"], None);
-    assert_eq!(work.files[FILE], Some(vec![lines(2, 2)]));
+    assert_eq!(work.files[FILE], Some(vec![lines(2, 3)]));
 }
 
 #[cfg(unix)]
@@ -535,8 +540,9 @@ mod live {
         let mut observer = LiveObserver::new(&repo.linked, None, false).unwrap();
         let first = receive(&mut observer).unwrap();
         let before = observer.fingerprints().clone();
-        let disputed = lines(2, 3);
-        let separate = lines(7, 7);
+        // Fingerprints go by the reported range, which reaches the next line.
+        let disputed = lines(2, 4);
+        let separate = lines(7, 8);
         let initial = before.get(&first.base, FILE, disputed).unwrap();
         let other = before.get(&first.base, FILE, separate).unwrap();
         assert!(before.get("different base", FILE, disputed).is_none());
@@ -579,7 +585,7 @@ mod live {
         fs::remove_file(repo.linked.join("old")).unwrap();
         let mut observer = LiveObserver::new(&repo.linked, None, true).unwrap();
         let work = receive(&mut observer).unwrap();
-        let one = lines(1, 1);
+        let one = lines(1, 2);
         let initial = observer.fingerprints().get(&work.base, FILE, one).unwrap();
         for path in ["data", "untracked", "old"] {
             assert!(work.files.contains_key(path));

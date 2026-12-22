@@ -76,8 +76,9 @@ pub struct WorkingSet {
     /// dashboard can write a command ready to run. Never an identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
-    /// Display only. Pure insertions in worktree coordinates have no base
-    /// lines to compare. Never use these ranges for overlap decisions.
+    /// Display only: pure insertions in worktree coordinates. Never use
+    /// these ranges for overlap decisions; `files` counts each insertion as
+    /// the base lines beside it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub insertions: BTreeMap<String, Vec<Lines>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,10 +97,40 @@ pub struct WorkingSet {
     /// a blob ID or content fingerprint.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bases: BTreeMap<String, String>,
+    /// Edited paths to the same ranges on the comparison branch's newer
+    /// contents, so sessions that branched off at different times compare.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rebased: BTreeMap<String, Rebased>,
+    /// The branch is on its upstream as it stands, with no edits since, or
+    /// the checkout has no remote to push to. Among sessions changing the
+    /// same lines, the first pushed goes first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pushed: bool,
+    /// The checked-out branch, so advice to others can name this work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commits on the branch beyond `base`, newest first and at most
+    /// `MAX_COMMITS`. A branch holding the commit that last changed a path
+    /// on another is built on it there, so the two don't compete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
     pub report: ReportId,
     pub base: String,
     /// Repository-relative paths. Null means the ranges are unavailable.
+    /// Each range of changed base lines also covers the line after it, and
+    /// an insertion covers the base lines beside it: Git's merge conflicts
+    /// on changes that touch, so touching changes share a line.
     pub files: BTreeMap<String, Option<Vec<Lines>>>,
+}
+
+/// A path's ranges on newer contents: `lines[i]` is the path's `i`th range
+/// there, widened over any change the branch made beside or inside it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rebased {
+    /// The last commit that changed the path as of the branch's head.
+    pub base: String,
+    pub lines: Vec<Lines>,
 }
 
 impl WorkingSet {
@@ -110,6 +141,9 @@ impl WorkingSet {
         if let Some(title) = &self.task_title {
             validate_task_title(title)?;
         }
+        if let Some(branch) = &self.branch {
+            validate_branch(branch)?;
+        }
         if let Some(name) = &self.session_name {
             validate_session_name(name)?;
         }
@@ -118,6 +152,14 @@ impl WorkingSet {
         }
         if let Some(context) = &self.git {
             context.validate()?;
+        }
+        if self.commits.len() > MAX_COMMITS
+            || self
+                .commits
+                .iter()
+                .any(|commit| !matches!(commit.len(), 40 | 64) || !is_lower_hex(commit))
+        {
+            return Err("invalid branch commits");
         }
         for (path, commit) in &self.origins {
             if !self.files.contains_key(path)
@@ -145,6 +187,15 @@ impl WorkingSet {
                 {
                     return Err("invalid cherry-pick source");
                 }
+            }
+        }
+        for (path, rebased) in &self.rebased {
+            if !matches!(self.files.get(path), Some(Some(lines)) if lines.len() == rebased.lines.len())
+                || !matches!(rebased.base.len(), 40 | 64)
+                || !is_lower_hex(&rebased.base)
+                || rebased.lines.iter().any(|r| r.start > r.end)
+            {
+                return Err("invalid rebased ranges");
             }
         }
         for path in self.insertions.keys() {
@@ -189,6 +240,17 @@ pub struct Signal {
     /// to 0.5.0 read it as `leader`, on yields only.
     #[serde(default, rename = "leader", skip_serializing_if = "Option::is_none")]
     pub other: Option<String>,
+    /// The other session's branch, when its checkout is on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// A yield to a session the recipient already waits for on this path:
+    /// it updates the ranges without waking the recipient again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repeat: bool,
+    /// A yield to a session whose branch the recipient built on, which has
+    /// changed since: the recipient should rebase onto it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rebase: bool,
 }
 
 /// One thing Substate told a session, kept in its `substate/sessions/NAME/advice`
@@ -354,17 +416,34 @@ pub fn validate_repository_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The longest session name, in bytes (each one ASCII character).
+pub const MAX_SESSION_NAME: usize = 100;
+
 /// Only what is safe as one shell word, since the dashboard shows it in a
 /// command. Other names still work locally and are never sent.
 pub fn validate_session_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
-        || name.len() > 100
+        || name.len() > MAX_SESSION_NAME
         || name.starts_with('-')
         || !name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
     {
         return Err("expected a session name of letters, digits, hyphens or underscores");
+    }
+    Ok(())
+}
+
+/// How many of a branch's commits a report lists.
+pub const MAX_COMMITS: usize = 128;
+
+/// A Git branch name as advice shows it: one line, no spaces.
+pub fn validate_branch(branch: &str) -> Result<(), &'static str> {
+    if branch.is_empty()
+        || branch.len() > 255
+        || branch.contains(|c: char| c.is_control() || c.is_whitespace())
+    {
+        return Err("expected a branch name of up to 255 bytes without spaces");
     }
     Ok(())
 }
@@ -435,10 +514,26 @@ pub fn validate_path(path: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn is_lower_hex(value: &str) -> bool {
+/// A full Git object ID as Git prints one: 40 (SHA-1) or 64 (SHA-256)
+/// lowercase hexadecimal digits. The one test for a commit, tree or blob ID.
+#[must_use]
+pub fn is_object_id(id: &str) -> bool {
+    matches!(id.len(), 40 | 64) && is_lower_hex(id)
+}
+
+pub(crate) fn is_lower_hex(value: &str) -> bool {
     value
         .bytes()
         .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// Now, in the seconds since the Unix epoch that a key's source and the
+/// service's timestamps count. A clock set before 1970 reads 0.
+#[must_use]
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[test]
@@ -453,6 +548,10 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         base: "base".into(),
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),
+        rebased: Default::default(),
+        pushed: false,
+        branch: None,
+        commits: Vec::new(),
         origins: BTreeMap::new(),
         files: BTreeMap::from([("a".into(), None)]),
     };

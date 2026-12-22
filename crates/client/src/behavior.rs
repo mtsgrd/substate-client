@@ -306,6 +306,10 @@ mod tests {
             git: None,
             cherry_picks: Default::default(),
             bases: Default::default(),
+            rebased: Default::default(),
+            pushed: false,
+            branch: None,
+            commits: Vec::new(),
             origins: Default::default(),
             report: ReportId("private-report".into()),
             base: "private-base".into(),
@@ -321,6 +325,9 @@ mod tests {
             path: PATH.into(),
             lines: Some(lines(2, 5)),
             other: None,
+            branch: None,
+            repeat: false,
+            rebase: false,
         }
     }
 

@@ -1,6 +1,6 @@
 [
   {
-    "request": {"version":"v1","body":{"op":"report","work":{"report":"first","base":"a","files":{"test.rs":[{"start":2,"end":6}]}}}},
+    "request": {"version":"v1","body":{"op":"report","work":{"pushed":true,"report":"first","base":"a","files":{"test.rs":[{"start":2,"end":6}]}}}},
     "response": {"version":"v1","body":{"op":"report","position":1}}
   },
   {
@@ -8,7 +8,7 @@
     "response": {"version":"v1","body":{"op":"wait","batch":null}}
   },
   {
-    "request": {"version":"v1","body":{"op":"report","work":{"report":"second","base":"a","files":{"test.rs":[{"start":4,"end":9}]}}}},
+    "request": {"version":"v1","body":{"op":"report","work":{"pushed":true,"report":"second","base":"a","files":{"test.rs":[{"start":4,"end":9}]}}}},
     "response": {"version":"v1","body":{"op":"report","position":2}}
   },
   {

@@ -37,6 +37,31 @@ impl Ranges {
         result
     }
 
+    /// Runs that keep the ages they had elsewhere: each line takes the
+    /// earliest age of the runs that cover it.
+    pub(super) fn aged(runs: &[(Lines, u64)]) -> Self {
+        let mut edges: Vec<u32> = runs
+            .iter()
+            .flat_map(|(r, _)| [r.start.get() - 1, r.end.get()])
+            .collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let mut result = Self::default();
+        let mut last = None;
+        for line in edges {
+            let first = runs
+                .iter()
+                .filter(|(r, _)| r.start.get() - 1 <= line && line < r.end.get())
+                .map(|&(_, age)| age)
+                .min();
+            if first != last {
+                result.0.insert(line, first);
+                last = first;
+            }
+        }
+        result
+    }
+
     pub(super) fn first(&self, line: NonZeroU32) -> Option<u64> {
         self.at(line.get() - 1)
     }

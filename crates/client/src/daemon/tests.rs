@@ -243,6 +243,7 @@ impl<'a> Server<'a> {
             dir: dir.to_owned(),
             fixture: false,
             json: false,
+            labelled: false,
         })
     }
 }
@@ -270,6 +271,9 @@ fn exercise_overlap(
         lines: Some(work.files[FILE].as_ref().unwrap()[0]),
         advice: Advice::Yield,
         other: None,
+        branch: None,
+        repeat: false,
+        rebase: false,
     };
     *service.pending.lock().unwrap() = Some((
         actor.clone(),
@@ -286,7 +290,7 @@ fn exercise_overlap(
         server
             .session(Action::Wait, name, &repo.main)
             .unwrap()
-            .contains("precedence")
+            .contains("ahead of you in line")
     );
     fs::write(
         repo.main.join(FILE),
@@ -307,7 +311,7 @@ fn exercise_overlap(
         server
             .session(Action::Read, name, &repo.main)
             .unwrap()
-            .contains("precedence")
+            .contains("ahead of you in line")
     );
     fs::write(repo.main.join(FILE), ORIGINAL.replace("five", "moved")).unwrap();
     assert_eq!(&next().0, actor);
@@ -402,6 +406,7 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
                 guard: Some(original.clone()),
                 action,
                 json: false,
+                labelled: false,
             })
             .unwrap()
     };
@@ -438,6 +443,7 @@ fn losing_the_print_confirmation_does_not_repeat_a_listener() {
         fixture: false,
         guard: None,
         json: false,
+        labelled: false,
     };
     // Drop the reply socket just after Printed, with the original
     // registration still available for an accidental second subscription.
@@ -468,6 +474,7 @@ fn a_disconnected_terminal_cannot_follow_a_reused_name() {
         fixture: false,
         guard: None,
         json: false,
+        labelled: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
@@ -622,6 +629,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         id,
         dir: repo.main.clone(),
         json: false,
+        labelled: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     assert_eq!(
@@ -678,7 +686,6 @@ fn stored() -> keys::Record {
         position: 9,
         link: None,
         detail: None,
-        paths: vec![],
         source: keys::Source {
             kind: keys::Writer::Service,
             id: "service".into(),
@@ -708,7 +715,6 @@ fn seed_deployment(service: &TestService, key: &str) {
         key: key.into(),
         status: "ready".into(),
         commit: Some(DEPLOY_COMMIT.into()),
-        paths: vec![FILE.into()],
         detail: Some("deployed".into()),
         link: Some("https://example.test".into()),
         ..stored()
@@ -794,20 +800,14 @@ fn verify_custom_listing(
         "1",
         "--commit",
         DEPLOY_COMMIT,
-        "--paths",
-        FILE,
     ])
     .unwrap();
     assert!(matches!(
         service.key_calls.lock().unwrap().last(),
-        Some((_, keys::Operation::Set { commit: Some(id), if_version: Some(1), paths, .. }))
-            if id == DEPLOY_COMMIT && paths == &[FILE]
+        Some((_, keys::Operation::Set { commit: Some(id), if_version: Some(1), .. }))
+            if id == DEPLOY_COMMIT
     ));
-    assert!(
-        line.contains("detail=deployed")
-            && line.contains(FILE)
-            && line.contains("https://example.test")
-    );
+    assert!(line.contains("detail=deployed") && line.contains("https://example.test"));
 }
 
 fn verify_key_diagnostics(server: &Server<'_>, key: &str) {
@@ -1342,6 +1342,7 @@ fn switch_with_listener(action: Action) {
             id: SessionId("a".into()),
             dir: repo.main.clone(),
             json: false,
+            labelled: false,
         },
     )
     .unwrap();
@@ -1426,7 +1427,7 @@ fn file_view_is_read_only_scoped_and_counts_each_linked_checkout_once() {
     let Reply::FileView(view) = lookup(&repo.main, FILE) else {
         panic!("expected view")
     };
-    assert_eq!(view.ranges, vec![vec![[2, 2]]]);
+    assert_eq!(view.ranges, vec![vec![[2, 3]]]);
     assert_eq!(view.unplaced, 0);
     assert!(matches!(lookup(&repo.main, "../other"), Reply::Error(_)));
     assert!(matches!(lookup(&repo.linked, FILE), Reply::Error(_)));
@@ -1441,37 +1442,40 @@ fn file_view_is_read_only_scoped_and_counts_each_linked_checkout_once() {
 fn embedded_wait_wakes_when_the_first_worktree_withdraws() -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let home = Home::open(dir.path().join("home"))?.embedded();
-    let repo = Repo::new();
+    let repo = repo_with_origin();
     let server = Server::start(home.path(), &home, embedded::Local::default());
-    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "first"))?;
-    server.session(Action::Start, "a", &repo.main)?;
-    fs::write(repo.linked.join(FILE), ORIGINAL.replace("two", "second"))?;
-    server.session(Action::Start, "b", &repo.linked)?;
+    // a's branch is pushed as it stands, so it goes first.
+    let git = |args: &[&str]| worktrees::git(&repo.linked, args);
+    fs::write(repo.linked.join(FILE), ORIGINAL.replace("two", "first"))?;
+    git(&["commit", "-qam", "first"]);
+    git(&["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(&["branch", "--set-upstream-to", "origin/topic"]);
+    server.session(Action::Start, "a", &repo.linked)?;
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "second"))?;
+    server.session(Action::Start, "b", &repo.main)?;
+    // Going first rides along with A's next wake: nothing to read yet.
+    assert!(server.session(Action::Read, "a", &repo.linked)?.is_empty());
     assert!(
         server
-            .session(Action::Read, "a", &repo.main)?
-            .contains("Continue there")
-    );
-    assert!(
-        server
-            .session(Action::Read, "b", &repo.linked)?
-            .contains("work elsewhere")
+            .session(Action::Read, "b", &repo.main)?
+            .contains("is ahead of you in line")
     );
 
     thread::scope(|scope| -> io::Result<()> {
+        // A listener in another worktree of the repository can wait for b.
         let waiter = scope.spawn(|| server.session(Action::Wait, "b", &repo.linked));
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         while !server.send(Request::Status)?.contains("waits=1") {
             assert!(Instant::now() < deadline, "wait did not register");
             thread::yield_now();
         }
-        fs::write(repo.main.join(FILE), ORIGINAL)?;
+        git(&["reset", "-q", "--hard", &repo.base]);
         assert!(waiter.join().unwrap()?.contains("resume."));
         Ok(())
     })?;
-    assert!(server.session(Action::Read, "b", &repo.linked)?.is_empty());
-    server.session(Action::End, "a", &repo.main)?;
-    server.session(Action::End, "b", &repo.linked)?;
+    assert!(server.session(Action::Read, "b", &repo.main)?.is_empty());
+    server.session(Action::End, "a", &repo.linked)?;
+    server.session(Action::End, "b", &repo.main)?;
     assert!(server.send(Request::Status)?.contains("active=0 waits=0"));
     Ok(())
 }

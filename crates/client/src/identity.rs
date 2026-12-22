@@ -37,12 +37,7 @@ fn checkout_session(dir: &Path) -> io::Result<SessionId> {
     let digest = std::str::from_utf8(&output.stdout)
         .unwrap_or_default()
         .trim_end();
-    if !output.status.success()
-        || !matches!(digest.len(), 40 | 64)
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if !output.status.success() || !substate_protocol::is_object_id(digest) {
         return Err(io::Error::other("cannot identify checkout"));
     }
     Ok(SessionId(format!("auto-{digest}")))

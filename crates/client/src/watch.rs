@@ -19,6 +19,8 @@ pub(super) struct Snapshot<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a Source>,
@@ -30,8 +32,17 @@ pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> Snapshot<
         version: record.map_or(0, |r| r.version),
         value: record.and_then(|r| r.value.as_ref()),
         commit: record.and_then(|r| r.commit.as_deref()),
+        detail: record.and_then(|r| r.detail.as_deref()),
         link: record.and_then(|r| r.link.as_deref()),
         source: record.map(|r| &r.source),
+    }
+}
+
+impl Snapshot<'_> {
+    /// The status alone, for views that leave a writer's free text out.
+    pub(super) fn without_detail(mut self) -> Self {
+        self.detail = None;
+        self
     }
 }
 
@@ -112,9 +123,37 @@ impl Reader {
 }
 
 pub(super) fn read(key: &str, name: &str) -> io::Result<()> {
+    emit_json(&current(key, name)?, &mut io::stdout().lock())
+}
+
+/// A key as `read KEY --json` prints it.
+pub(super) fn current(key: &str, name: &str) -> io::Result<serde_json::Value> {
     validate_key(key).map_err(io::Error::other)?;
     let record = Reader::open(name)?.status(key).map_err(io::Error::other)?;
-    emit(key, record.as_ref(), &mut io::stdout().lock())
+    Ok(serde_json::to_value(project(key, record.as_ref()))?)
+}
+
+/// Set a key to a JSON value as `set KEY VALUE --session NAME` does, and
+/// return it as saved. A workspace answers with what it committed; the
+/// local daemon has saved it when the command returns.
+pub(super) fn saved(
+    key: &str,
+    value: &serde_json::Value,
+    name: &str,
+) -> io::Result<serde_json::Value> {
+    let text = serde_json::to_string(value)?;
+    let reader = Reader::open(name)?;
+    let Some(remote) = &reader.remote else {
+        crate::session_command(&["set", key, &text, "--session", name], false, io::sink())?;
+        return current(key, name);
+    };
+    let crate::Action::Keys(operation) = crate::Action::parse(&["set", key, &text])? else {
+        return Err(io::Error::other(crate::HELP));
+    };
+    let record = remote
+        .snapshot(&reader.session, &operation)
+        .map_err(io::Error::other)?;
+    Ok(serde_json::to_value(project(key, record.as_ref()))?)
 }
 
 /// `set KEY VALUE … --json` writes through the workspace and prints the
@@ -241,9 +280,8 @@ mod tests {
             value: Some("ready".into()),
             status: "ready".into(),
             commit: Some("a17c9e2".into()),
-            detail: Some("not part of the view".into()),
+            detail: Some("Published".into()),
             link: None,
-            paths: vec!["local/path".into()],
             version,
             position: 99,
             source: Source {
@@ -273,6 +311,7 @@ mod tests {
             .collect();
         assert_eq!(rows[0], json!({"key":key,"value":null,"version":0}));
         assert_eq!(rows[1]["value"]["text"], "first\nsecond");
+        assert_eq!(rows[1]["detail"], "Published");
         assert_eq!(rows[2]["version"], 2);
         assert!(rows[2]["value"].is_null());
     }

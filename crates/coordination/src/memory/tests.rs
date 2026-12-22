@@ -45,7 +45,6 @@ fn set(status: &str) -> Operation {
         commit: None,
         detail: None,
         link: None,
-        paths: vec![],
         if_version: None,
     }
 }

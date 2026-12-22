@@ -174,14 +174,13 @@ fn value(text: &str) -> io::Result<keys::Json> {
 
 fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
     let mut commit = None;
-    let (mut detail, mut link, mut paths, mut if_version) = (None, None, vec![], None);
+    let (mut detail, mut link, mut if_version) = (None, None, None);
     while let [flag, value, rest @ ..] = flags {
         match *flag {
             "--commit" if commit.is_none() => commit = Some((*value).into()),
             "--if-version" if if_version.is_none() => if_version = Some(number(value)?),
             "--detail" if detail.is_none() => detail = Some((*value).into()),
             "--link" if link.is_none() => link = Some((*value).into()),
-            "--paths" => paths.extend(value.split(',').map(String::from)),
             _ => return Err(io::Error::other(HELP)),
         }
         flags = rest;
@@ -195,7 +194,6 @@ fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
         commit,
         detail,
         link,
-        paths,
         if_version,
     })
 }
@@ -206,24 +204,20 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         "set",
         "deploy/web",
         "ready",
-        "--paths",
-        "a,b",
         "--detail",
         "green build",
         "--if-version",
         "0",
         "--link",
         "https://example.test",
-        "--paths",
-        "c",
     ])
     .unwrap();
     assert!(matches!(
         update,
         Action::Keys(Operation::Set {
-            key, value, commit: None, detail: Some(d), link: Some(l), paths, if_version: Some(0),
+            key, value, commit: None, detail: Some(d), link: Some(l), if_version: Some(0),
         }) if key == "deploy/web" && value == "ready" && d == "green build"
-            && l == "https://example.test" && paths == ["a", "b", "c"]
+            && l == "https://example.test"
     ));
     assert!(matches!(Action::parse(&["watch","deploy/web","build/**"]),
         Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","build/**"]));
@@ -238,7 +232,7 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
         &["release", "build"],
         &["create-resource", "build"],
         &["take", "branch/main/health"],
-        &["set", "deploy", "ready", "--paths", "a,../b"],
+        &["set", "deploy", "ready", "--paths", "a"],
         &["set", "substate/build", "ok"],
         &["set", "deploy", "{\"a\":1}", "--if-version"],
         &["set", "deploy", "ready", "--detail", "a", "--detail", "b"],

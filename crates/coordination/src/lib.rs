@@ -24,45 +24,120 @@ pub struct Coordinator {
     sessions: BTreeMap<SessionId, Files>,
     // Names the leader in yield advice. Sessions that report none stay unnamed.
     names: BTreeMap<SessionId, String>,
+    // Each session's branch, which advice names before the session.
+    branches: BTreeMap<SessionId, String>,
+    // Commits each session's branch held once and no longer does, as
+    // after a rebase: a branch still holding them was built on the old one.
+    former: BTreeMap<SessionId, Arc<BTreeSet<String>>>,
+    // The sessions each recipient was last told to wait for, by path.
+    held: BTreeMap<(SessionId, String), BTreeSet<SessionId>>,
     generated: BTreeSet<String>,
     tally: Tally,
 }
 
 type Files = BTreeMap<String, File>;
 
+/// A session's place in line on a path, for the lines it had then.
+#[derive(Clone, PartialEq, Eq)]
+struct Queued {
+    at: u64,
+    /// The base those lines are on. A rebase moves the place to the lines
+    /// the session has just after it, as lines rebased cannot be told apart.
+    base: Arc<str>,
+    /// Lines reported since are newer than the place.
+    lines_until: u64,
+}
+
+/// How many dropped commits a session's branch remembers.
+const MAX_FORMER: usize = 4 * substate_protocol::MAX_COMMITS;
+
 #[derive(PartialEq, Eq)]
 struct File {
     origin: Option<String>,
     picked: bool,
     coverage: Coverage,
+    /// Since when the session's branch has been pushed as it stands.
+    pushed: Option<u64>,
+    /// Since when the session has waited its turn here. It keeps that place
+    /// while it rebases and pushes again, until its work leaves the path.
+    queued: Option<Queued>,
+    /// The session's commits beyond its base.
+    stack: Arc<BTreeSet<String>>,
+    /// Commits the session's branch has held and since dropped.
+    former: Arc<BTreeSet<String>>,
 }
 
 #[derive(PartialEq, Eq)]
 enum Coverage {
     Generated,
     Unknown,
-    Known { base: Arc<str>, ranges: Ranges },
+    Known {
+        base: Arc<str>,
+        ranges: Ranges,
+        /// The same ranges on the comparison branch's newer contents.
+        rebased: Option<(Arc<str>, Ranges)>,
+    },
 }
 
 impl File {
     // Only positive evidence can rule out a pair. Two dirty paths both
-    // lack an origin and still need to be compared.
+    // lack an origin and still need to be compared. A branch holding the
+    // commit that last changed the path on the other is built on it there.
+    /// Built on an earlier version of the peer's branch: this one holds a
+    /// commit the peer has since dropped, so it must rebase onto it.
+    fn stale(&self, peer: &Self) -> bool {
+        !self.stack.is_disjoint(&peer.former)
+    }
+
+    /// Pushed, or waiting its turn: either gives a place in line.
+    fn placed(&self) -> bool {
+        self.pushed.is_some() || self.queued.is_some()
+    }
+
     fn shared(&self, peer: &Self) -> bool {
+        let holds = |file: &Self, origin: &Option<String>| {
+            origin
+                .as_ref()
+                .is_some_and(|commit| file.stack.contains(commit))
+        };
         self.origin.is_some() && self.origin == peer.origin
+            || holds(self, &peer.origin)
+            || holds(peer, &self.origin)
+    }
+
+    /// The ranges on each base they are known for, the reported one first.
+    fn views(&self) -> impl Iterator<Item = (&str, &Ranges)> {
+        let known = match &self.coverage {
+            Coverage::Known {
+                base,
+                ranges,
+                rebased,
+            } => Some((
+                (base.as_ref(), ranges),
+                rebased
+                    .as_ref()
+                    .map(|(base, ranges)| (base.as_ref(), ranges)),
+            )),
+            _ => None,
+        };
+        known
+            .into_iter()
+            .flat_map(|(reported, rebased)| std::iter::once(reported).chain(rebased))
     }
 
     fn ranges(&self, comparison: &str) -> Option<&Ranges> {
-        match &self.coverage {
-            Coverage::Known { base, ranges } if base.as_ref() == comparison => Some(ranges),
-            _ => None,
-        }
+        self.views()
+            .find_map(|(base, ranges)| (base == comparison).then_some(ranges))
+    }
+
+    /// The base two files compare on, preferring this one's reported base.
+    fn meet<'a>(&'a self, peer: &'a Self) -> Option<(&'a str, &'a Ranges, &'a Ranges)> {
+        self.views()
+            .find_map(|(base, ranges)| Some((base, ranges, peer.ranges(base)?)))
     }
 
     fn comparable<'a>(&'a self, peer: &'a Self) -> Option<(&'a Ranges, &'a Ranges)> {
-        let Coverage::Known { base, ranges } = &self.coverage else {
-            return None;
-        };
-        Some((ranges, peer.ranges(base)?))
+        self.meet(peer).map(|(_, ranges, other)| (ranges, other))
     }
 
     /// Confirmed intersections are ordered together across all participants.
@@ -72,7 +147,10 @@ impl File {
         {
             Some(Advice::Note)
         } else if let Some((ranges, other)) = self.comparable(peer) {
-            (!ranges.overlaps(other)).then_some(Advice::Note)
+            // Shared lines are ordered once one side has pushed. Until
+            // then, both carry on and the first to push goes first.
+            let ordered = self.placed() || peer.placed();
+            (!ranges.overlaps(other) || !ordered).then_some(Advice::Note)
         } else {
             Some(Advice::Possible)
         }
@@ -106,6 +184,33 @@ impl Coordinator {
         }
     }
 
+    /// Add the commits a session's branch held and no longer does.
+    fn dropped(&mut self, session: &SessionId, stack: &BTreeSet<String>) -> Arc<BTreeSet<String>> {
+        let held = self
+            .sessions
+            .get(session)
+            .and_then(|files| files.values().next())
+            .map(|file| file.stack.clone());
+        let former = self.former.entry(session.clone()).or_default();
+        if let Some(held) = held
+            && !held.is_subset(stack)
+        {
+            let next = Arc::make_mut(former);
+            next.extend(held.difference(stack).cloned());
+            // Older entries are as likely as newer ones to be held still,
+            // so bound the set without any particular order.
+            while next.len() > MAX_FORMER {
+                next.pop_first();
+            }
+        }
+        former.clone()
+    }
+
+    /// Session names and branches, as advice names others.
+    fn labels(&self) -> Labels<'_> {
+        (&self.names, &self.branches)
+    }
+
     /// Replace a session's entire working set. An empty set clears its work.
     pub fn apply(
         &mut self,
@@ -119,7 +224,14 @@ impl Coordinator {
                 .insert(session.clone(), keys::sessions::word(name)),
             None => self.names.remove(session),
         };
+        match work.branch.take() {
+            Some(branch) => self.branches.insert(session.clone(), branch),
+            None => self.branches.remove(session),
+        };
+        let stack: Arc<BTreeSet<String>> =
+            Arc::new(std::mem::take(&mut work.commits).into_iter().collect());
         let base: Arc<str> = work.base.into();
+        let former = self.dropped(session, &stack);
         let previous = self.sessions.get(session);
         let mut next = Files::new();
         for (path, lines) in work.files {
@@ -132,24 +244,61 @@ impl Coordinator {
                     .bases
                     .remove(&path)
                     .map_or_else(|| base.clone(), Arc::from);
+                // A rebase onto the branch's newer contents keeps the ages
+                // the ranges had there.
                 let prior = previous
                     .and_then(|files| files.get(&path))
                     .and_then(|file| file.ranges(&base));
+                let ranges = Ranges::new(lines.clone(), prior, position);
+                let rebased = work
+                    .rebased
+                    .remove(&path)
+                    .filter(|r| *r.base != *base)
+                    .map(|r| {
+                        let runs: Vec<_> = lines
+                            .iter()
+                            .zip(r.lines)
+                            .map(|(from, to)| (to, ranges.first(from.start).unwrap_or(position)))
+                            .collect();
+                        (Arc::from(r.base), Ranges::aged(&runs))
+                    });
                 Coverage::Known {
                     base,
-                    ranges: Ranges::new(lines, prior, position),
+                    ranges,
+                    rebased,
                 }
             } else {
                 Coverage::Unknown
             };
             let origin = work.origins.remove(&path);
             let source = origin.as_ref().and_then(|id| work.cherry_picks.get(id));
+            let pushed = work.pushed.then(|| {
+                previous
+                    .and_then(|files| files.get(&path))
+                    .and_then(|file| file.pushed)
+                    .unwrap_or(position)
+            });
+            let queued = previous
+                .and_then(|files| files.get(&path))
+                .and_then(|file| file.queued.clone())
+                .map(|queued| match &coverage {
+                    Coverage::Known { base, .. } if *base != queued.base => Queued {
+                        base: base.clone(),
+                        lines_until: position,
+                        ..queued
+                    },
+                    _ => queued,
+                });
             next.insert(
                 path,
                 File {
                     picked: source.is_some(),
                     origin: source.cloned().or(origin),
                     coverage,
+                    pushed,
+                    queued,
+                    stack: stack.clone(),
+                    former: former.clone(),
                 },
             );
         }
@@ -190,7 +339,7 @@ impl Coordinator {
             let mut decisions = self.decisions(session, path, None, Some(file));
             if let Some(entries) = decisions.remove(session) {
                 let report = ReportId("current".into());
-                signals.extend(on_path(path, 0, &report, entries, &self.names));
+                signals.extend(on_path(path, 0, &report, entries, self.labels(), None));
             }
         }
         signals
@@ -226,7 +375,9 @@ impl Coordinator {
         next: Files,
     ) -> Vec<(SessionId, Signal)> {
         let prior = self.sessions.remove(session).unwrap_or_default();
+        let mut next = next;
         let mut events = Vec::new();
+        let mut held = Vec::new();
         for path in prior.keys().chain(next.keys()).collect::<BTreeSet<_>>() {
             let old = prior.get(path);
             let new = next.get(path);
@@ -236,13 +387,48 @@ impl Coordinator {
 
             self.tally.meet(self.sessions.values(), path, old, new);
             for (to, decisions) in self.decisions(session, path, old, new) {
-                for signal in on_path(path, position, &report, decisions, &self.names) {
+                let key = (to.clone(), path.clone());
+                let leaders: BTreeSet<SessionId> = decisions
+                    .iter()
+                    .filter(|(advice, ..)| *advice == Advice::Yield)
+                    .filter_map(|(.., other, _)| other.cloned())
+                    .collect();
+                let before = self.held.get(&key);
+                for signal in on_path(path, position, &report, decisions, self.labels(), before) {
                     events.push((to.clone(), signal));
                 }
+                held.push((key, leaders));
+            }
+        }
+        for (key, leaders) in held {
+            if leaders.is_empty() {
+                self.held.remove(&key);
+            } else {
+                // Told to wait, a session takes its place in line here.
+                let (to, path) = &key;
+                let files = if to == session {
+                    Some(&mut next)
+                } else {
+                    self.sessions.get_mut(to)
+                };
+                if let Some(file) = files.and_then(|files| files.get_mut(path))
+                    && file.queued.is_none()
+                    && let Coverage::Known { base, .. } = &file.coverage
+                {
+                    file.queued = Some(Queued {
+                        at: position,
+                        base: base.clone(),
+                        lines_until: position,
+                    });
+                }
+                self.held.insert(key, leaders);
             }
         }
         if next.is_empty() {
             self.names.remove(session);
+            self.branches.remove(session);
+            self.former.remove(session);
+            self.held.retain(|(to, _), _| to != session);
         } else {
             self.sessions.insert(session.clone(), next);
         }
@@ -259,25 +445,38 @@ struct Change<'a> {
 }
 
 // The other session: on yields the leader, on path-wide advice the peer.
-type Entries<'a> = Vec<(Advice, Option<Lines>, Option<&'a SessionId>)>;
+// The flag marks a yield to a branch the recipient must rebase onto.
+type Entries<'a> = Vec<(Advice, Option<Lines>, Option<&'a SessionId>, bool)>;
 type Decisions<'a> = BTreeMap<&'a SessionId, Entries<'a>>;
 
-fn on_path(
-    path: &str,
+type Labels<'a> = (
+    &'a BTreeMap<SessionId, String>,
+    &'a BTreeMap<SessionId, String>,
+);
+
+fn on_path<'a>(
+    path: &'a str,
     position: u64,
-    report: &ReportId,
-    entries: Entries<'_>,
-    names: &BTreeMap<SessionId, String>,
-) -> impl Iterator<Item = Signal> {
+    report: &'a ReportId,
+    entries: Entries<'a>,
+    (names, branches): Labels<'a>,
+    held: Option<&'a BTreeSet<SessionId>>,
+) -> impl Iterator<Item = Signal> + 'a {
     entries
         .into_iter()
-        .map(move |(advice, lines, other)| Signal {
+        .map(move |(advice, lines, other, rebase)| Signal {
             position,
             report: report.clone(),
             advice,
             path: path.into(),
             lines,
             other: other.and_then(|id| names.get(id)).cloned(),
+            branch: other.and_then(|id| branches.get(id)).cloned(),
+            // The recipient waits already, but not yet to rebase.
+            repeat: advice == Advice::Yield
+                && !rebase
+                && other.is_some_and(|id| held.is_some_and(|held| held.contains(id))),
+            rebase,
         })
 }
 
@@ -296,7 +495,16 @@ impl<'a> Change<'a> {
         let mut reporter_warned = None;
         let mut bases = BTreeMap::<_, Vec<_>>::new();
         for &(id, peer) in &self.peers {
-            if let Coverage::Known { base, ranges } = &peer.coverage {
+            // Order on the base this session meets the peer on, else on
+            // the peer's own for its still-confirmed order.
+            let meeting = self
+                .new
+                .into_iter()
+                .chain(self.old)
+                .find_map(|file| file.meet(peer))
+                .map(|(base, _, ranges)| (base, ranges))
+                .or_else(|| peer.views().next());
+            if let Some((base, ranges)) = meeting {
                 bases.entry(base).or_default().push((id, peer, ranges));
             }
             let Some(advice) = self
@@ -337,9 +545,9 @@ impl<'a> Change<'a> {
                 let entries = decisions.entry(to).or_default();
                 if !entries
                     .iter()
-                    .any(|&(a, lines, _)| a == advice && lines.is_none())
+                    .any(|&(a, lines, ..)| a == advice && lines.is_none())
                 {
-                    entries.push((advice, None, Some(other)));
+                    entries.push((advice, None, Some(other), false));
                 }
             }
         }

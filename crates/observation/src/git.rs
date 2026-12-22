@@ -23,6 +23,11 @@ pub(crate) struct Checkout {
     history: origins::History,
     landing: origins::Landing,
     bases: bases::Bases,
+    /// The same, as of the comparison branch's head.
+    tip_bases: bases::Bases,
+    /// The last snapshot found conflicts still being resolved, as in a
+    /// stopped rebase or merge. Its ranges say nothing yet.
+    pub resolving: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -96,6 +101,8 @@ impl Checkout {
             history: origins::History::default(),
             landing: origins::Landing::default(),
             bases: bases::Bases::default(),
+            tip_bases: bases::Bases::default(),
+            resolving: false,
         })
     }
 
@@ -166,7 +173,7 @@ impl Checkout {
         // both index and disk to detect even a return to the fork.
         let base = landed.end.as_deref().unwrap_or(&base);
         let mut insertions = BTreeMap::new();
-        let mut files = Self::changes(
+        let (mut files, mut resolving) = Self::changes(
             &self.root,
             base,
             fingerprints.as_deref_mut().map(|fp| (base, fp)),
@@ -179,16 +186,34 @@ impl Checkout {
             },
         )?;
         if let Some((end, paths)) = &landed.partial {
-            files.extend(Self::changes(
+            let (more, unmerged) = Self::changes(
                 &self.root,
                 end,
                 fingerprints.as_deref_mut().map(|fp| (base, fp)),
                 &mut insertions,
                 |path| paths.contains(path),
-            )?);
+            )?;
+            files.extend(more);
+            resolving |= unmerged;
         }
+        self.resolving = resolving;
         let evidence = self.history.clean(&self.root, base, &state.head, &files);
+        // Uncommitted edits are not on the remote yet. Without a remote
+        // nothing can be pushed, so edits are ordered as they come.
+        let pushed = !files.is_empty()
+            && selected
+                .pushed(&self.root, &state)?
+                .is_none_or(|pushed| pushed && evidence.dirty.is_empty());
         let mut bases = self.bases.of(&self.root, base, &files);
+        let rebased = if tip == base {
+            BTreeMap::new()
+        } else {
+            let newer = self.tip_bases.of(&self.root, &tip, &files);
+            bases::rebased(&self.root, base, &tip, &files, &bases, &newer)
+                .into_iter()
+                .filter(|(path, _)| !landed.paths.contains_key(path))
+                .collect()
+        };
         for (path, lines) in &files {
             if lines.is_some()
                 && let Some(id) = landed.paths.get(path)
@@ -222,8 +247,15 @@ impl Checkout {
             session_name: None,
             git,
             cherry_picks: evidence.cherry_picks,
+            commits: evidence.commits,
             origins: evidence.origins,
             bases,
+            rebased,
+            pushed,
+            branch: std::str::from_utf8(&state.reference)
+                .ok()
+                .and_then(|reference| reference.strip_prefix("refs/heads/"))
+                .map(str::to_owned),
             report: crate::new_report_id()?,
             base,
             insertions,
@@ -240,15 +272,28 @@ impl Checkout {
         fingerprints: Option<(&str, &mut Fingerprints)>,
         insertions: &mut BTreeMap<String, Vec<Lines>>,
         include: impl Fn(&str) -> bool,
-    ) -> io::Result<Files> {
-        let mut files = Self::tracked(root, base, false, fingerprints, Some(insertions), &include)?;
-        for (path, staged) in Self::tracked(root, base, true, None, None, &include)? {
+    ) -> io::Result<(Files, bool)> {
+        let worktree = Self::tracked(root, base, false, fingerprints, Some(insertions), &include)?;
+        let staged = Self::tracked(root, base, true, None, None, &include)?;
+        let mut files = worktree.files;
+        for (path, staged) in staged.files {
             let current = files.entry(path).or_default();
             if let Some(staged) = staged {
                 merge_lines(current.get_or_insert_default(), staged);
             }
         }
-        Ok(files)
+        // Git marks a conflict only in the index. Its markers are no edit yet.
+        let unmerged =
+            |path: &String| worktree.unmerged.contains(path) || staged.unmerged.contains(path);
+        for (path, points) in worktree.points.into_iter().chain(staged.points) {
+            if !unmerged(&path)
+                && let Some(current) = files.get_mut(&path)
+            {
+                merge_lines(current.get_or_insert_default(), points);
+            }
+        }
+        let resolving = !worktree.unmerged.is_empty() || !staged.unmerged.is_empty();
+        Ok((files, resolving))
     }
 
     fn tracked(
@@ -258,7 +303,7 @@ impl Checkout {
         fingerprints: Option<(&str, &mut Fingerprints)>,
         insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
         include: &dyn Fn(&str) -> bool,
-    ) -> io::Result<Files> {
+    ) -> io::Result<Diff> {
         let mut cmd = git(root);
         // Even with --no-optional-locks Git can refresh its stat cache
         // on every diff of a staged edit restored to base on disk.
@@ -284,7 +329,7 @@ impl Checkout {
             ])
             .stdout(Stdio::piped())
             .spawn()?;
-        let files = parse_diff(
+        let diff = parse_diff(
             BufReader::new(child.stdout.take().unwrap()),
             fingerprints,
             insertions,
@@ -294,7 +339,7 @@ impl Checkout {
         if !status.success() {
             return Err(git_error("diff"));
         }
-        files
+        diff
     }
 }
 
@@ -345,6 +390,13 @@ fn utf8(bytes: &[u8]) -> io::Result<&str> {
 
 type Files = BTreeMap<String, Option<Vec<Lines>>>;
 
+struct Diff {
+    files: Files,
+    /// The base lines beside each pure insertion into a file the base holds.
+    points: BTreeMap<String, Vec<Lines>>,
+    unmerged: std::collections::BTreeSet<String>,
+}
+
 fn merge_lines(current: &mut Vec<Lines>, staged: Vec<Lines>) {
     if *current == staged {
         return;
@@ -368,8 +420,10 @@ fn parse_diff(
     mut fingerprints: Option<(&str, &mut Fingerprints)>,
     mut insertions: Option<&mut BTreeMap<String, Vec<Lines>>>,
     include: &dyn Fn(&str) -> bool,
-) -> io::Result<Files> {
+) -> io::Result<Diff> {
     let mut files = Files::new();
+    let mut points = BTreeMap::<String, Vec<Lines>>::new();
+    let mut unmerged = std::collections::BTreeSet::new();
     let mut modes = BTreeMap::new();
     let mut records = Vec::new();
     let mut buf = Vec::new();
@@ -382,10 +436,14 @@ fn parse_diff(
             let status = buf[buf.len() - 2];
             let regular = (buf.starts_with(b":100") && matches!(status, b'M' | b'D'))
                 || (status == b'A' && buf.starts_with(b":000000 100"));
+            let modified = regular && status == b'M';
             buf.clear();
             input.read_until(0, &mut buf)?;
             let path = buf.strip_suffix(&[0]).ok_or_else(invalid_git_output)?;
-            modes.insert(path.to_owned(), (regular, status == b'T'));
+            if status == b'U' {
+                unmerged.insert(utf8(path)?.to_owned());
+            }
+            modes.insert(path.to_owned(), (regular, status == b'T', modified));
             continue;
         }
         let entry = buf.strip_suffix(&[0]).ok_or_else(invalid_git_output)?;
@@ -393,13 +451,13 @@ fn parse_diff(
             .splitn(3, |&b| b == b'\t')
             .nth(2)
             .ok_or_else(invalid_git_output)?;
-        let (regular, type_change) = modes.remove(path).ok_or_else(invalid_git_output)?;
+        let (regular, type_change, modified) = modes.remove(path).ok_or_else(invalid_git_output)?;
         let path = utf8(path)?.to_owned();
         let selected = include(&path);
         if selected {
             files.insert(path.clone(), None);
         }
-        records.push((selected && regular).then_some(path));
+        records.push((selected && regular).then_some((path, modified)));
         // Git prints a type change as separate deletion and addition patches.
         if type_change {
             records.push(None);
@@ -419,7 +477,7 @@ fn parse_diff(
         if buf.starts_with(b"diff --git ") || buf.starts_with(b"* Unmerged path ") {
             current = records.next().ok_or_else(invalid_git_output)?;
         } else if let Some(header) = buf.strip_prefix(b"@@ -")
-            && let Some(path) = &current
+            && let Some((path, modified)) = &current
         {
             let mut sides = header.split(|&b| b == b' ');
             let old = sides.next().unwrap_or_default();
@@ -430,13 +488,17 @@ fn parse_diff(
                 {
                     added.entry(path.clone()).or_default().push(lines);
                 }
+                if *modified && let Some(lines) = insertion_point(old) {
+                    points.entry(path.clone()).or_default().push(lines);
+                }
                 continue;
             }
-            let Some(lines) = hunk_lines(old) else {
+            let Some(lines) = hunk_lines(old).map(touching) else {
                 continue;
             };
             let ranges = files.get_mut(path).ok_or_else(invalid_git_output)?;
             ranges.get_or_insert_with(Vec::new).push(lines);
+            // Kept under the reported range, which advice names.
             if let Some((base, evidence)) = &mut fingerprints {
                 evidence.record(base, path, lines, &mut input)?;
             }
@@ -445,7 +507,36 @@ fn parse_diff(
     if records.next().is_some() {
         return Err(invalid_git_output());
     }
-    Ok(files)
+    Ok(Diff {
+        files,
+        points,
+        unmerged,
+    })
+}
+
+/// The base lines on either side of a pure insertion after line N: N and
+/// N + 1, as Git's merge conflicts on a change beside another. Insertions
+/// far apart in one file then compare as separate, and one beside another
+/// session's edit overlaps it.
+fn insertion_point(old: &[u8]) -> Option<Lines> {
+    let after = str::from_utf8(old.strip_suffix(b",0")?)
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    Some(Lines {
+        start: after.max(1).try_into().ok()?,
+        end: after.checked_add(1)?.try_into().ok()?,
+    })
+}
+
+/// Changed base lines and the one after them. Git's merge conflicts on
+/// changes to adjacent lines, so two sessions' changes share a line exactly
+/// when they touch, whichever comes first.
+fn touching(lines: Lines) -> Lines {
+    Lines {
+        end: lines.end.checked_add(1).unwrap_or(lines.end),
+        ..lines
+    }
 }
 
 fn hunk_lines(side: &[u8]) -> Option<Lines> {

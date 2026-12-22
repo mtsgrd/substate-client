@@ -194,7 +194,7 @@ fn emit(
             downstream: &binding.downstream,
             freshness: freshness(record.is_some(), revision_match),
             revision_match,
-            status: watch::project(binding.key, record),
+            status: watch::project(binding.key, record).without_detail(),
         });
     }
     if json {
@@ -282,7 +282,7 @@ mod tests {
         let record = status.map(|value| {
             serde_json::from_value(serde_json::json!({
                 "key":binding.key, "status":value, "commit":commit, "detail":"PRIVATE",
-                "link":"https://PRIVATE.example", "paths":[], "holders":[], "queue":[],
+                "link":"https://PRIVATE.example", "holders":[], "queue":[],
                 "slots":0, "term":0, "version":1, "position":1,
                 "source":{"kind":"session","id":"builder","at":1}
             }))

@@ -33,6 +33,11 @@ struct Scenario {
     base: &'static str,
     /// The commit that last changed the path, when the client names one.
     file_base: Option<&'static str>,
+    /// The commit that last changed it on the branch's head, and each
+    /// reported range there, when the client maps them.
+    rebased: Option<(&'static str, Vec<(u32, u32)>)>,
+    /// Reports come from branches still being edited, not yet pushed.
+    editing: bool,
 }
 
 impl Default for Scenario {
@@ -43,6 +48,8 @@ impl Default for Scenario {
             path: "src/lib.rs",
             base: "main",
             file_base: None,
+            rebased: None,
+            editing: false,
         }
     }
 }
@@ -86,6 +93,20 @@ impl Scenario {
                 .map(|commit| (self.path.into(), commit.repeat(40)))
                 .into_iter()
                 .collect(),
+            rebased: self
+                .rebased
+                .clone()
+                .filter(|_| files.values().any(Option::is_some))
+                .map(|(commit, ranges)| {
+                    let lines = ranges.iter().map(|&(s, e)| lines(s, e)).collect();
+                    let base = commit.repeat(40);
+                    (self.path.into(), substate_protocol::Rebased { base, lines })
+                })
+                .into_iter()
+                .collect(),
+            pushed: !self.editing,
+            branch: None,
+            commits: Vec::new(),
             origins: origin
                 .into_iter()
                 .map(|sha| (self.path.into(), sha.into()))
@@ -191,7 +212,7 @@ fn only_the_first_remaining_reporter_can_continue() {
         [
             on("a", Yield, 1, 7),
             on("a", Resume, 8, 10),
-            on("b", Continue, 1, 7),
+            on("b", Resume, 1, 7),
         ]
     );
     assert_eq!(s.edit("b", &[]), [on("a", Resume, 1, 7)]);
@@ -206,14 +227,14 @@ fn expiry_is_idempotent_and_rejoining_starts_at_the_back() {
     assert!(s.expire("b").is_empty());
     assert_eq!(
         s.expire("a"),
-        [on("c", Continue, 1, 10), on("d", Yield, 1, 10)]
+        [on("c", Resume, 1, 10), on("d", Yield, 1, 10)]
     );
     assert!(s.expire("a").is_empty());
     assert_eq!(s.edit("a", &[(1, 10)]), [on("a", Yield, 1, 10)]);
     assert_eq!(s.current("c"), [on("c", Continue, 1, 10)]);
     assert_eq!(
         s.expire("c"),
-        [on("a", Yield, 1, 10), on("d", Continue, 1, 10)]
+        [on("a", Yield, 1, 10), on("d", Resume, 1, 10)]
     );
     assert_eq!(s.expire("d"), [on("a", Resume, 1, 10)]);
 }
@@ -236,6 +257,87 @@ fn a_shared_file_base_compares_ranges_across_different_bases() {
     // The later base changed the file, so its lines no longer line up.
     s.file_base = Some("b");
     assert_eq!(s.edit("b", &[(5, 8)]), pair(Possible));
+}
+
+#[test]
+fn ranges_rebased_onto_a_later_base_compare_and_keep_their_age() {
+    let mut s = Scenario {
+        file_base: Some("a"),
+        // The branch has since added two lines above them.
+        rebased: Some(("b", vec![(12, 14)])),
+        ..Scenario::default()
+    };
+    s.edit("a", &[(10, 12)]);
+    s.base = "later";
+    s.file_base = Some("b");
+    s.rebased = None;
+    assert_eq!(s.edit("b", &[(30, 31)]), pair(Note));
+    assert_eq!(
+        s.edit("b", &[(13, 13)]),
+        [on("a", Continue, 13, 13), on("b", Yield, 13, 13)]
+    );
+
+    // Once b's branch moves on, lines no longer line up until a maps them.
+    s.file_base = Some("c");
+    assert_eq!(s.edit("b", &[(23, 23)]), pair(Possible));
+    s.base = "main";
+    s.file_base = Some("a");
+    s.rebased = Some(("c", vec![(22, 24)]));
+    // a still came first: its rebased ranges keep their age.
+    assert_eq!(
+        s.edit("a", &[(10, 12)]),
+        [on("a", Continue, 23, 23), on("b", Yield, 23, 23)]
+    );
+}
+
+#[test]
+fn a_session_told_to_wait_keeps_its_place_while_it_rebases() {
+    let mut s = Scenario::default();
+    s.edit("a", &[(1, 10)]);
+    // b pushes after a, so it waits, and its place is the moment it began.
+    assert_eq!(
+        s.edit("b", &[(5, 8)]),
+        [on("a", Continue, 5, 8), on("b", Yield, 5, 8)]
+    );
+    // a lands and leaves the file: b goes on.
+    assert_eq!(s.snapshot("a", Some(vec![])), [on("b", Resume, 5, 8)]);
+    // b rebases onto main with a in it, editing again, while c pushes on
+    // that main too: b keeps its place.
+    s.base = "main with a";
+    s.editing = true;
+    assert_eq!(s.edit("b", &[(5, 8)]), []);
+    s.editing = false;
+    assert_eq!(
+        s.edit("c", &[(6, 7)]),
+        [on("b", Continue, 6, 7), on("c", Yield, 6, 7)]
+    );
+    // Its place holds until its work leaves the file.
+    assert_eq!(s.snapshot("b", Some(vec![])), [on("c", Resume, 6, 7)]);
+}
+
+#[test]
+fn the_first_to_push_goes_first_and_editing_alone_orders_no_one() {
+    let mut s = Scenario {
+        editing: true,
+        ..Scenario::default()
+    };
+    s.edit("a", &[(1, 10)]);
+    // Both still editing: a note each, and no one waits.
+    assert_eq!(s.edit("b", &[(5, 8)]), pair(Note));
+    // b pushes first, though a edited first.
+    s.editing = false;
+    assert_eq!(
+        s.edit("b", &[(5, 8)]),
+        [on("a", Yield, 5, 8), on("b", Continue, 5, 8)]
+    );
+    // a pushes too, and still waits for b.
+    assert_eq!(s.edit("a", &[(1, 10)]), []);
+    // b edits again, so it is no longer pushed: a pushed meanwhile and leads.
+    s.editing = true;
+    assert_eq!(
+        s.edit("b", &[(5, 8)]),
+        [on("a", Resume, 5, 8), on("b", Yield, 5, 8)]
+    );
 }
 
 #[test]
@@ -345,6 +447,10 @@ fn snapshot(report: &str, paths: &[&str]) -> WorkingSet {
         insertions: Default::default(),
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),
+        rebased: Default::default(),
+        pushed: true,
+        branch: None,
+        commits: Vec::new(),
         origins: BTreeMap::new(),
         git: None,
         report: ReportId(report.into()),
@@ -608,7 +714,8 @@ fn an_origin_change_can_move_a_waiter_between_two_groups() {
     s.committed("a", X, span);
     s.committed("b", Y, span);
     s.committed("c", Y, span);
-    assert_eq!(s.committed("b", X, span), [on("b", Continue, 1, 8)]);
+    // B waited behind A; sharing A's commit, it goes on and is woken.
+    assert_eq!(s.committed("b", X, span), [on("b", Resume, 1, 8)]);
     assert_eq!(s.current("a"), [on("a", Continue, 1, 8)]);
     assert_eq!(s.current("b"), [on("b", Continue, 1, 8)]);
     assert_eq!(s.current("c"), [on("c", Yield, 1, 8)]);
@@ -645,4 +752,77 @@ fn yields_name_the_leader_only_when_it_reported_a_name() {
         signals.iter().all(|(_, s)| s.other.is_none()),
         "{signals:?}"
     );
+}
+
+#[test]
+fn a_yield_names_the_leaders_branch_and_wakes_once_per_leader_and_path() {
+    let mut coordinator = Coordinator::default();
+    let work = |report: &str, ranges: &[(u32, u32)], branch: &str| WorkingSet {
+        branch: Some(branch.into()),
+        session_name: Some(branch.replace('/', "-")),
+        files: [(
+            "src/lib.rs".into(),
+            Some(ranges.iter().map(|&(s, e)| lines(s, e)).collect()),
+        )]
+        .into(),
+        ..snapshot(report, &[])
+    };
+    let yields = |told: &[(SessionId, Signal)]| -> Vec<Signal> {
+        told.iter()
+            .filter(|(to, s)| *to == id("b") && s.advice == Yield)
+            .map(|(_, s)| s.clone())
+            .collect()
+    };
+    coordinator.apply(&id("a"), 1, work("1", &[(1, 20)], "alice/drafts"));
+    let told = yields(&coordinator.apply(&id("b"), 2, work("2", &[(2, 3)], "bob/pinned")));
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].branch.as_deref(), Some("alice/drafts"));
+    assert_eq!(told[0].other.as_deref(), Some("alice-drafts"));
+    assert!(!told[0].repeat);
+
+    // b meets the same leader on more lines of the file: the advice
+    // updates without waking b again.
+    let more = work("3", &[(2, 3), (10, 12)], "bob/pinned");
+    let told = yields(&coordinator.apply(&id("b"), 3, more));
+    assert!(
+        !told.is_empty() && told.iter().all(|s| s.repeat),
+        "{told:?}"
+    );
+
+    // Once both leave, a later yield to a wakes again.
+    coordinator.apply(&id("a"), 4, snapshot("4", &[]));
+    coordinator.apply(&id("b"), 5, snapshot("5", &[]));
+    coordinator.apply(&id("a"), 6, work("6", &[(1, 20)], "alice/drafts"));
+    let told = yields(&coordinator.apply(&id("b"), 7, work("7", &[(2, 4)], "bob/pinned")));
+    assert!(told.iter().any(|s| !s.repeat), "{told:?}");
+}
+
+#[test]
+fn a_branch_built_on_another_rebases_onto_it_when_it_changes() {
+    let commit = |c: char| c.to_string().repeat(40);
+    let work = |report: &str, origin: char, commits: &[char]| WorkingSet {
+        origins: [("src/lib.rs".into(), commit(origin))].into(),
+        commits: commits.iter().map(|&c| commit(c)).collect(),
+        files: [("src/lib.rs".into(), Some(vec![lines(1, 9)]))].into(),
+        pushed: true,
+        ..snapshot(report, &[])
+    };
+    let mut coordinator = Coordinator::default();
+    coordinator.apply(&id("drafts"), 1, work("1", 'a', &['a']));
+    // revisions holds drafts' commit and changes the file on top of it.
+    let told = coordinator.apply(&id("revisions"), 2, work("2", 'b', &['b', 'a']));
+    assert!(told.iter().all(|(_, s)| s.advice != Yield), "{told:?}");
+
+    // drafts is rebased and pushed again, after revisions pushed: revisions
+    // holds a stale copy, so drafts still goes first and revisions rebases.
+    let told = coordinator.apply(&id("drafts"), 3, work("3", 'c', &['c']));
+    let yields: Vec<_> = told.iter().filter(|(_, s)| s.advice == Yield).collect();
+    assert_eq!(yields.len(), 1, "{told:?}");
+    let (to, signal) = yields[0];
+    assert_eq!(to, &id("revisions"));
+    assert!(signal.rebase && !signal.repeat, "{signal:?}");
+
+    // Rebased onto the new drafts, revisions builds on it again.
+    let told = coordinator.apply(&id("revisions"), 4, work("4", 'd', &['d', 'c']));
+    assert!(told.iter().all(|(_, s)| s.advice != Yield), "{told:?}");
 }

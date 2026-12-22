@@ -17,8 +17,6 @@ pub enum Operation {
         commit: Option<String>,
         detail: Option<String>,
         link: Option<String>,
-        #[serde(default)]
-        paths: Vec<String>,
         if_version: Option<u64>,
     },
     /// Derive `key` from others: true while every one of `all` holds `is`
@@ -48,7 +46,6 @@ pub struct Record {
     pub commit: Option<String>,
     pub detail: Option<String>,
     pub link: Option<String>,
-    pub paths: Vec<String>,
     pub version: u64,
     pub position: u64,
     pub source: Source,
@@ -67,6 +64,8 @@ pub enum Writer {
     Session,
     Webhook,
     Service,
+    /// An integration source, writing the keys its grant names.
+    Source,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,10 +150,10 @@ pub const MAX_RULES: usize = 64;
 pub const RULE_SOURCE: &str = "rule";
 
 /// One grammar for what watch, rules, roles and listings take: a key, where
-/// `*` stands for one part and a last `**` for one part or more.
+/// `*` stands for one part and a last `**` for one part or more, so `**`
+/// alone is every key.
 pub fn validate_pattern(pattern: &str) -> Result<(), &'static str> {
-    // At least one part is named, so nothing watches every key.
-    if pattern.len() > 200 || !pattern.split('/').any(word) {
+    if pattern.len() > 200 {
         return Err("invalid pattern");
     }
     let mut parts = pattern.split('/').peekable();
@@ -203,6 +202,16 @@ pub fn watches(pattern: &str, key: &str) -> bool {
 pub fn role_definition(key: &str) -> Option<&str> {
     let name = key.strip_prefix("substate/roles/")?;
     crate::state::source_id(name).then_some(name)
+}
+
+/// The session a `substate/sessions/NAME/advice` key tells. Its changes are
+/// the dashboard's advice history.
+#[must_use]
+pub fn advice_of(key: &str) -> Option<&str> {
+    let name = key
+        .strip_prefix("substate/sessions/")?
+        .strip_suffix("/advice")?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
 }
 
 /// Substate's own root, which nobody sets but a role's definition.
@@ -288,7 +297,6 @@ impl Operation {
                 commit,
                 detail,
                 link,
-                paths,
                 ..
             } => {
                 validate_key(key)?;
@@ -318,7 +326,7 @@ impl Operation {
                         return Err("invalid link");
                     }
                 }
-                paths.iter().try_for_each(|path| crate::validate_path(path))
+                Ok(())
             }
             Self::Rule { key, all, is } => {
                 validate_key(key)?;
@@ -329,11 +337,8 @@ impl Operation {
                     return Err("too many keys in a rule");
                 }
                 for pattern in all {
+                    // Any key can be an input, built-in ones included.
                     validate_pattern(pattern)?;
-                    // Built-in keys can be inputs; the old roots cannot.
-                    if reserved(pattern) && !built_in(pattern) {
-                        return Err("expected a named status");
-                    }
                     if watches(pattern, key) {
                         return Err("a rule cannot read its own key");
                     }
@@ -351,24 +356,22 @@ impl Operation {
 
 #[test]
 fn rejects_builtin_writes_and_unsafe_metadata() {
-    let valid = |key: &str, path: &str, detail: &str| {
+    let valid = |key: &str, detail: &str| {
         Operation::Set {
             key: key.into(),
             value: "ready".into(),
             commit: None,
             detail: Some(detail.into()),
             link: None,
-            paths: vec![path.into()],
             if_version: Some(0),
         }
         .validate()
         .is_ok()
     };
-    assert!(valid("deploy/web", "src/lib.rs", "ok"));
-    assert!(!valid("substate/sessions/a", "a", "ok"));
-    assert!(!valid("deploy//web", "a", "ok"));
-    assert!(!valid("deploy/web", "../a", "ok"));
-    assert!(!valid("deploy/web", "a", "a\nb"));
+    assert!(valid("deploy/web", "ok"));
+    assert!(!valid("substate/sessions/a", "ok"));
+    assert!(!valid("deploy//web", "ok"));
+    assert!(!valid("deploy/web", "a\nb"));
 }
 
 #[test]
@@ -379,7 +382,6 @@ fn status_commits_are_optional_hex_metadata() {
         commit,
         detail: None,
         link: None,
-        paths: Vec::new(),
         if_version: None,
     };
     assert!(set(None).validate().is_ok());
@@ -410,7 +412,6 @@ fn values_are_any_json_within_bounded_bytes_and_depth() {
             commit: None,
             detail: None,
             link: None,
-            paths: Vec::new(),
             if_version: Some(0),
         }
         .validate()
@@ -452,6 +453,12 @@ fn one_pattern_grammar() {
         ("deploy/**", "deploy", false),
         ("*/web", "deploy/web", true),
         ("alert/*/19/**", "alert/sentry/19/a/b", true),
+        ("**", "deploy/web/eu", true),
+        ("**", "substate/sessions/a/advice", true),
+        ("*", "deploy", true),
+        ("*", "deploy/web", false),
+        ("*/**", "deploy/web", true),
+        ("*/**", "deploy", false),
     ] {
         assert_eq!(watches(pattern, key), hit, "{pattern} {key}");
         assert!(validate_pattern(pattern).is_ok(), "{pattern}");
@@ -461,8 +468,7 @@ fn one_pattern_grammar() {
     assert!(watches("deploy/", "deploy/web/eu") && !watches("deploy/", "deploy"));
     assert!(is_pattern("deploy/"));
     for bad in [
-        "**",
-        "*/**",
+        "**/web",
         "deploy/**/web",
         "deploy/*x",
         "Deploy/*",
@@ -483,7 +489,6 @@ fn a_role_is_the_one_built_in_key_people_set() {
             commit: None,
             detail: None,
             link: None,
-            paths: Vec::new(),
             if_version: None,
         }
         .validate()

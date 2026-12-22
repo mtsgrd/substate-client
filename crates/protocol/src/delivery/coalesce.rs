@@ -102,6 +102,9 @@ mod tests {
                 end: end.try_into().unwrap(),
             }),
             other: None,
+            branch: None,
+            repeat: false,
+            rebase: false,
         }
     }
 

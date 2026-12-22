@@ -68,7 +68,7 @@ async function select(entry) {
     $('example').onchange = preview;
     $('syslabel').textContent = 'Delivery details';
     $('system').textContent =
-      'Routing and wake facts are supplied by Substate. If the full line exceeds 240 characters, the client uses the built-in guidance.';
+      'Routing and wake facts are supplied by Substate. If the full line exceeds 400 characters, the client uses the built-in guidance.';
     $('tag').textContent = 'Event';
     $('subject').textContent = item.label;
     $('facts').textContent = doc.trigger;

@@ -137,6 +137,11 @@ impl Scan {
             self.checkout
                 .snapshot(&self.comparison, self.include_untracked, next.as_mut())?;
         self.scan_pending = false;
+        // Conflicts being resolved say nothing about the change itself:
+        // the session keeps its last report until they are resolved.
+        if self.checkout.resolving && self.last.is_some() {
+            return Ok(false);
+        }
         // Publish evidence only when the entire snapshot succeeded.
         let edited = fingerprints
             .zip(next)
@@ -149,6 +154,10 @@ impl Scan {
             && work.git == last.git
             && work.origins == last.origins
             && work.bases == last.bases
+            && work.rebased == last.rebased
+            && work.pushed == last.pushed
+            && work.branch == last.branch
+            && work.commits == last.commits
             && work.files == last.files
         {
             return Ok(false);

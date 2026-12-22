@@ -31,6 +31,30 @@ fn checkouts_on_different_bases_name_the_commit_that_last_changed_a_path() {
 }
 
 #[test]
+fn ranges_map_onto_the_newer_contents_main_holds() {
+    let repo = Repo::new();
+    repo.write(FILE, &ORIGINAL.replace("six", "6"));
+    let mut observer = repo.observe();
+    assert!(observer.rescan().unwrap().rebased.is_empty());
+    // main adds two lines above the edit and changes the line after it.
+    fs::write(
+        repo.main.join(FILE),
+        ORIGINAL
+            .replace("one", "zero\nhalf\none")
+            .replace("seven", "7"),
+    )
+    .unwrap();
+    git(&repo.main, &["commit", "-am", "upstream"]);
+    let work = observer.rescan().unwrap();
+    assert_eq!(work.bases[FILE], repo.base);
+    let rebased = &work.rebased[FILE];
+    assert_eq!(rebased.base, git(&repo.main, &["rev-parse", "main"]));
+    // Lines 6 and 7 here: 8 and the replaced 9 there.
+    assert_eq!(work.files[FILE], Some(vec![super::lines(6, 7)]));
+    assert_eq!(rebased.lines, [super::lines(8, 9)]);
+}
+
+#[test]
 fn landed_prefix_excludes_only_published_commits_and_preserves_staged_work() {
     let repo = Repo::new();
     let published = ORIGINAL.replace("two", "published");
@@ -51,7 +75,7 @@ fn landed_prefix_excludes_only_published_commits_and_preserves_staged_work() {
     repo.write(FILE, &published);
     let staged = observer.rescan().unwrap();
     assert_eq!(staged.files.len(), 1);
-    assert_eq!(staged.files[FILE], Some(vec![super::lines(6, 6)]));
+    assert_eq!(staged.files[FILE], Some(vec![super::lines(6, 7)]));
     assert_eq!(staged.bases[FILE], first);
 
     repo.git(&["restore", FILE]);
@@ -71,5 +95,5 @@ fn matching_commit_metadata_cannot_hide_a_different_change() {
     git(&repo.main, &["commit", "-a", "-C", "topic"]);
     let work = repo.observe().rescan().unwrap();
     assert_eq!(work.base, repo.base);
-    assert_eq!(work.files[FILE], Some(vec![super::lines(2, 2)]));
+    assert_eq!(work.files[FILE], Some(vec![super::lines(2, 3)]));
 }
