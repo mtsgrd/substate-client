@@ -119,6 +119,7 @@ impl TestService {
                     commit: None,
                     told: vec![],
                     messages: vec![],
+                    deploy: None,
                 }],
             },
         ));
@@ -740,6 +741,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         live: Live::default(),
         service: service.clone(),
         names: Names::new(calls.waker()),
+        deploys: Deploys::default(),
         calls,
         state: State::load(&dir.path().join("live.json"), None, Duration::ZERO).unwrap(),
         path: None,
@@ -1086,6 +1088,7 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
                     commit: None,
                     told: vec![],
                     messages: vec![],
+                    deploy: None,
                 }],
                 position: 10,
             },
@@ -1407,6 +1410,7 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
                         commit: None,
                         told: vec![],
                         messages: vec![],
+                        deploy: None,
                     }],
                 },
             ));
@@ -1838,6 +1842,68 @@ fn embedded_wait_wakes_when_the_first_worktree_withdraws() -> io::Result<()> {
     server.session(Action::End, "b", &repo.main)?;
     assert!(server.send(Request::Status)?.contains("active=0 waits=0"));
     Ok(())
+}
+
+// Another session's deploy waits for the next wake; the session's own wakes
+// it, and once told, the next deploy with the same work doesn't.
+#[test]
+fn a_deploy_wakes_a_session_only_with_work_it_landed() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    let commit = |text: &str| {
+        fs::write(repo.main.join("landed.txt"), text).unwrap();
+        worktrees::git(&repo.main, &["add", "landed.txt"]);
+        worktrees::git(&repo.main, &["commit", "-qm", text]);
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo.main)
+            .output()
+            .unwrap();
+        String::from_utf8(head.stdout).unwrap().trim().to_owned()
+    };
+    let (theirs, ours, later) = (commit("theirs"), commit("ours"), commit("later"));
+    let server = Server::start(home.path(), &home, service.clone());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    let (actor, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
+    let publish = |position, key: &str, commit: &str, deploy: bool| {
+        let deploy = deploy.then(|| keys::Deploy {
+            live: true,
+            landed: vec![ours.clone()],
+        });
+        *service.pending.lock().unwrap() = Some((
+            actor.clone(),
+            Batch {
+                position,
+                keys: vec![keys::Notice {
+                    position,
+                    kind: keys::Kind::Changed,
+                    key: key.into(),
+                    status: "deployed".into(),
+                    commit: Some(commit.into()),
+                    told: vec![],
+                    messages: vec![],
+                    deploy,
+                }],
+            },
+        ));
+    };
+    let read = || server.session(Action::Read, "a", &repo.main).unwrap();
+    publish(1, "deploy/web", &theirs, true);
+    assert_eq!(read(), "");
+    publish(2, "deploy/web", &ours, true);
+    assert!(read().contains("deploy/web changed"));
+    publish(3, "deploy/web", &later, true);
+    assert_eq!(read(), "");
+    // Another target hasn't been told of this work yet.
+    publish(4, "deploy/api", &later, true);
+    assert!(read().contains("deploy/api changed"));
+    // A commit this checkout lacks can't be judged, nor a plain key.
+    publish(5, "deploy/edge", &"f".repeat(40), true);
+    assert!(read().contains("deploy/edge changed"));
+    publish(6, "deploy/web", &theirs, false);
+    assert!(read().contains("deploy/web changed"));
 }
 
 #[test]

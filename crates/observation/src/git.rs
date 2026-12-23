@@ -30,6 +30,19 @@ pub(crate) struct Checkout {
     pub resolving: bool,
 }
 
+/// A commit, checkout or rebase crossed the scan, which has nothing to
+/// report. The next one reads the checkout as Git left it.
+#[derive(Debug)]
+pub(crate) struct Moved;
+
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Git checkout changed during observation")
+    }
+}
+
+impl std::error::Error for Moved {}
+
 #[derive(PartialEq, Eq)]
 struct CheckoutState {
     head: String,
@@ -219,10 +232,9 @@ impl Checkout {
 
         let base = base.to_owned();
         // A checkout or rebase may have crossed the two diffs. Discard
-        // the whole scan, including fingerprints, and let the existing
-        // event-driven recovery path retry on the new branch.
+        // the whole scan, including fingerprints, for the caller to retry.
         if self.state()? != state {
-            return Err(io::Error::other("Git checkout changed during observation"));
+            return Err(io::Error::other(Moved));
         }
         let work = WorkingSet {
             repository_name: None,

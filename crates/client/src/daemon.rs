@@ -1,4 +1,5 @@
 mod calls;
+mod deploys;
 mod embedded;
 mod events;
 mod names;
@@ -11,6 +12,7 @@ use crate::{
     trace::Trace,
 };
 use calls::{Answer, Asker, Calls, ForPeer};
+use deploys::Deploys;
 use events::Events;
 use names::Names;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -178,6 +180,7 @@ struct Daemon<'a, S> {
     service: S,
     calls: Calls,
     names: Names,
+    deploys: Deploys,
     state: State,
     path: Option<PathBuf>,
     trace: Trace,
@@ -287,6 +290,7 @@ impl<S: Connection> Daemon<'_, S> {
             .ok_or("session ended")?;
         session.cursor = batch.position;
         session.unconfirmed = false;
+        deploys::printed(batch, &mut session.live);
         self.names.printed(&sub.id, sub.names.clone());
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
@@ -815,6 +819,12 @@ impl<S: Connection> Daemon<'_, S> {
             crate::hints::event_text(&session.binding.as_ref()?.root, event, values)
         };
         let read = sub.action == Action::Read;
+        let batch = batch.map(|mut b| {
+            if let Some(binding) = &session.binding {
+                self.deploys.hold(&mut b, &binding.root, &session.live);
+            }
+            b
+        });
         let said = batch.and_then(|b| output::wake_with(b, replay, read, &lookup));
         // Desktop is only told where its unread advice ends, so it hears of
         // removed names when it reads.
@@ -973,6 +983,7 @@ fn restore<'a, S: Service>(
         scenario,
         service,
         names: Names::new(calls.waker()),
+        deploys: Deploys::default(),
         calls,
         state,
         path,

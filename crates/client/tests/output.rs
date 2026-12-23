@@ -278,6 +278,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         commit: None,
         told: vec![],
         messages: vec![],
+        deploy: None,
     };
     let mut batch = Batch {
         position: 6,
@@ -304,6 +305,7 @@ fn a_branch_health_wake_says_what_its_checks_did() {
             commit: Some("abcdef123456".into()),
             told: vec![],
             messages: vec![],
+            deploy: None,
         }],
     };
     let (text, _) = wake(health("red"), false).unwrap();
@@ -336,6 +338,7 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
             commit: Some("abcdef123456".into()),
             told: vec![],
             messages: vec![],
+            deploy: None,
         }],
     };
     let (text, shown) = wake_with(batch.clone(), true, false, &|event, values| {
@@ -538,6 +541,7 @@ fn a_message_from_another_session_is_shown_as_said() {
                 branch: Some("carol/reactions".into()),
                 text: "I push the Reaction type first; build on it".into(),
             }],
+            deploy: None,
         }],
     };
     let (text, display) = wake(batch.clone(), false).unwrap();

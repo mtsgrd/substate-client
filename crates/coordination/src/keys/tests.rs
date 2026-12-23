@@ -202,6 +202,7 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
                 commit: None,
                 told: vec![],
                 messages: vec![],
+                deploy: None,
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -661,7 +662,7 @@ fn a_source_takes_the_keys_its_grant_names() {
     let current = BTreeMap::from([("issue/linear/1".to_owned(), report("started"))]);
     store.reflect_source(
         "linear",
-        &scopes(&["issue/linear/"]),
+        &scopes(&["issue/linear/**"]),
         current,
         &context(2, &sessions),
     );
@@ -705,7 +706,7 @@ fn a_source_owns_its_scope_before_it_reports() {
     store.one("a", set_key("issue/1", "mine"), 1);
     store.reflect_source(
         "linear",
-        &scopes(&["issue/"]),
+        &scopes(&["issue/**"]),
         BTreeMap::new(),
         &context(2, &sessions),
     );
@@ -720,7 +721,7 @@ fn a_report_that_changes_nothing_wakes_no_one() {
     let mut store = Store::default();
     store.run("b", subscribe("issue/**"), 1);
     let current = || BTreeMap::from([("issue/1".to_owned(), report("open"))]);
-    let issue = scopes(&["issue/"]);
+    let issue = scopes(&["issue/**"]);
     store.reflect_source("linear", &issue, current(), &context(2, &sessions));
     let at = store.one("a", state("issue/1"), 3).version;
     store.reflect_source("linear", &issue, current(), &context(4, &sessions));
@@ -728,7 +729,7 @@ fn a_report_that_changes_nothing_wakes_no_one() {
 }
 
 #[test]
-fn a_source_owns_every_key_and_prefix_its_scope_lists() {
+fn a_source_owns_every_key_its_scope_lists() {
     let sessions = active();
     let mut store = Store::default();
     store.one("a", set_key("master", "ok"), 1);
@@ -744,7 +745,7 @@ fn a_source_owns_every_key_and_prefix_its_scope_lists() {
         ("land/topic".to_owned(), landed),
         ("master".to_owned(), report("ok")),
     ]);
-    let ci = scopes(&["land/", "master"]);
+    let ci = scopes(&["land/**", "master"]);
     let landings = store.reflect_source("ci", &ci, current.clone(), &context(2, &sessions));
     assert_eq!(landings, [("topic".to_owned(), "a".repeat(40))]);
     // A landing it already reported isn't reported again.
@@ -834,4 +835,92 @@ fn a_session_tells_another_one_line_that_wakes_it_once() {
     ] {
         assert_eq!(store.rejected("a", tell(to, text), 3), reason);
     }
+}
+
+/// A deploy as CI reports it, at a commit of forty `digit`s.
+fn rollout(key: &str, status: &str, digit: &str) -> Operation {
+    Operation::Set {
+        key: key.into(),
+        value: serde_json::json!({"status": status, "environment": "production", "attempt": 1}),
+        commit: Some(digit.repeat(40)),
+        detail: None,
+        link: None,
+        if_version: None,
+    }
+}
+
+fn land(branch: &str, digit: &str) -> Operation {
+    let Operation::Set { key, .. } = named(&format!("land/{branch}"), "") else {
+        unreachable!()
+    };
+    Operation::Set {
+        key,
+        value: "landed".into(),
+        commit: Some(digit.repeat(40)),
+        detail: None,
+        link: None,
+        if_version: None,
+    }
+}
+
+/// What a session's client judges its newest deploy notice by.
+fn judged(store: &Store, name: &str) -> Option<Deploy> {
+    let notices = store.notices(&id(name), 0);
+    let notice = notices.iter().rfind(|n| n.key == KEY).expect("a deploy");
+    notice.deploy.clone()
+}
+
+#[test]
+fn a_deploy_carries_what_the_session_landed_to_judge_it_by() {
+    let mut on_branch = active();
+    on_branch.get_mut(&id("b")).unwrap().branch = Some("Fix/Login".into());
+    on_branch.get_mut(&id("e")).unwrap().files.clear();
+    let mut store = Store::default();
+    let run = |store: &mut Store, name: &str, op, now| {
+        let ctx = context(now, &on_branch);
+        store.apply(&id(name), op, &ctx).unwrap();
+        store.reflect_sessions(&ctx);
+    };
+    for (name, now) in [("b", 1), ("c", 2), ("d", 3), ("e", 4)] {
+        run(&mut store, name, watch(&[KEY], false), now);
+    }
+    // Until CI reports landings, nobody's own work is known: all wake.
+    run(&mut store, "a", rollout(KEY, "deployed", "1"), 5);
+    assert_eq!(judged(&store, "b"), None);
+    // c moved on to another branch, but watches the landing by name.
+    run(&mut store, "c", watch(&["land/fix/login"], false), 6);
+    run(&mut store, "a", land("fix/login", "2"), 7);
+    run(&mut store, "a", rollout(KEY, "failed", "2"), 8);
+    store.restore();
+    let own = Some(Deploy {
+        live: false,
+        landed: vec!["2".repeat(40)],
+    });
+    assert_eq!(judged(&store, "b"), own);
+    assert_eq!(judged(&store, "c"), own);
+    // d has work still to land. e has none: it is there for the deploys.
+    let none = Deploy {
+        live: false,
+        landed: vec![],
+    };
+    assert_eq!(judged(&store, "d"), Some(none));
+    assert_eq!(judged(&store, "e"), None);
+    // A watch of every key hears every deploy.
+    run(&mut store, "d", watch(&["**"], false), 9);
+    assert_eq!(judged(&store, "d"), None);
+    // A value that is no rollout is an ordinary key.
+    run(&mut store, "a", named(KEY, "deployed"), 10);
+    assert_eq!(judged(&store, "b"), None);
+    run(&mut store, "b", Operation::End, 11);
+    assert!(!store.landed.contains_key(&id("b")));
+}
+
+#[test]
+fn a_deploy_that_may_be_held_does_not_end_a_watch_once() {
+    let mut store = Store::default();
+    store.run("a", land("other", "1"), 1);
+    store.run("b", watch(&[KEY], true), 2);
+    store.run("a", rollout(KEY, "deployed", "2"), 3);
+    store.run("a", rollout(KEY, "deployed", "3"), 4);
+    assert_eq!(told(&store, "b", 13), [KEY]);
 }

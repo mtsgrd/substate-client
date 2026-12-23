@@ -406,6 +406,11 @@ fn branch_key(family: &str, branch: &str) -> String {
     built_in_key(family, &branch_words(branch))
 }
 
+/// Whether two names are one branch, in a key's words or its own.
+pub(crate) fn same_branch(a: &str, b: &str) -> bool {
+    branch_words(a) == branch_words(b)
+}
+
 /// A branch name as key words: each part between slashes as a check's name
 /// is made one. `Topic/Login Fix` is `topic/login-fix`.
 fn branch_words(name: &str) -> String {

@@ -352,6 +352,7 @@ impl Batch {
             commit: None,
             told,
             messages: Vec::new(),
+            deploy: None,
         })
         .collect();
         Self { keys, position }

@@ -129,7 +129,7 @@ fn restoring_the_index_and_disk_during_diff_never_combines_two_states() {
 
 #[cfg(unix)]
 #[test]
-fn live_rebase_during_diff_recovers_on_the_new_base_without_a_false_report() {
+fn live_rebase_during_diff_reports_only_the_new_base() {
     use super::live::receive;
     use crate::LiveObserver;
 
@@ -142,17 +142,10 @@ fn live_rebase_during_diff_recovers_on_the_new_base_without_a_false_report() {
         "-c user.name=Test -c user.email=test@example.test rebase --autostash main",
     );
     let mut observer = LiveObserver::new(&repo.linked, None, false).unwrap();
-    let raced = receive(&mut observer);
+    let work = receive(&mut observer).unwrap();
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), base);
-    assert!(raced.is_err());
-    // The rebase's own filesystem events are enough to wake the worker.
-    let recovered = receive(&mut observer).unwrap();
-    assert!(observer.last_was_recovery());
-    assert_eq!(recovered.base, base);
-    assert_eq!(
-        recovered.files,
-        [("old".into(), Some(vec![lines(1, 2)]))].into()
-    );
+    assert_eq!(work.base, base);
+    assert_eq!(work.files, [("old".into(), Some(vec![lines(1, 2)]))].into());
     assert!(observer.fingerprints().dirty("old"));
     assert!(
         observer
@@ -160,6 +153,25 @@ fn live_rebase_during_diff_recovers_on_the_new_base_without_a_false_report() {
             .get(&base, "old", lines(1, 2))
             .is_some()
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_commit_during_diff_is_an_ordinary_change_not_a_gap() {
+    use super::live::receive;
+    use crate::LiveObserver;
+
+    let repo = Repo::new();
+    let mut observer = LiveObserver::new(&repo.linked, None, false).unwrap();
+    assert!(receive(&mut observer).unwrap().files.is_empty());
+    during_diff(
+        &repo,
+        "-c user.name=Test -c user.email=test@example.test commit -qam during",
+    );
+    let work = receive(&mut observer).unwrap();
+    assert!(!observer.last_was_recovery());
+    assert_eq!(work.origins["old"], repo.git(&["rev-parse", "HEAD"]));
+    assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "during");
 }
 
 #[test]

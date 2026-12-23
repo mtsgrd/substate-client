@@ -165,8 +165,11 @@ Use the exact status key agreed with the other sessions.
 - `substate watch KEY ... --session NAME` adds keys to what the session
   watches. They stay watched until the session ends or
   `substate unwatch KEY ... --session NAME` drops them. To follow one change,
-  such as a rollout, add `--once`: the keys are dropped after a change to one
-  wakes the session. In a name, `*` stands
+  such as a hold lifting, add `--once`: the keys are dropped after a change to one
+  wakes the session. A deploy your CI reports wakes you only when it is the
+  first with work you landed, so leave its key watched, and watch your
+  `land/BRANCH` by name before you switch branches. Others' deploys are shown
+  with your next wake. In a name, `*` stands
   for one part and a last `**` for one part or more: `checks/**` covers every
   key under `checks/`. Regular advice also wakes it.
 

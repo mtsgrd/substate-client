@@ -131,6 +131,19 @@ pub struct Notice {
     /// cursor, oldest first. Older clients see only the key's change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<Message>,
+    /// On a deploy, what this session has landed, for its client to judge
+    /// in Git whether the deploy is news to it. None wakes it regardless.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy: Option<Deploy>,
+}
+
+/// A deploy as one session with work of its own hears it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deploy {
+    /// It succeeded, so the work in its commit is live.
+    pub live: bool,
+    /// The commits this session's latest landings put on the default branch.
+    pub landed: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,28 +234,13 @@ pub fn built_in(key: &str) -> bool {
     key.split('/').next() == Some(BUILT_IN)
 }
 
-/// Whether a grant's scope names `key`: one key, or every key under a scope
-/// that ends in `/`.
-#[must_use]
-pub fn covers(scope: &str, key: &str) -> bool {
-    match scope.strip_suffix('/') {
-        Some(_) => key.starts_with(scope),
-        None => key == scope,
-    }
-}
-
-/// Whether two scopes could name the same key.
-#[must_use]
-pub fn overlaps(a: &str, b: &str) -> bool {
-    covers(a, b) || covers(b, a)
-}
-
 pub const MAX_RULE_INPUTS: usize = 16;
 pub const MAX_RULES: usize = 64;
 /// Who a derived key says set it.
 pub const RULE_SOURCE: &str = "rule";
 
-/// One grammar for what watch, rules, roles and listings take: a key, where
+/// One grammar for what watch, rules, roles, listings and a source's scope
+/// take: a key, where
 /// `*` stands for one part and a last `**` for one part or more, so `**`
 /// alone is every key.
 pub fn validate_pattern(pattern: &str) -> Result<(), &'static str> {

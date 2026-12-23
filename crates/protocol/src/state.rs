@@ -16,7 +16,7 @@ pub const ROLLOUT: &str = "rollout/v1";
 /// A grant's `linkOrigin` that takes a link from any https origin, checked
 /// as a session's link is.
 pub const ANY_ORIGIN: &str = "*";
-/// The most keys and prefixes one grant's scope lists.
+/// The most entries one grant's scope lists.
 pub const MAX_SCOPES: usize = 16;
 /// The highest attempt a typed record counts to, JSON's largest safe integer.
 pub const MAX_ATTEMPT: u64 = 9_007_199_254_740_991;
@@ -129,6 +129,14 @@ pub enum Outcome {
     Failed,
 }
 
+impl Rollout {
+    /// The rollout a key's value describes, if it is one.
+    #[must_use]
+    pub fn of(value: &keys::Json) -> Option<Self> {
+        Self::deserialize(value).ok()
+    }
+}
+
 impl Write {
     pub fn check(&self) -> Result<Option<Check>, &'static str> {
         if self.kind.as_deref() != Some(CHECK) {
@@ -163,8 +171,7 @@ impl Write {
         if self.kind.as_deref() != Some(ROLLOUT) {
             return Ok(None);
         }
-        let rollout: Rollout =
-            serde_json::from_value(self.value.clone()).map_err(|_| "invalid rollout")?;
+        let rollout = Rollout::of(&self.value).ok_or("invalid rollout")?;
         if self
             .evidence
             .as_ref()
@@ -233,7 +240,7 @@ impl Write {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
     /// The keys the source alone sets: each one key, or every key under one
-    /// that ends in `/`. A grant stored with one `key` reads as a list of it.
+    /// as `KEY/**`. A grant stored with one `key` reads as a list of it.
     #[serde(alias = "key", deserialize_with = "one_or_more")]
     pub keys: Vec<String>,
     #[serde(default)]
@@ -258,30 +265,48 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>
     })
 }
 
+/// Whether two scope entries could name the same key. Each is a key or
+/// `KEY/**`, so one covers the other or they're apart.
+fn overlaps(a: &str, b: &str) -> bool {
+    keys::watches(a, b) || keys::watches(b, a)
+}
+
 impl Policy {
+    /// A saved grant. Its scope may be from when an entry for every key under
+    /// `deploy` was `deploy/`: that reads as `deploy/**`. It's left as saved,
+    /// so a server put back to before then still reads it.
+    pub fn stored(text: &str) -> serde_json::Result<Self> {
+        let mut policy: Self = serde_json::from_str(text)?;
+        for scope in &mut policy.keys {
+            if scope.ends_with('/') {
+                scope.push_str("**");
+            }
+        }
+        Ok(policy)
+    }
+
     pub fn permits(&self, key: &str) -> bool {
-        self.keys.iter().any(|scope| keys::covers(scope, key))
+        self.keys.iter().any(|scope| keys::watches(scope, key))
     }
 
     /// Whether this scope and `other` could name the same key.
     pub fn overlaps(&self, other: &Self) -> bool {
         self.keys
             .iter()
-            .any(|a| other.keys.iter().any(|b| keys::overlaps(a, b)))
+            .any(|a| other.keys.iter().any(|b| overlaps(a, b)))
     }
 
-    /// One to [`MAX_SCOPES`] keys and prefixes, none naming another's keys.
+    /// One to [`MAX_SCOPES`] entries, each a key or `KEY/**`, none naming
+    /// another's keys.
     pub fn validate_scope(&self) -> Result<(), &'static str> {
         if self.keys.is_empty() || self.keys.len() > MAX_SCOPES {
             return Err("invalid scope");
         }
         for (i, scope) in self.keys.iter().enumerate() {
-            let key = scope.strip_suffix('/').unwrap_or(scope);
+            let key = scope.strip_suffix("/**").unwrap_or(scope);
             if keys::validate_key(key).is_err()
                 || scope.len() > 200
-                || self.keys[..i]
-                    .iter()
-                    .any(|other| keys::overlaps(other, scope))
+                || self.keys[..i].iter().any(|other| overlaps(other, scope))
             {
                 return Err("invalid scope");
             }
@@ -334,8 +359,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn exact_keys_and_delimited_prefixes() {
-        let policy: Policy = serde_json::from_value(json!({"key":"alert/sentry/19/"})).unwrap();
+    fn a_scope_covers_the_keys_under_it_and_no_others() {
+        let policy: Policy = serde_json::from_value(json!({"key":"alert/sentry/19/**"})).unwrap();
         assert!(policy.permits("alert/sentry/19/42"));
         assert!(!policy.permits("alert/sentry/190/42"));
         assert!(source_id("sentry_login"));
@@ -343,27 +368,26 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_lists_keys_and_prefixes_that_name_no_key_twice() {
+    fn a_scope_lists_entries_that_name_no_key_twice() {
         let policy: Policy =
-            serde_json::from_value(json!({"keys":["land/","master","master/e2e"]})).unwrap();
+            serde_json::from_value(json!({"keys":["land/**","master","master/e2e"]})).unwrap();
         assert!(policy.validate_scope().is_ok());
         assert!(policy.permits("land/topic") && policy.permits("master/e2e"));
         assert!(!policy.permits("master/other") && !policy.permits("landings"));
         let other: Policy = serde_json::from_value(json!({"keys":["master/e2e"]})).unwrap();
         assert!(policy.overlaps(&other) && other.overlaps(&policy));
-        let apart: Policy = serde_json::from_value(json!({"keys":["deploy/"]})).unwrap();
+        let apart: Policy = serde_json::from_value(json!({"keys":["deploy/**"]})).unwrap();
         assert!(!policy.overlaps(&apart));
-        // A grant stored with one key reads, and is written again, as a list.
-        let stored: Policy = serde_json::from_value(json!({"key":"deploy/"})).unwrap();
-        assert_eq!(
-            serde_json::to_value(&stored).unwrap()["keys"],
-            json!(["deploy/"])
-        );
         for keys in [
             json!([]),
-            json!(["land/", "land/x"]),
+            json!(["land/**", "land/x"]),
+            json!(["land/x/**", "land/**"]),
             json!(["a", "a"]),
-            json!(["/"]),
+            json!(["land/"]),
+            json!(["land/*"]),
+            json!(["*/x"]),
+            json!(["**"]),
+            json!(["/**"]),
         ] {
             let policy: Policy = serde_json::from_value(json!({ "keys": keys })).unwrap();
             assert!(policy.validate_scope().is_err(), "{keys}");
@@ -372,6 +396,20 @@ mod tests {
         let policy: Policy = serde_json::from_value(json!({ "keys": many })).unwrap();
         assert!(policy.validate_scope().is_err());
         assert!(serde_json::from_value::<Policy>(json!({"key":"a","keys":["b"]})).is_err());
+    }
+
+    #[test]
+    fn a_saved_scope_reads_as_it_meant() {
+        let saved = |keys: Value| Policy::stored(&keys.to_string()).unwrap().keys;
+        assert_eq!(
+            saved(json!({"keys":["land/","master","deploy/**"]})),
+            ["land/**", "master", "deploy/**"]
+        );
+        // One saved with a single key reads as a list of it.
+        assert_eq!(
+            saved(json!({"key":"alert/sentry/19/"})),
+            ["alert/sentry/19/**"]
+        );
     }
 
     #[test]

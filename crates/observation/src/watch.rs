@@ -1,6 +1,6 @@
 use crate::{
     Fingerprints, Observer,
-    git::{Checkout, Comparison},
+    git::{Checkout, Comparison, Moved},
 };
 use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -19,6 +19,12 @@ pub use live::LiveObserver;
 
 #[cfg(test)]
 mod tests;
+
+/// Lets the rest of a burst of writes arrive before a scan.
+const SETTLE: Duration = Duration::from_millis(50);
+/// Scans in a row that Git may cross before it counts as an error, as in a
+/// long rebase.
+const CROSSED: u32 = 5;
 
 /// Observe a single checkout, including a linked worktree. Keep this alive
 /// across client waits. The first call to next_snapshot reads immediately.
@@ -164,18 +170,30 @@ impl Scan {
         &mut self,
         mut fingerprints: Option<&mut Fingerprints>,
     ) -> io::Result<Option<(WorkingSet, bool)>> {
+        let mut crossed = 0;
         loop {
             if !self.scan_pending {
                 if self.changes.rx.recv().is_err() {
                     return Ok(None);
                 }
                 // A fixed window bounds latency even if writes never stop.
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(SETTLE);
                 let _ = self.changes.rx.try_recv();
             }
             let recovery = self.changes.gap.swap(false, Ordering::AcqRel);
-            if self.refresh(recovery, fingerprints.as_deref_mut())? {
-                return Ok(self.last.clone().map(|work| (work, recovery)));
+            match self.refresh(recovery, fingerprints.as_deref_mut()) {
+                Ok(true) => return Ok(self.last.clone().map(|work| (work, recovery))),
+                Ok(false) => crossed = 0,
+                // Nothing was missed: the next scan sees what a later start
+                // would have, so an ordinary commit is no gap.
+                Err(error)
+                    if crossed < CROSSED && error.get_ref().is_some_and(|e| e.is::<Moved>()) =>
+                {
+                    crossed += 1;
+                    self.changes.gap.fetch_or(recovery, Ordering::AcqRel);
+                    std::thread::sleep(SETTLE);
+                }
+                Err(error) => return Err(error),
             }
         }
     }

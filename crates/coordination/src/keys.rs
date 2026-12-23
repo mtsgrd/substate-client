@@ -6,15 +6,25 @@ mod upgrade;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::keys::{
-    ADVICE, BUILT_IN_SOURCE, BuiltIn, Json, Kind, MAX_RULES, MESSAGES, Message, NOTES, Notice,
-    Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key, covers, is_pattern,
+    ADVICE, BUILT_IN_SOURCE, BuiltIn, Deploy, Json, Kind, MAX_RULES, MESSAGES, Message, NOTES,
+    Notice, Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key, is_pattern,
     session_key, watches,
 };
+use substate_protocol::state::{Outcome, Rollout};
 use substate_protocol::{SessionId, Told, WorkingSet};
 pub use upgrade::upgrade;
 
 /// How many things a session's advice or notes key keeps, newest last.
 const TOLD: usize = 20;
+
+/// How many of a session's landings are kept, newest last.
+const LANDED: usize = 20;
+
+/// Where CI reports each branch's landing.
+const LANDINGS: &str = "land/";
+
+/// The watch of every key, which hears every deploy.
+const EVERYTHING: &str = "**";
 
 /// The caller counts these separately from other refused operations.
 pub const STALE: &str = "stale version";
@@ -49,6 +59,10 @@ pub struct Store {
     /// The names a session watches only until a change to one wakes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     once: BTreeMap<SessionId, BTreeSet<String>>,
+    /// The commits each session's work landed as, for deploys to be
+    /// judged by.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    landed: BTreeMap<SessionId, Vec<String>>,
     position: u64,
 }
 
@@ -142,7 +156,25 @@ enum Value {
     },
 }
 
+impl Value {
+    /// For a deploy with its commit, whether it succeeded.
+    fn deployed(&self) -> Option<bool> {
+        let Self::Custom { value, commit, .. } = self;
+        commit.as_ref()?;
+        let rollout = Rollout::of(value)?;
+        Some(rollout.status == Outcome::Deployed)
+    }
+}
+
 impl Entry {
+    fn deployed(&self) -> Option<bool> {
+        self.value.deployed()
+    }
+
+    fn cleared(&self) -> bool {
+        matches!(&self.value, Value::Custom { value, .. } if value.is_null())
+    }
+
     fn status(&self) -> String {
         if self.messages.is_some() {
             return "message".into();
@@ -210,6 +242,7 @@ impl Entry {
             commit: commit.clone(),
             told,
             messages,
+            deploy: None,
         })
     }
 
@@ -253,10 +286,86 @@ impl Store {
         let mut pending: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|(key, entry)| entry.notice(key, id, after))
+            .filter_map(|(key, entry)| {
+                let mut notice = entry.notice(key, id, after)?;
+                notice.deploy = entry
+                    .deployed()
+                    .filter(|_| self.judges_deploys(id, || self.has_files(id)))
+                    .map(|live| Deploy {
+                        live,
+                        landed: self.landed.get(id).cloned().unwrap_or_default(),
+                    });
+                Some(notice)
+            })
             .collect();
         pending.sort_by_key(|notice| notice.position);
         pending
+    }
+
+    /// Whether a deploy wakes this session only when it carries work the
+    /// session landed. It has work of its own, landings are reported here,
+    /// so its own would be known, and it didn't ask for every key.
+    fn judges_deploys(&self, id: &SessionId, has_files: impl FnOnce() -> bool) -> bool {
+        let everything = self
+            .subscriptions
+            .get(id)
+            .is_some_and(|keys| keys.contains(EVERYTHING));
+        let reported = || {
+            self.entries
+                .range(LANDINGS.to_owned()..)
+                .take_while(|(key, _)| key.starts_with(LANDINGS))
+                .any(|(_, entry)| !entry.cleared())
+        };
+        !everything && (self.landed.contains_key(id) || (reported() && has_files()))
+    }
+
+    /// Whether the session's own key lists files it changed.
+    fn has_files(&self, id: &SessionId) -> bool {
+        let family = built_in_key(SESSIONS, "");
+        self.entries
+            .range(family.clone()..)
+            .take_while(|(key, _)| key.starts_with(&family))
+            .any(|(_, entry)| {
+                let Value::Custom { value, .. } = &entry.value;
+                value["id"].as_str() == Some(&id.0)
+                    && value["files"].as_array().is_some_and(|f| !f.is_empty())
+            })
+    }
+
+    /// Remember a landing for the sessions whose work it is: those on the
+    /// branch, and those that watch its key by name, as a session that has
+    /// moved on to its next branch does.
+    fn record_landing(&mut self, key: &str, value: &Value, ctx: &Context<'_>) {
+        let Value::Custom {
+            value,
+            commit: Some(commit),
+            ..
+        } = value
+        else {
+            return;
+        };
+        let Some((branch, commit)) = crate::github::landing(key, value, commit) else {
+            return;
+        };
+        for (id, work) in ctx.active {
+            let on = work
+                .branch
+                .as_deref()
+                .is_some_and(|b| crate::github::same_branch(b, &branch));
+            let named = self
+                .subscriptions
+                .get(id)
+                .is_some_and(|keys| keys.contains(key));
+            if !on && !named {
+                continue;
+            }
+            let landed = self.landed.entry(id.clone()).or_default();
+            if !landed.contains(&commit) {
+                landed.push(commit.clone());
+                let extra = landed.len().saturating_sub(LANDED);
+                landed.drain(..extra);
+            }
+        }
     }
 
     /// Reading one key needs neither the clock nor the active worktrees.
@@ -311,6 +420,7 @@ impl Store {
             Operation::End => {
                 self.subscriptions.remove(actor);
                 self.once.remove(actor);
+                self.landed.remove(actor);
                 for entry in self.entries.values_mut() {
                     entry.changed.remove(actor);
                     entry.introduced.remove(actor);
@@ -619,7 +729,7 @@ impl Store {
 
     /// Whether an integration source's scope names `key`.
     fn owned(&self, key: &str) -> bool {
-        self.owners.keys().any(|scope| covers(scope, key))
+        self.owners.keys().any(|scope| watches(scope, key))
     }
 
     /// Make the keys `source`'s grant names hold exactly `current`, and only
@@ -658,12 +768,12 @@ impl Store {
             {
                 self.position = ctx.position;
             }
-            self.rules.retain(|key, _| !covers(scope, key));
+            self.rules.retain(|key, _| !watches(scope, key));
         }
         let mut kept = BTreeSet::new();
         let mut landings = Vec::new();
         for (key, report) in current {
-            if !scopes.iter().any(|scope| covers(scope, &key))
+            if !scopes.iter().any(|scope| watches(scope, &key))
                 || substate_protocol::keys::validate_key(&key).is_err()
             {
                 continue;
@@ -705,7 +815,7 @@ impl Store {
         self.entries
             .iter()
             .filter(|(key, entry)| {
-                covers(scope, key)
+                watches(scope, key)
                     && !kept.contains(*key)
                     && !matches!(&entry.value, Value::Custom { value, .. } if value.is_null())
             })
@@ -853,6 +963,16 @@ impl Store {
     fn publish(&mut self, key: &str, value: Value, source: Source, ctx: &Context<'_>) {
         let own = |id: &SessionId| source.kind == Writer::Session && source.id == id.0;
         let mut changed = BTreeSet::new();
+        self.record_landing(key, &value, ctx);
+        // The client may hold a deploy it judges, so that deploy can't end
+        // a watch kept only until one wakes the session.
+        let deploy = value.deployed().is_some();
+        let judging: BTreeSet<SessionId> = ctx
+            .active
+            .iter()
+            .filter(|(id, work)| deploy && self.judges_deploys(id, || !work.files.is_empty()))
+            .map(|(id, _)| id.clone())
+            .collect();
         // Watchers hear the change, and stop watching the names they
         // watched only until one woke them.
         for id in ctx.active.keys() {
@@ -863,6 +983,9 @@ impl Store {
                 continue;
             }
             changed.insert(id.clone());
+            if judging.contains(id) {
+                continue;
+            }
             if let Some(marked) = self.once.get_mut(id) {
                 marked.retain(|pattern| {
                     let done = watches(pattern, key);

@@ -18,6 +18,10 @@ pub struct Session {
     pub cursor: u64,
     pub unconfirmed: bool,
     pub seen: Option<Duration>,
+    // Each deploy key's commit as last printed, so work already said to be
+    // live is not said again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub live: BTreeMap<String, String>,
     // A socket is evidence only for the process that owns it.
     #[serde(skip)]
     pub waiting: bool,
