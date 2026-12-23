@@ -42,9 +42,14 @@ copy in another folder. A Homebrew or Nix copy is updated by that tool.
 Then run `substate daemon restart`. Paired listeners reconnect to the same
 sessions. A paired listener whose daemon crashes starts it again, once;
 after `substate daemon stop` it exits and prints the command to listen again. Local-only sessions live in memory and must be started again.
-From 0.5.0 `substate wait` is no longer accepted: use `substate watch`.
-The service no longer serves clients before 0.5.0, so a rollback goes no
-further back than 0.5.0.
+`substate wait` is no longer accepted: use `substate watch`.
+
+Version numbers restarted at 0.1.0 on 23 December 2026. A client installed
+before then can have a higher number, such as 0.8.0, and `substate update`
+tells it that it is up to date. Replace it once: run `substate daemon stop`,
+move the `substate` executable aside, run the installer again, then start
+your listeners again. The service no longer serves clients that have
+`substate wait` instead of `substate watch`.
 
 To roll back, stop the daemon and put the printed path back as `substate`.
 
