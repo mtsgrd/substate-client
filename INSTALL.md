@@ -40,7 +40,8 @@ release and prints the path to roll back to, or stages the release as
 copy in another folder. A Homebrew or Nix copy is updated by that tool.
 
 Then run `substate daemon restart`. Paired listeners reconnect to the same
-sessions. Local-only sessions live in memory and must be started again.
+sessions. A paired listener whose daemon crashes starts it again, once;
+after `substate daemon stop` it exits and prints the command to listen again. Local-only sessions live in memory and must be started again.
 From 0.5.0 `substate wait` is no longer accepted: use `substate watch`.
 The service no longer serves clients before 0.5.0, so a rollback goes no
 further back than 0.5.0.

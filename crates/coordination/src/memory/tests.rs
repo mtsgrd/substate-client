@@ -104,7 +104,9 @@ fn a_status_wakes_its_subscriber_and_a_read_takes_no_position() {
     service.report(&a, work("first")).unwrap();
     service.report(&b, separate_lines()).unwrap();
     let keys = vec![KEY.to_string()];
-    service.keys(&b, Operation::Subscribe { keys }).unwrap();
+    service
+        .keys(&b, Operation::Subscribe { keys, once: false })
+        .unwrap();
 
     let records = service.keys(&a, set("ready")).unwrap();
     assert_eq!(records[0].status, "ready");
@@ -172,7 +174,9 @@ fn advice_is_a_key_of_the_sessions_own_that_only_it_is_told() {
     // Another session may watch it: it hears that the key changed, never
     // what was said.
     let keys = vec!["substate/sessions/*/advice".to_string()];
-    service.keys(&a, Operation::Subscribe { keys }).unwrap();
+    service
+        .keys(&a, Operation::Subscribe { keys, once: false })
+        .unwrap();
     service.report(&b, work("again")).unwrap();
     let mine = service.wait(&b, 0).unwrap().unwrap();
     assert_eq!(mine.keys[0].key, advice);
@@ -185,4 +189,58 @@ fn advice_is_a_key_of_the_sessions_own_that_only_it_is_told() {
     // Ending clears it with the rest of the session's keys.
     service.keys(&b, Operation::End).unwrap();
     assert_eq!(read(&mut service, &a)[0].status, "cleared");
+}
+
+#[test]
+fn a_landing_your_ci_reports_tells_whoever_shares_its_lines_and_moves_the_head() {
+    use crate::testing::{lines, working_set};
+    let mut service = Memory::default();
+    let on = |branch: &str, path: &str, (start, end)| WorkingSet {
+        branch: Some(branch.into()),
+        default_branch: Some("main".into()),
+        ..working_set(
+            branch,
+            "base",
+            BTreeMap::from([(path.to_owned(), Some(vec![lines(start, end)]))]),
+        )
+    };
+    service
+        .report(&actor("login"), on("login", "src/auth.rs", (1, 5)))
+        .unwrap();
+    service
+        .report(&actor("expiry"), on("expiry", "src/auth.rs", (3, 8)))
+        .unwrap();
+    let before = service
+        .report(&actor("billing"), on("billing", "src/billing.rs", (1, 5)))
+        .unwrap();
+    let landed = "c".repeat(40);
+    let report = Operation::Set {
+        key: "land/login".into(),
+        value: "landed".into(),
+        commit: Some(landed.clone()),
+        detail: None,
+        link: None,
+        if_version: None,
+    };
+    service.keys(&actor("login"), report).unwrap();
+
+    let batch = service.wait(&actor("expiry"), before).unwrap().unwrap();
+    let notices: Vec<_> = batch.notices().collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let notice = notices[0];
+    assert_eq!(
+        (notice.branch.as_str(), notice.head.as_str()),
+        ("main", landed.as_str())
+    );
+    assert_eq!(
+        (notice.path.as_deref(), notice.lines),
+        (Some("src/auth.rs"), Some(lines(3, 5)))
+    );
+    // Who changed none of its lines hears nothing, but sees where main is.
+    assert_eq!(service.wait(&actor("billing"), before), Ok(None));
+    let head = Operation::State {
+        key: Some("substate/heads/main".into()),
+    };
+    let record = service.keys(&actor("billing"), head).unwrap().remove(0);
+    assert_eq!(record.commit, Some(landed));
 }

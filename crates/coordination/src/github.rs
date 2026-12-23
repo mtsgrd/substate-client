@@ -7,7 +7,8 @@ use checks::Branch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::{Change, Fact, Notice, Operation, Record, Status};
-use substate_protocol::{SessionId, WorkingSet, keys::BUILT_IN};
+use substate_protocol::keys::{self, BuiltIn, HEADS, HEALTH, built_in_key};
+use substate_protocol::{SessionId, WorkingSet};
 
 type Active = BTreeMap<SessionId, WorkingSet>;
 type Deliveries = Vec<(SessionId, Notice)>;
@@ -19,8 +20,6 @@ pub struct State {
     /// Sessions told the default branch is red, to be told when it recovers.
     informed: BTreeSet<SessionId>,
     health_position: u64,
-    #[serde(default)]
-    health_transition: u64,
 }
 
 impl State {
@@ -50,7 +49,6 @@ impl State {
             position,
             default: branch == &self.default_branch,
         };
-        let previous = self.health();
         let mut deliveries = Vec::new();
         let state = self.branches.entry(branch.clone()).or_default();
         match &fact.change {
@@ -97,15 +95,19 @@ impl State {
         }
 
         if target.default {
-            if matches!(fact.change, Change::Push { .. }) || self.health() != previous {
-                self.health_transition = position;
-            }
             self.health_position = position;
         }
         if let Some((_, push)) = self.branches[branch].current() {
             deliveries.extend(target.checks(active, push.status(), &mut self.informed));
         }
         deliveries
+    }
+
+    /// Whether GitHub has told of this repository: then its pushes, not a
+    /// CI of your own, say what landed.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        !self.default_branch.is_empty()
     }
 
     fn reset_health(&mut self) {
@@ -119,10 +121,6 @@ impl State {
             .map_or(Status::Unknown, |(_, push)| push.health())
     }
 
-    fn health_key(&self) -> String {
-        format!("{BUILT_IN}/{HEALTH}/{}", branch_words(&self.default_branch))
-    }
-
     pub fn operate(&self, operation: Operation) -> Vec<Record> {
         let Operation::State { key } = operation;
         self.records(key.as_deref())
@@ -130,24 +128,6 @@ impl State {
 
     pub fn retire(&mut self, session: &SessionId) {
         self.informed.remove(session);
-    }
-
-    /// Taking ownership or repeating a failed check does not start a new incident.
-    pub fn health_transition(&self) -> u64 {
-        self.health_transition
-            .max(self.default_head().map_or(0, |(b, _)| b.position))
-    }
-
-    /// Branch names, including any slashes, form one logical selector segment.
-    pub fn heads(&self) -> impl Iterator<Item = (&str, &str, u64, bool)> {
-        self.branches.iter().filter_map(|(name, branch)| {
-            Some((
-                name.as_str(),
-                branch.head.as_deref()?,
-                branch.position,
-                name == &self.default_branch,
-            ))
-        })
     }
 
     fn default_head(&self) -> Option<(&Branch, &str)> {
@@ -170,7 +150,7 @@ impl State {
 
     /// What the built-in check keys hold: each check on the default branch's
     /// head as a word, for that commit. Empty once access is revoked.
-    pub fn check_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
+    pub fn check_keys(&self) -> BTreeMap<String, BuiltIn> {
         let Some((_, head)) = self.default_head() else {
             return BTreeMap::new();
         };
@@ -182,7 +162,7 @@ impl State {
                     Status::Pending => "pending",
                     Status::Unknown => "unknown",
                 };
-                let built_in = substate_protocol::keys::BuiltIn {
+                let built_in = BuiltIn {
                     value: word.into(),
                     commit: Some(head.into()),
                     about: None,
@@ -192,49 +172,54 @@ impl State {
             .collect()
     }
 
-    /// Each branch's head commit, as built-in keys. A name too long for a
-    /// key, or one that folds onto an earlier branch's, is left out.
-    pub fn head_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
-        let mut keys = BTreeMap::new();
-        for (name, sha, ..) in self.heads() {
-            let word = branch_words(name);
-            if word.len() <= 160 {
-                keys.entry(word)
-                    .or_insert_with(|| substate_protocol::keys::BuiltIn {
-                        value: sha.into(),
-                        commit: Some(sha.into()),
-                        about: None,
-                    });
-            }
-        }
-        keys
+    /// Each branch's head commit, as built-in keys.
+    pub fn head_keys(&self) -> BTreeMap<String, BuiltIn> {
+        self.branch_keys(|_, branch| {
+            let sha = branch.head.as_deref()?;
+            Some(BuiltIn {
+                value: sha.into(),
+                commit: Some(sha.into()),
+                about: None,
+            })
+        })
     }
 
-    /// Each branch's health, as built-in keys: red, green, pending or
-    /// unknown, for its current head. Named as its head key is.
-    pub fn health_keys(&self) -> BTreeMap<String, substate_protocol::keys::BuiltIn> {
+    /// Each branch's health, as built-in keys: red, green or unknown, for
+    /// its current head.
+    pub fn health_keys(&self) -> BTreeMap<String, BuiltIn> {
+        self.branch_keys(|name, branch| {
+            let (head, push) = branch.current()?;
+            let health = match push.health() {
+                Status::Red => "red",
+                Status::Green => "green",
+                _ => "unknown",
+            };
+            // A result wakes the one session sitting on that head; a
+            // push, still pending, wakes no one.
+            let result = matches!(health, "red" | "green");
+            Some(BuiltIn {
+                value: health.into(),
+                commit: Some(head.into()),
+                about: result.then(|| (name.to_owned(), head.to_owned())),
+            })
+        })
+    }
+
+    /// A key for each branch `key` gives one, named by the branch's words. A
+    /// name too long for a key, or one that folds onto an earlier branch's,
+    /// is left out.
+    fn branch_keys(
+        &self,
+        key: impl Fn(&str, &Branch) -> Option<BuiltIn>,
+    ) -> BTreeMap<String, BuiltIn> {
         let mut keys = BTreeMap::new();
         for (name, branch) in &self.branches {
-            let Some((head, push)) = branch.current() else {
-                continue;
-            };
             let word = branch_words(name);
-            let health = match push.health() {
-                Status::Red | Status::Failed => "red",
-                Status::Green | Status::Passed => "green",
-                Status::Pending => "pending",
-                Status::Unknown => "unknown",
-            };
-            if word.len() <= 160 {
-                // A result wakes the one session sitting on that head; a
-                // push, still pending, wakes no one.
-                let result = matches!(health, "red" | "green");
-                keys.entry(word)
-                    .or_insert_with(|| substate_protocol::keys::BuiltIn {
-                        value: health.into(),
-                        commit: Some(head.into()),
-                        about: result.then(|| (name.clone(), head.to_owned())),
-                    });
+            if word.len() <= 160
+                && !keys.contains_key(&word)
+                && let Some(value) = key(name, branch)
+            {
+                keys.insert(word, value);
             }
         }
         keys
@@ -253,7 +238,7 @@ impl State {
                 position: branch.position,
             },
             Record {
-                key: self.health_key(),
+                key: branch_key(HEALTH, &self.default_branch),
                 head: head.into(),
                 status: self.health(),
                 position: self.health_position,
@@ -336,17 +321,89 @@ fn push_record(head: &str, position: u64, status: Status) -> Record {
 #[cfg(test)]
 mod tests;
 
-/// The family of built-in keys for the default branch's checks.
-pub const CHECKS: &str = "checks";
-/// The family of built-in keys for each branch's head commit.
-pub const HEADS: &str = "heads";
-/// The family of built-in keys for the default branch's health.
-pub use substate_protocol::keys::HEALTH;
+/// A landing a CI of your own reports, by a session or as a source:
+/// `land/BRANCH` set to `landed` with the commit that landed. The branch
+/// and that commit.
+#[must_use]
+pub fn reported_landing(op: &keys::Operation) -> Option<(String, String)> {
+    let keys::Operation::Set {
+        key,
+        value,
+        commit: Some(commit),
+        ..
+    } = op
+    else {
+        return None;
+    };
+    landing(key, value, commit)
+}
+
+/// The one landing rule, for a key, its value and its commit.
+#[must_use]
+pub fn landing(key: &str, value: &keys::Json, commit: &str) -> Option<(String, String)> {
+    let branch = key
+        .strip_prefix("land/")
+        .filter(|branch| !branch.is_empty())?;
+    (value.as_str() == Some("landed")).then(|| (branch.to_owned(), commit.to_owned()))
+}
+
+/// What a reported landing tells, as a push to the default branch does:
+/// each session whose lines the landed branch changed hears where, and the
+/// default branch's head key moves to the commit that landed. The default
+/// branch is the one the landed branch's session compares against. Lines
+/// compare as in advice, from the sessions' latest reports alone, so the
+/// service and a local daemon need nothing else.
+#[must_use]
+pub fn reported(
+    active: &Active,
+    (branch, commit): (&str, &str),
+    position: u64,
+) -> (Deliveries, BTreeMap<String, BuiltIn>) {
+    let on = |work: &&WorkingSet| work.branch.as_deref() == Some(branch);
+    let default = active
+        .values()
+        .filter(on)
+        .chain(active.values())
+        .find_map(|work| work.default_branch.as_deref());
+    let Some(default) = default else {
+        return (Vec::new(), BTreeMap::new());
+    };
+    let mut coordinator = crate::Coordinator::default();
+    for (at, (session, work)) in (1..).zip(active) {
+        coordinator.apply(session, at, work.clone());
+    }
+    let notices = coordinator
+        .landed(branch)
+        .into_iter()
+        .map(|(session, path, lines)| {
+            let notice = Notice {
+                position,
+                kind: substate_protocol::github::Kind::Landed,
+                head: commit.into(),
+                branch: default.into(),
+                path: Some(path),
+                lines: Some(lines),
+            };
+            (session, notice)
+        })
+        .collect();
+    let head = BuiltIn {
+        value: commit.into(),
+        commit: Some(commit.into()),
+        about: None,
+    };
+    (notices, BTreeMap::from([(branch_words(default), head)]))
+}
 
 /// The built-in key holding a branch's head commit, as clients read it.
 #[must_use]
 pub fn head_key(branch: &str) -> String {
-    format!("{BUILT_IN}/{HEADS}/{}", branch_words(branch))
+    branch_key(HEADS, branch)
+}
+
+/// A branch's built-in key in a family: its words under the family.
+fn branch_key(family: &str, branch: &str) -> String {
+    built_in_key(family, &branch_words(branch))
 }
 
 /// A branch name as key words: each part between slashes as a check's name

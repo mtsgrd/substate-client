@@ -4,8 +4,6 @@ use std::collections::BTreeMap;
 use substate_protocol::keys::{BuiltIn, Json};
 use substate_protocol::{SessionId, WorkingSet};
 
-/// The family under the built-in root.
-pub const FAMILY: &str = "sessions";
 /// A value stays far below the 16 KiB limit however large a change is.
 const MAX_FILES: usize = 100;
 const MAX_OVERLAPS: usize = 50;

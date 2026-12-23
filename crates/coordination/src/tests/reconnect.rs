@@ -14,7 +14,7 @@ fn pending(events: Vec<(SessionId, Signal)>, name: &str) -> Vec<(u64, Advice, Op
 }
 
 #[test]
-fn reconnect_after_an_unrelated_warning_preserves_order_and_partial_clearance() {
+fn reconnect_after_a_third_orders_the_whole_file_preserves_partial_clearance() {
     for unknown in [true, false] {
         let mut c = Coordinator::default();
         let initial = |report| snapshot(report, &["file"]);
@@ -27,47 +27,38 @@ fn reconnect_after_an_unrelated_warning_preserves_order_and_partial_clearance() 
             third.base = "other".into();
         }
         let warning = c.apply(&id("third"), 3, third.clone());
-        assert_eq!(pending(warning.clone(), "third"), [(3, Possible, None)]);
+        assert_eq!(pending(warning.clone(), "third"), [(3, Yield, None)]);
         events.extend(warning);
         assert_eq!(
             pending(events.clone(), "first"),
-            [(3, Possible, None), (3, Continue, Some(lines(1, 5)))]
+            [(3, Continue, None), (3, Continue, Some(lines(1, 5)))]
         );
         third.report = ReportId("4".into());
         assert!(c.apply(&id("third"), 4, third).is_empty());
         let mut shrink = initial("5");
         shrink.files.insert("file".into(), Some(vec![lines(2, 4)]));
         events.extend(c.apply(&id("first"), 5, shrink));
-        assert_eq!(
-            pending(events, "waiter"),
-            [
-                (3, Yield, Some(lines(2, 4))),
-                (5, Resume, Some(lines(1, 1))),
-                (5, Resume, Some(lines(5, 5))),
-            ]
-        );
+        // First still changes the file: the waiter keeps its place.
+        assert_eq!(pending(events, "waiter"), [(3, Yield, Some(lines(1, 5)))]);
     }
 }
 
 #[test]
-fn a_base_switch_replaces_stale_order_only_where_peers_still_overlap() {
+fn a_base_switch_puts_the_switcher_behind_those_pushed_before_its_lines() {
     let mut s = Scenario::default();
     s.edit("a", &[(1, 6)]);
     s.edit("b", &[(1, 10)]);
     s.edit("c", &[(4, 10)]);
-    // On 1–3 the old claim is now uncertain. On 4–6 B takes over, which
-    // wakes it, and on 7–10 B was already first. Both parts must survive
-    // replay.
+    // On the other base A's lines are new: B, pushed before them, goes
+    // first on the whole file and goes on across all its lines, and C
+    // still waits for B on 4–10. Both parts must survive replay.
     s.base = "other";
     assert_eq!(
         s.edit("a", &[(1, 6)]),
         [
-            (id("a"), Possible, None),
-            (id("b"), Possible, None),
-            on("b", Resume, 4, 6),
-            on("b", Continue, 7, 10),
-            (id("c"), Possible, None),
+            (id("a"), Yield, None),
             on("c", Yield, 4, 10),
+            on("b", Resume, 1, 10),
         ]
     );
     assert!(s.expire("a").is_empty());
@@ -79,22 +70,23 @@ fn shared_origins_limit_the_refresh_to_recipients_of_a_new_warning() {
     let mut s = Scenario::default();
     s.committed("a", X, Some(lines(1, 5)));
     s.edit("b", &[(2, 4)]);
-    // The third session shares A's commit. Only B sees a new warning
-    // alongside the order on 2–4. A must stay asleep.
+    // The third session shares A's commit, and its lines are unknown. B,
+    // pushed before it, goes first on the whole file: C waits, and B is
+    // told its order on 2–4 again. A must stay asleep.
     s.coordinator.take_tally();
     assert_eq!(
         s.committed("c", X, None),
-        [
-            (id("b"), Possible, None),
-            on("b", Yield, 2, 4),
-            (id("c"), Possible, None),
-        ]
+        [on("b", Yield, 2, 4), (id("c"), Yield, None)]
     );
     assert_eq!(s.coordinator.take_tally().decisions, 2);
     // Losing the common origin opens a new encounter with A alone.
     assert_eq!(
         s.snapshot("c", None),
-        [(id("a"), Possible, None), on("a", Continue, 2, 4)]
+        [
+            (id("a"), Continue, None),
+            on("a", Continue, 2, 4),
+            (id("c"), Yield, None)
+        ]
     );
     assert!(s.expire("c").is_empty());
     assert_eq!(s.expire("a"), [on("b", Resume, 2, 4)]);
@@ -165,24 +157,24 @@ fn a_new_waiter_only_alerts_the_leader_on_newly_contested_lines() {
 }
 
 #[test]
-fn uncertainty_wakes_each_recipient_once_until_the_last_peer_leaves() {
+fn unknown_lines_wake_each_newcomer_once_until_the_last_peer_leaves() {
     let mut s = Scenario::default();
     s.snapshot("a", None);
-    assert_eq!(s.snapshot("b", None), pair(Possible));
+    assert_eq!(s.snapshot("b", None), file_order());
     for _ in 0..3 {
         s.coordinator.take_tally();
-        assert_eq!(s.snapshot("c", None), [(id("c"), Possible, None)]);
+        assert_eq!(s.snapshot("c", None), [(id("c"), Yield, None)]);
         assert_eq!(s.coordinator.take_tally().decisions, 1);
         assert!(s.expire("c").is_empty());
     }
-    assert_eq!(s.current("a"), [(id("a"), Possible, None)]);
+    assert_eq!(s.current("a"), [(id("a"), Continue, None)]);
     assert!(s.expire("b").is_empty());
     assert!(s.current("a").is_empty());
-    assert_eq!(s.snapshot("b", None), pair(Possible));
+    assert_eq!(s.snapshot("b", None), file_order());
 }
 
 #[test]
-fn losing_confirmed_order_still_invalidates_it_under_an_existing_warning() {
+fn switching_base_hands_the_whole_file_to_the_next_one_pushed() {
     let mut c = Coordinator::default();
     let mut events = Vec::new();
     for (position, name) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "a")] {
@@ -197,9 +189,9 @@ fn losing_confirmed_order_still_invalidates_it_under_an_existing_warning() {
         }
         events.extend(next);
     }
-    for name in ["a", "b"] {
-        assert_eq!(pending(events.clone(), name), [(5, Possible, None)]);
-    }
+    // a's lines are new on its base: b goes on, and the rest wait for it.
+    assert_eq!(pending(events.clone(), "a"), [(5, Yield, None)]);
+    assert_eq!(pending(events, "b"), [(5, Resume, Some(lines(1, 5)))]);
 }
 
 #[test]
@@ -238,6 +230,18 @@ fn apply(
     projection.apply(actor, *position, work.clone())
 }
 
+/// Freed on the path, a session is told to go on across all its lines.
+fn resumed(position: u64, name: &str, span: Lines) -> (SessionId, Signal) {
+    let (to, signal) = expected(position, name, Resume);
+    (
+        to,
+        Signal {
+            lines: Some(span),
+            ..signal
+        },
+    )
+}
+
 fn expected(position: u64, name: &str, advice: Advice) -> (SessionId, Signal) {
     (
         id(name),
@@ -251,6 +255,10 @@ fn expected(position: u64, name: &str, advice: Advice) -> (SessionId, Signal) {
             branch: None,
             repeat: false,
             rebase: false,
+            // Every branch here is pushed, so a yield says so.
+            pushed: advice == Advice::Yield,
+            waiting: false,
+            build_on: None,
         },
     )
 }
@@ -282,8 +290,10 @@ fn shadow_replay_matches_live_line_thirty_deliveries_at_every_checkpoint() {
             [
                 vec![],
                 vec![expected(82, "alice", alice), expected(82, "bob", bob)],
-                vec![expected(83, second, Resume)],
-                vec![expected(84, "alice", bob), expected(84, "bob", alice)],
+                // Off the lines but in the file, the first keeps the second
+                // waiting; back with newer lines, it lets the second go on.
+                vec![],
+                vec![expected(84, first, Yield), resumed(84, second, second_span)],
                 vec![expected(85, first, Resume)],
             ]
         );

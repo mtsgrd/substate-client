@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::Status;
+use substate_protocol::is_null_object_id;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Branch {
@@ -46,12 +47,11 @@ impl Branch {
     }
 
     pub fn advance(&mut self, before: &str, head: &str, position: u64) -> bool {
-        let zero = |sha: &str| sha.len() == 40 && sha.bytes().all(|b| b == b'0');
         // A deletion still has a predecessor. Only an explicit creation can
         // follow it. The first observed push can start anywhere in history.
         let follows = match &self.head {
             Some(current) => current == before,
-            None => self.position == 0 || zero(before),
+            None => self.position == 0 || is_null_object_id(before),
         };
         // Ingress accepts a push only while GitHub still reports its head as
         // the branch tip, so a missed or ignored delivery breaks the chain
@@ -68,12 +68,12 @@ impl Branch {
             }
             self.superseded.insert(previous);
         }
-        if !zero(before) {
+        if !is_null_object_id(before) {
             self.superseded.insert(before.into());
         }
         self.superseded.remove(head);
         self.position = position;
-        if zero(head) {
+        if is_null_object_id(head) {
             self.head = None;
             return true;
         }

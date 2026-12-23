@@ -7,7 +7,7 @@ pub const TOO_MANY: &str = "too many checks for one revision";
 
 /// A full object ID that names a commit: Git's all-zero ID names none.
 pub fn validate_commit(commit: &str) -> Result<(), &'static str> {
-    if crate::is_object_id(commit) && commit.bytes().any(|b| b != b'0') {
+    if crate::is_object_id(commit) && !crate::is_null_object_id(commit) {
         Ok(())
     } else {
         Err("expected a full lowercase commit ID")
@@ -98,6 +98,16 @@ mod tests {
         assert!(validate_commit(&"f".repeat(64)).is_ok());
         assert!(Snapshot::new(&commit, 1, vec![check(Status::Passed); LIMIT]).is_ok());
         assert!(Snapshot::new(&commit, 1, vec![check(Status::Passed); LIMIT + 1]).is_err());
+    }
+
+    #[test]
+    fn only_a_full_id_of_zeros_is_null() {
+        assert!(crate::is_null_object_id(&"0".repeat(40)));
+        assert!(crate::is_null_object_id(&"0".repeat(64)));
+        let one = format!("{}1", "0".repeat(39));
+        for id in ["", "0", &"0".repeat(39), &"0".repeat(63), &one] {
+            assert!(!crate::is_null_object_id(id), "{id}");
+        }
     }
 
     #[test]

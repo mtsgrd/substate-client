@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use substate_client::behavior::{Link, Tracker};
-use substate_observation::{HunkFingerprint, LiveObserver, new_report_id};
+use substate_observation::{HunkFingerprint, LiveObserver, Worktree, new_report_id, random_id};
 use substate_protocol::{
     Advice, Audience, MachineId, PersonId, Registration, ReportId, Scope, Service, SessionId,
     WorkingSet, diagnostics::Event, keys,
@@ -16,9 +16,33 @@ use substate_protocol::{
 const RETRY: Duration = Duration::from_secs(3);
 
 pub(super) fn unique_id() -> Result<String, &'static str> {
-    let mut bytes = [0; 16];
-    getrandom04::fill(&mut bytes).map_err(|_| "cannot generate local identity")?;
-    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
+    random_id().ok_or("cannot generate local identity")
+}
+
+/// What the service answered to a registration's own call.
+pub enum Answer {
+    Reported {
+        report: ReportId,
+        rescan: bool,
+        position: Result<u64, &'static str>,
+    },
+    Ended(Result<(), &'static str>),
+    Probed(Result<(), &'static str>),
+}
+
+/// How a registration calls the service. A call made on another thread
+/// gives None here, and its answer comes later to `Live::answer`.
+pub trait Ask {
+    /// Whether the registration has a call out. Its next one waits for
+    /// it, which keeps its calls in order.
+    fn busy(&self, actor: &Registration) -> bool;
+
+    fn ask<T>(
+        &mut self,
+        actor: &Registration,
+        call: impl FnOnce(&mut dyn Service, &Registration) -> T + Send + 'static,
+        answer: impl FnOnce(T) -> Answer + Clone + Send + 'static,
+    ) -> Option<Answer>;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,6 +68,9 @@ struct Activity {
     starting: bool,
     recovering: bool,
     published: Option<ReportId>,
+    // The report out. One sent before the session went away or the stream
+    // asked for fresh reports is out of date when it answers.
+    reporting: Option<ReportId>,
     retry: Duration,
     disconnected: bool,
     watching: bool,
@@ -120,23 +147,68 @@ impl Binding {
 
     fn publish(
         &mut self,
-        service: &mut impl Service,
+        calls: &mut impl Ask,
         report: WorkingSet,
         rescan: bool,
+    ) -> Option<Answer> {
+        let submitted = report.report.clone();
+        self.run.reporting = Some(submitted.clone());
+        calls.ask(
+            &self.actor,
+            move |service, actor| service.report(actor, report),
+            move |position| Answer::Reported {
+                report: submitted,
+                rescan,
+                position,
+            },
+        )
+    }
+
+    /// Act on what the service answered. True once the registration has
+    /// ended.
+    fn answered(
+        &mut self,
+        answer: Answer,
+        tree: Option<&Tree>,
         trace: &mut Trace,
         id: &SessionId,
         now: Duration,
-    ) -> Result<(), &'static str> {
-        let submitted = report.report.clone();
-        let pos = service.report(&self.actor, report)?;
-        self.run.published = Some(submitted);
-        if std::mem::take(&mut self.run.recovering) || rescan {
-            trace.event(Event::Rescan, now, Some(id), pos);
-            trace.event(Event::Recovered, now, Some(id), pos);
-        } else {
-            trace.event(Event::Changed, now, Some(id), pos);
+    ) -> bool {
+        let reconnect = self.offline();
+        let ok = match answer {
+            Answer::Ended(Ok(())) => return true,
+            Answer::Ended(Err(_)) => false,
+            Answer::Reported {
+                report,
+                rescan,
+                position,
+            } => {
+                if self.run.reporting.take_if(|out| *out == report).is_none() {
+                    return false;
+                }
+                if let Ok(pos) = position {
+                    self.run.published = Some(report);
+                    if std::mem::take(&mut self.run.recovering) || rescan {
+                        trace.event(Event::Rescan, now, Some(id), pos);
+                        trace.event(Event::Recovered, now, Some(id), pos);
+                    } else {
+                        trace.event(Event::Changed, now, Some(id), pos);
+                    }
+                }
+                position.is_ok()
+            }
+            // A probe of a session that has since gone away is out of date.
+            Answer::Probed(_) if !self.run.watching => return false,
+            Answer::Probed(result) => result.is_ok(),
+        };
+        self.connection(ok, now, trace, id);
+        if reconnect
+            && ok
+            && let Some(tree) = tree
+        {
+            let _ = tree.observer.request_rescan();
         }
-        Ok(())
+        false
     }
 
     // No registration, activity evidence, renewals or private wake data.
@@ -176,19 +248,21 @@ impl Binding {
     fn finish(
         &mut self,
         id: &SessionId,
-        service: &mut impl Service,
+        calls: &mut impl Ask,
         trace: &mut Trace,
         now: Duration,
     ) -> bool {
-        if now >= self.run.retry {
-            // End atomically retires the working set and the watches.
-            // Any subsequent report would reactivate this actor.
-            match service.keys(&self.actor, keys::Operation::End) {
-                Ok(_) => return true,
-                Err(_) => self.connection(false, now, trace, id),
-            }
+        if now < self.run.retry || calls.busy(&self.actor) {
+            return false;
         }
-        false
+        // End atomically retires the working set and the watches.
+        // Any subsequent report would reactivate this actor.
+        let end = calls.ask(
+            &self.actor,
+            |service, actor| service.keys(actor, keys::Operation::End).map(drop),
+            Answer::Ended,
+        );
+        end.is_some_and(|answer| self.answered(answer, None, trace, id, now))
     }
 
     pub fn connection(&mut self, ok: bool, now: Duration, trace: &mut Trace, id: &SessionId) {
@@ -264,6 +338,22 @@ pub struct Live {
 }
 
 impl Live {
+    /// Every worktree as it last reported itself, and those that just did.
+    pub fn worktrees(&self) -> (Vec<Worktree>, BTreeSet<PathBuf>) {
+        let reported = self
+            .trees
+            .iter()
+            .filter_map(|(root, tree)| Some((root, tree, tree.last.as_ref()?)));
+        let changed = reported.clone().filter(|(_, tree, _)| tree.changed);
+        let changed = changed.map(|(root, ..)| root.clone()).collect();
+        let worktrees = reported.map(|(root, _, work)| Worktree {
+            root: root.clone(),
+            base: work.base.clone(),
+            branch: work.branch.clone(),
+        });
+        (worktrees.collect(), changed)
+    }
+
     /// The branch the worktree at `root` last reported.
     pub fn branch(&self, root: &std::path::Path) -> Option<&str> {
         self.trees.get(root)?.last.as_ref()?.branch.as_deref()
@@ -382,6 +472,7 @@ impl Live {
                 && !b.ending()
             {
                 b.run.published = None;
+                b.run.reporting = None;
             }
         }
         for tree in self.trees.values_mut() {
@@ -435,8 +526,9 @@ impl Live {
         state.check_repository(&repository)?;
         if let Some(binding) = state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
             // One listener can wait for sessions in several worktrees of the
-            // repository. Anything else acts from the session's own worktree.
-            if binding.root != root && !action.waits() {
+            // repository, and an agent can speak for any of its sessions.
+            // Anything else acts from the session's own worktree.
+            if binding.root != root && !action.anywhere() {
                 return Err("session is registered in another worktree");
             }
             if action == &Action::End {
@@ -528,17 +620,17 @@ impl Live {
         events
     }
 
-    fn close_sessions(
+    fn close(
         &mut self,
         state: &mut State,
         closed: &[SessionId],
         trace: &mut Trace,
         now: Duration,
     ) -> bool {
-        if closed.is_empty() && self.rejected.is_empty() {
+        if closed.is_empty() {
             return false;
         }
-        for id in closed.iter().chain(self.rejected.keys()) {
+        for id in closed {
             trace.event(Event::WatchStop, now, Some(id), 0);
             trace.event(Event::End, now, Some(id), 0);
             state.end(id, now);
@@ -550,12 +642,35 @@ impl Live {
         true
     }
 
+    /// Act on what the service answered later to a registration's own
+    /// call. True when it ended a session.
+    pub fn answer(
+        &mut self,
+        state: &mut State,
+        registration: &SessionId,
+        answer: Answer,
+        trace: &mut Trace,
+        now: Duration,
+    ) -> bool {
+        let Some((id, b)) = state.sessions.iter_mut().find_map(|(id, session)| {
+            let b = session.binding.as_mut()?;
+            (&b.actor.session == registration).then_some((id, b))
+        }) else {
+            return false;
+        };
+        if !b.answered(answer, self.trees.get(&b.root), trace, id, now) {
+            return false;
+        }
+        let id = id.clone();
+        self.close(state, &[id], trace, now)
+    }
+
     /// Observe only active registrations. Neither server polling nor one
     /// session's wait is evidence for any other session.
     pub fn tick(
         &mut self,
         state: &mut State,
-        service: &mut impl Service,
+        calls: &mut impl Ask,
         trace: &mut Trace,
         now: Duration,
     ) -> bool {
@@ -566,7 +681,7 @@ impl Live {
             let active = session.active(now);
             let b = session.binding.as_mut().expect("live registration");
             if b.ending() {
-                if b.finish(id, service, trace, now) {
+                if b.finish(id, calls, trace, now) {
                     closed.push(id.clone());
                 }
                 continue;
@@ -629,27 +744,31 @@ impl Live {
                     trace.linked(event, now, Some(id), link);
                 }
             }
-            if now < b.run.retry {
+            if now < b.run.retry || calls.busy(&b.actor) {
                 continue;
             }
-            let reconnect = b.offline();
-            let result =
+            let answer =
                 if let Some(report) = b.pending_report(work, tree.default_name.as_deref(), id) {
                     let rescan = tree.observer.last_was_recovery();
-                    b.publish(service, report, rescan, trace, id, now)
-                } else if reconnect {
+                    b.publish(calls, report, rescan)
+                } else if b.offline() {
                     // Probe only after a failed exchange. A healthy connection
                     // never needs a timer to check for work.
-                    service.wait(&b.actor, session.cursor).map(|_| ())
+                    let after = session.cursor;
+                    calls.ask(
+                        &b.actor,
+                        move |service, actor| service.wait(actor, after).map(drop),
+                        Answer::Probed,
+                    )
                 } else {
                     continue;
                 };
-            b.connection(result.is_ok(), now, trace, id);
-            if reconnect && result.is_ok() {
-                let _ = tree.observer.request_rescan();
+            if let Some(answer) = answer {
+                b.answered(answer, Some(tree), trace, id, now);
             }
         }
-        self.close_sessions(state, &closed, trace, now) || dirty
+        closed.extend(self.rejected.keys().cloned());
+        self.close(state, &closed, trace, now) || dirty
     }
 }
 

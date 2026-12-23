@@ -1,6 +1,6 @@
 //! A challenge is never a credential. Only the approved grant is persisted,
 //! together with its TLS destination and the local Git common-directory ID.
-use super::{Endpoint, Machine, PAIRED, validate_token};
+use super::{DAEMON_LOCK, Endpoint, Machine, PAIRED, PAIRING, STARTUP_LOCK, validate_token};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -29,8 +29,8 @@ fn fresh(home: &Path) -> Result<(), &'static str> {
             continue;
         }
         // The counting values outlive a failed or repeated login: neither is a credential.
-        if name != "daemon.lock"
-            && name != "startup.lock"
+        if name != DAEMON_LOCK
+            && name != STARTUP_LOCK
             && name != super::analytics::INSTALL
             && name != super::analytics::KEPT_ACCOUNT
             && name != super::TRACKING
@@ -46,7 +46,7 @@ fn install(home: &Path, machine: &Machine) -> Result<(), &'static str> {
     fresh(home)?;
     // Publish a complete file without replacing an existing grant, even if
     // a second writer appears between the freshness check and publication.
-    let tmp = home.join("paired.tmp");
+    let tmp = home.join(PAIRING);
     let mut file = OpenOptions::new()
         .mode(0o600)
         .write(true)

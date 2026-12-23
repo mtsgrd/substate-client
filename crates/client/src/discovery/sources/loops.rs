@@ -56,10 +56,10 @@ fn parse(body: &str) -> Option<Vec<(usize, String)>> {
                 return None;
             }
             let key = format!("{prefix}/{value}");
-            if super::validate_key(&key).is_err()
-                || commands::inspect(&format!("substate set {key} {status}"))
-                    .keys
-                    .is_empty()
+            // A publisher as `substate set` takes it, which checks the key.
+            if commands::inspect(&format!("substate set {key} {status}"))
+                .keys
+                .is_empty()
             {
                 return None;
             }

@@ -1,10 +1,14 @@
-//! Recognize the committed Zirc app table and deploy publisher together.
-//! This describes possible reports only. No shell is evaluated.
+//! Recognize ops scripts written as this monorepo's are: the committed app
+//! table in ops/lib.sh with its deploy publisher in ops/say.sh, and the outage
+//! helpers in ops/land.sh. This describes possible reports only. No shell is
+//! evaluated.
 use super::validate_key;
 use std::collections::BTreeSet;
 
 const SEND: &str = r#"ZIRC_STATE=passed ZIRC_DEPLOYED=$(printf '%s\n' $1 | paste -sd ' ' -) ops/say.sh "$(agents)" deploy "#;
 const LOOP: &str = "for app in ${ZIRC_DEPLOYED:-${ZIRC_DEPLOY_FAILED:-}}; do";
+/// ops/say.sh's write, as Substate's `ci` source, of what `status` was given.
+const WRITE: &str = r#""$base/v1/state/write" "#;
 
 fn wired(lib: &str, say: &str) -> bool {
     if !lib.lines().any(|line| line.trim_start().starts_with(SEND)) {
@@ -12,7 +16,7 @@ fn wired(lib: &str, say: &str) -> bool {
     }
     let mut lines = say.lines().map(str::trim);
     lines.any(|line| line == "status() {")
-        && lines.any(|line| line.starts_with(r#"--data "$body" "${SUBSTATE_WEBHOOK_URL"#))
+        && lines.any(|line| line.starts_with(WRITE))
         && lines.any(|line| line == "deploy)")
         && lines.any(|line| line == LOOP)
         && lines
@@ -87,7 +91,7 @@ pub(super) fn deployments(lib: &str, say: &str) -> Vec<(usize, String)> {
 // status key. Never interpret the diagnostic text or expand the environment.
 pub(super) fn outages(land: &str, say: &str) -> Vec<(usize, String)> {
     let mut publisher = say.lines().map(str::trim);
-    if !publisher.any(|line| line.starts_with(r#"--data "$body" "${SUBSTATE_WEBHOOK_URL"#))
+    if !publisher.any(|line| line.starts_with(WRITE))
         || !publisher.any(|line| line == r#"if [ "${1:-}" = state ]; then"#)
         || !publisher.any(|line| line.starts_with(r#"status "$2" "$3" "#))
     {
@@ -134,7 +138,7 @@ mod tests {
     const ROW: &str =
         "api-v2 ops system api app image deploy/ops/kustomization.yaml ops server land";
     const SAY: &str = r#"status() {
-    --data "$body" "${SUBSTATE_WEBHOOK_URL}"
+    "$base/v1/state/write" >/dev/null && return 0
 }
 deploy)
     for app in ${ZIRC_DEPLOYED:-${ZIRC_DEPLOY_FAILED:-}}; do
@@ -146,7 +150,7 @@ deploy)
         let lib = format!("APPS=\"\n{ROW}\n\"\n{SEND}message");
         assert_eq!(deployments(&lib, SAY), [(2, "deploy/api-v2".into())]);
         assert!(deployments(&lib.replace(SEND, ""), SAY).is_empty());
-        for token in ["--data", LOOP, "deploy/$app", "done"] {
+        for token in ["/v1/state/write", LOOP, "deploy/$app", "done"] {
             assert!(deployments(&lib, &SAY.replace(token, "changed")).is_empty());
         }
     }

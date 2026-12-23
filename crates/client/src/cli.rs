@@ -15,7 +15,9 @@ const GROUPS: [(&str, &[&str]); 4] = [
     ("Set up", &["track", "ignore", "login", "start", "end"]),
     (
         "Shared state",
-        &["set", "read", "keys", "watch", "rule", "mcp"],
+        &[
+            "set", "read", "keys", "watch", "unwatch", "tell", "rule", "mcp",
+        ],
     ),
     ("Take turns", &["run"]),
     ("This machine", &["update", "skills", "daemon"]),
@@ -196,11 +198,13 @@ enum Command {
     /// Wait for a change to keys, or a wake, then exit
     #[command(
         long_about = "Wait for a change to any key this session watches, or a wake, and exit\n\
-            after one. Each key named is added and stays watched until the session ends.\n\
+            after one. Each key named is added and stays watched until the session ends\n\
+            or unwatches it, or with --once until a change to it wakes the session.\n\
             In a name, * stands for one part and a last ** for one part or more:\n\
             checks/** covers every key under checks/. The first watch of a key says\n\
             what it holds; a change made between watches is told by the next. Run it\n\
-            again to keep watching: it prints the command to rearm.\n\
+            again to keep watching: it prints the command to rearm. A watch that loses\n\
+            the daemon starts it again and goes on, except after substate daemon stop.\n\
             \n\
             In Codex Desktop it queues one reminder in the thread after a turn instead."
     )]
@@ -208,6 +212,9 @@ enum Command {
         /// Keys to watch. Naming keys needs --session.
         #[arg(value_name = "KEY")]
         keys: Vec<String>,
+        /// Watch the keys named only until a change to one wakes the session.
+        #[arg(long, requires = "keys", conflicts_with_all = ["now", "follow", "role"])]
+        once: bool,
         /// Print waiting wakes and exit at once, silently if none.
         #[arg(long, conflicts_with_all = ["keys", "role"])]
         now: bool,
@@ -234,6 +241,36 @@ enum Command {
         /// Print each changed key as a JSON line, and anything else as a wake.
         #[arg(long)]
         json: bool,
+    },
+    /// Stop watching keys
+    #[command(
+        long_about = "Stop watching keys this session named to substate watch. Give each name\n\
+            as it was watched: unwatching build/** leaves build/web watched if that was\n\
+            named too. A name the session didn't watch is said, and changes nothing."
+    )]
+    Unwatch {
+        /// The names to stop watching.
+        #[arg(value_name = "KEY", required = true)]
+        keys: Vec<String>,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Tell another session one short line
+    #[command(
+        long_about = "Tell another session one line, of up to 400 characters, by the name in its\n\
+            substate/sessions/ key. Its listener wakes once to read it, as advice from\n\
+            you. Use it to say what the other can't see in its keys, such as that you\n\
+            will push a shared type first. It is information, never permission."
+    )]
+    Tell {
+        /// The session to tell, by its name in substate/sessions/.
+        #[arg(value_name = "SESSION")]
+        to: String,
+        /// What to say.
+        #[arg(value_name = "TEXT", required = true, num_args = 1..)]
+        text: Vec<String>,
+        #[command(flatten)]
+        session: Named,
     },
     /// Derive a key from other keys
     #[command(
@@ -263,14 +300,15 @@ enum Command {
     /// Serve this session's keys to an agent over MCP
     #[command(
         long_about = "Serve this session's keys over MCP on standard input and output, for an\n\
-            agent to start: substate mcp --session NAME. Every key change is the event\n\
+            agent to start: substate mcp [--session NAME], the checkout's own session\n\
+            when no name is given. Every key change is the event\n\
             substate.key_changed (MCP Events, push or poll), with the line watch --json\n\
             prints. Subscribing watches ** for the session. The tools read_key and\n\
             set_key read and set one key."
     )]
     Mcp {
         #[command(flatten)]
-        session: Named,
+        session: Session,
     },
     /// Run a command when its queue has a free slot
     #[command(
@@ -398,7 +436,7 @@ enum SkillsCommand {
 enum DaemonCommand {
     /// Whether it runs, with its sessions and watches
     Status,
-    /// Stop it
+    /// Stop it; listeners exit, saying so
     Stop,
     /// Restart it on the installed version; listeners reconnect
     Restart,
@@ -476,7 +514,9 @@ impl Cli {
             | Command::Read { .. }
             | Command::Keys { .. }
             | Command::Watch { .. }
+            | Command::Unwatch { .. }
             | Command::Rule { .. }
+            | Command::Tell { .. }
             | Command::Mcp { .. }) => state(command, &mut word),
             Command::Run {
                 queue,
@@ -556,6 +596,13 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             flag(&mut word, "--session", Some(&session.session));
         }
         Command::Watch { .. } => watch(command, &mut word),
+        Command::Unwatch { keys, session } => {
+            word("unwatch");
+            for key in &keys {
+                word(key);
+            }
+            flag(&mut word, "--session", Some(&session.session));
+        }
         Command::Rule {
             key,
             all,
@@ -578,7 +625,11 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             flag(&mut word, "--session", Some(&session.session));
         }
         Command::Mcp { session } => {
-            for part in ["mcp", "--session", &session.session] {
+            word("mcp");
+            flag(&mut word, "--session", session.session.as_deref());
+        }
+        Command::Tell { to, text, session } => {
+            for part in ["tell", &to, &text.join(" "), "--session", &session.session] {
                 word(part);
             }
         }
@@ -590,6 +641,7 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
 fn watch(command: Command, mut word: impl FnMut(&str)) {
     let Command::Watch {
         keys,
+        once,
         now,
         follow,
         role,
@@ -601,6 +653,9 @@ fn watch(command: Command, mut word: impl FnMut(&str)) {
         unreachable!("watch is only called with its own command")
     };
     word("watch");
+    if once {
+        word("--once");
+    }
     if follow {
         word("--follow");
     }
@@ -707,7 +762,7 @@ fn flag(word: &mut impl FnMut(&str), name: &str, value: Option<&str>) {
     }
 }
 
-/// Help's colours, as zirc's: headings bold, what to type in cyan.
+/// Help's colours: headings bold, what to type in cyan.
 pub fn styles() -> Styles {
     Styles::styled()
         .header(Effects::BOLD.into())
@@ -771,19 +826,8 @@ fn help_template() -> String {
 fn render(path: &[String], all: bool) -> String {
     let mut command = Cli::command();
     command.build();
-    let styled = |help: clap::builder::StyledStr| {
-        if paint::wanted() {
-            help.ansi().to_string()
-        } else {
-            help.to_string()
-        }
-    };
     if all && path.is_empty() {
-        return if paint::wanted() {
-            paint::help(&listed(true))
-        } else {
-            listed(true)
-        };
+        return paint::help(&listed(true).into());
     }
     let mut found = &mut command;
     for name in path {
@@ -793,14 +837,9 @@ fn render(path: &[String], all: bool) -> String {
         found = next;
     }
     if path.is_empty() {
-        let help = styled(found.render_help());
-        if paint::wanted() {
-            paint::help(&help)
-        } else {
-            help
-        }
+        paint::help(&found.render_help())
     } else {
-        styled(found.render_long_help())
+        paint::clap(&found.render_long_help(), paint::wanted())
     }
 }
 
@@ -823,6 +862,14 @@ mod tests {
         assert_eq!(
             words(&["watch", "--session", "a", "--now"]),
             ["watch", "--now", "--session", "a"]
+        );
+        assert_eq!(
+            words(&["watch", "deploy/web", "--session", "a", "--once"]),
+            ["watch", "--once", "deploy/web", "--session", "a"]
+        );
+        assert_eq!(
+            words(&["unwatch", "--session", "a", "deploy/web", "build/**"]),
+            ["unwatch", "deploy/web", "build/**", "--session", "a"]
         );
         assert_eq!(
             words(&["set", "--session", "a", "k", "-1", "--json"]),
@@ -860,6 +907,12 @@ mod tests {
             Cli::try_parse_from([PROGRAM, "read", "k"]).is_err(),
             "read needs a session"
         );
+    }
+
+    #[test]
+    fn mcp_serves_the_checkouts_session_unless_one_is_named() {
+        assert_eq!(words(&["mcp"]), ["mcp"]);
+        assert_eq!(words(&["mcp", "--session", "a"]), ["mcp", "--session", "a"]);
     }
 
     #[test]

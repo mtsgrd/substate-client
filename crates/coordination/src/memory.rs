@@ -7,8 +7,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 use substate_protocol::{
-    Audience, Batch, Registration, ReportId, Scope, Service, SessionId, Signal, Told, WorkingSet,
-    keys,
+    Audience, Batch, Registration, ReportId, Scope, Service, SessionId, Told, WorkingSet, keys,
 };
 
 pub struct Memory {
@@ -32,13 +31,12 @@ struct Stream {
     keys: Store,
 }
 
-/// Each recipient's advice, kept in its own keys.
-fn told(signals: Vec<(SessionId, Signal)>) -> BTreeMap<SessionId, Vec<Told>> {
+/// What each recipient is told, kept in its own keys: each item made a [`Told`] by `kind`,
+/// such as [`Told::Advice`] or [`Told::GitHub`].
+pub fn told<T>(items: Vec<(SessionId, T)>, kind: fn(T) -> Told) -> BTreeMap<SessionId, Vec<Told>> {
     let mut told = BTreeMap::<_, Vec<_>>::new();
-    for (recipient, signal) in signals {
-        told.entry(recipient)
-            .or_default()
-            .push(Told::Advice(signal));
+    for (recipient, item) in items {
+        told.entry(recipient).or_default().push(kind(item));
     }
     told
 }
@@ -113,8 +111,15 @@ impl Service for Memory {
             position,
             active: &stream.active,
         };
+        let landing = crate::github::reported_landing(&operation);
         let records = stream.keys.apply(session, operation, &ctx)?;
-        stream.keys.tell(told(cleared), &ctx);
+        stream.keys.tell(told(cleared, Told::Advice), &ctx);
+        if let Some((branch, commit)) = &landing {
+            let (notices, heads) =
+                crate::github::reported(&stream.active, (branch, commit), position);
+            stream.keys.reflect(keys::HEADS, heads, &ctx);
+            stream.keys.tell(told(notices, Told::GitHub), &ctx);
+        }
         stream.keys.reflect_sessions(&ctx);
         // The store decides whether the operation advanced the stream, so a
         // read with no change takes no position.
@@ -146,7 +151,7 @@ impl Service for Memory {
             active: &stream.active,
         };
         stream.keys.reflect_sessions(&ctx);
-        stream.keys.tell(told(signals), &ctx);
+        stream.keys.tell(told(signals, Told::Advice), &ctx);
         Ok(position)
     }
 

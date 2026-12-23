@@ -70,6 +70,47 @@ impl Run {
         }
     }
 
+    fn daemon_pid(&self) -> String {
+        let status = self.cli(&STATUS);
+        let pid = status
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("pid="))
+            .expect("a running daemon");
+        pid.to_owned()
+    }
+
+    // Kill the daemon as a crash would, and return its pid.
+    fn kill_daemon(&self) -> String {
+        let pid = self.daemon_pid();
+        kill(&pid);
+        pid
+    }
+
+    // Wait for a daemon other than `killed` to report `expected`.
+    fn until_restarted(&self, killed: &str, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let status = self.cli(&STATUS);
+            if status.contains(expected) && !status.contains(&format!("pid={killed} ")) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected} after {killed}, got {status}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    // Wait for the daemon's socket to stop answering, without the lock.
+    fn until_gone(&self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UnixStream::connect(self.home.join("daemon.sock")).is_ok() {
+            assert!(Instant::now() < deadline, "the daemon outlived its kill");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn diagnostics(&self) -> Vec<Event> {
         self.cli(&["daemon", "diagnostics"])
             .lines()
@@ -95,6 +136,12 @@ impl Drop for Run {
             let _ = self.command(&["daemon", "stop"]).output();
         }
     }
+}
+
+// Not the kill command: CI's sandbox has none on its PATH.
+fn kill(pid: &str) {
+    let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
 }
 
 fn stop(child: &mut Child) {
@@ -406,6 +453,106 @@ fn crash_recovers_stale_socket_and_only_unconfirmed_output() {
     run.until("waits=1");
     run.cli(&["daemon", "stop"]);
     assert!(!finish(login).status.success());
+}
+
+#[test]
+fn a_listener_starts_a_killed_daemon_again_and_still_wakes() {
+    let run = Run::new();
+    run.cli(&["start", "--session", "expiry"]);
+    let watch = run.start(&["watch", "--session", "expiry"]);
+    run.until("waits=1");
+    let killed = run.kill_daemon();
+    run.until_restarted(&killed, "waits=1");
+    run.collision();
+    assert!(success(finish(watch)).contains("ahead of you in line"));
+}
+
+#[test]
+fn two_listeners_start_one_daemon_between_them() {
+    let run = Run::new();
+    for session in ["login", "expiry"] {
+        run.cli(&["start", "--session", session]);
+    }
+    let mut watches = ["login", "expiry"].map(|s| run.start(&["watch", "--session", s]));
+    run.until("waits=2");
+    let killed = run.kill_daemon();
+    // A second daemon could not bind: its listener would end with the error.
+    run.until_restarted(&killed, "waits=2");
+    for watch in &mut watches {
+        assert!(watch.try_wait().unwrap().is_none());
+        stop(watch);
+    }
+}
+
+#[test]
+fn a_restart_keeps_listeners_and_a_stop_ends_them_saying_so() {
+    let run = Run::new();
+    let listeners = [("watch", "expiry"), ("watch --follow", "login")];
+    for (_, session) in listeners {
+        run.cli(&["start", "--session", session]);
+    }
+    let mut watches = listeners.map(|(command, session)| {
+        let words: Vec<&str> = command.split(' ').chain(["--session", session]).collect();
+        run.start(&words)
+    });
+    run.until("waits=2");
+    run.cli(&["daemon", "restart"]);
+    run.until("waits=2");
+    for watch in &mut watches {
+        assert!(watch.try_wait().unwrap().is_none());
+    }
+    run.cli(&["daemon", "stop"]);
+    for (watch, (command, session)) in watches.into_iter().zip(listeners) {
+        let ended = finish(watch);
+        assert!(!ended.status.success());
+        let said = String::from_utf8(ended.stderr).unwrap();
+        let line = format!(
+            "the daemon was stopped. Listen again with: substate {command} --session {session}"
+        );
+        assert!(said.contains(&line), "{said}");
+    }
+    assert_eq!(run.cli(&STATUS), "stopped\n");
+    // The next daemon clears the stop: its listeners start it again.
+    run.cli(&["start", "--session", "expiry"]);
+    assert!(!run.home.join("stopped").exists());
+}
+
+#[test]
+fn a_listener_starts_its_daemon_again_only_once() {
+    let run = Run::new();
+    run.cli(&["start", "--session", "expiry"]);
+    let watch = run.start(&["watch", "--session", "expiry"]);
+    run.until("waits=1");
+    let killed = run.kill_daemon();
+    run.until_restarted(&killed, "waits=1");
+    run.kill_daemon();
+    let ended = finish(watch);
+    assert!(!ended.status.success());
+    assert_eq!(run.cli(&STATUS), "stopped\n");
+}
+
+#[test]
+fn a_listener_ends_with_the_error_when_its_daemon_will_not_start_again() {
+    let run = Run::new();
+    run.cli(&["start", "--session", "expiry"]);
+    let watch = run.start(&["watch", "--session", "expiry"]);
+    run.until("waits=1");
+    // Hold the listener back while its daemon goes and the socket's path
+    // becomes one no daemon can bind.
+    let pid = run.daemon_pid();
+    let startup = fs::File::open(run.home.join("startup.lock")).unwrap();
+    startup.lock().unwrap();
+    let socket = run.home.join("daemon.sock");
+    kill(&pid);
+    run.until_gone();
+    fs::remove_file(&socket).unwrap();
+    symlink(run.home.join("elsewhere"), &socket).unwrap();
+    startup.unlock().unwrap();
+    let ended = finish(watch);
+    assert!(!ended.status.success());
+    let said = String::from_utf8(ended.stderr).unwrap();
+    assert!(said.contains("daemon failed to start"), "{said}");
+    fs::remove_file(&socket).unwrap();
 }
 
 #[test]
@@ -1413,6 +1560,39 @@ fn login_routes_linked_worktrees_without_replacing_the_first_pairing() {
     assert_eq!(fs::read(home.join("paired.json")).unwrap(), primary);
 }
 
+#[test]
+fn discovery_leaves_standard_input_to_the_plan_it_reviews() {
+    let repo = worktrees::Repo::new();
+    fs::create_dir(repo.main.join("ci")).unwrap();
+    // A value of `-` comes from the script's standard input, never discovery's.
+    fs::write(
+        repo.main.join("ci/report.sh"),
+        "substate set deploy/web ready\nsubstate set checks/api -\n",
+    )
+    .unwrap();
+    worktrees::git(&repo.main, &["add", "ci"]);
+    worktrees::git(&repo.main, &["commit", "-m", "publishers"]);
+    let run = Run::new();
+    let discover = |mode: &str, input: &[u8]| -> serde_json::Value {
+        use std::io::Write;
+        let mut child = run
+            .command(&["discover", mode, "--json"])
+            .current_dir(&repo.main)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A mode that reads nothing may exit before this is written.
+        let _ = child.stdin.take().unwrap().write_all(input);
+        serde_json::from_str(&success(finish(child))).unwrap()
+    };
+    let proposed = discover("--propose", br#"{"from":"stdin"}"#);
+    let plan = &proposed["plan"];
+    assert_eq!(plan["reports"].as_array().unwrap().len(), 1, "{plan}");
+    assert_eq!(plan["reports"][0]["key"], "deploy/web");
+    let reviewed = discover("--review", &serde_json::to_vec(plan).unwrap());
+    assert_eq!(&reviewed["plan"], plan);
+}
+
 fn init_repo(dir: &std::path::Path) {
     assert!(
         Command::new("git")
@@ -1438,4 +1618,23 @@ fn help_lists_the_core_commands_and_all_lists_the_rest() {
     }
     let typo = finish(run.start(&["wtach"]));
     assert!(String::from_utf8_lossy(&typo.stderr).contains("'watch'"));
+}
+
+#[test]
+fn help_in_colour_keeps_clap_styles_and_paints_the_command_lists() {
+    let run = Run::new();
+    let help = run.cli(&["--color", "always", "--help"]);
+    assert_eq!(
+        help,
+        run.cli(&["--color", "always"]),
+        "bare substate paints alike"
+    );
+    assert!(help.contains("\x1b[1mUsage:\x1b[0m"), "{help:?}");
+    assert!(help.contains("\x1b[1mSet up:\x1b[0m\n  \x1b[36mtrack\x1b[0m  "));
+    let all = run.cli(&["--color", "always", "help", "--all"]);
+    assert!(all.contains("\x1b[1mMore:\x1b[0m\n  \x1b[36m"), "{all:?}");
+    // A command's own help keeps clap's styles alone.
+    let set = run.cli(&["--color", "always", "help", "set"]);
+    assert!(set.contains("\x1b[1mUsage:\x1b[0m"), "{set:?}");
+    assert!(!run.cli(&["help", "set"]).contains('\x1b'));
 }

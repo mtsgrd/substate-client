@@ -1,6 +1,6 @@
 //! Inspect only simple shell chains. Never retain status values or command text.
 use super::scripts::identifier;
-use crate::{Action, watch};
+use crate::Action;
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -10,11 +10,12 @@ pub(super) struct Commands {
 
 pub(super) const RESULT_ARGS: &str = r#""$STATUS" --commit "$TESTED_SHA""#;
 
+/// The key `part` publishes, if it is a `substate set` the command line
+/// takes: parsing it as the command line does checks the key.
 fn publisher(part: &str) -> Option<String> {
     if let Some(prefix) = part.strip_suffix(RESULT_ARGS) {
         let key = prefix.strip_prefix("substate set ")?.strip_suffix(' ')?;
         Action::parse(&["set", key, "passed"]).ok()?;
-        watch::validate_key(key).ok()?;
         return Some(key.into());
     }
     let literal = [
@@ -30,12 +31,14 @@ fn publisher(part: &str) -> Option<String> {
         return None;
     };
     let key = match args {
+        // `-` is a value read from standard input: parsing it here would read
+        // discovery's own. It is no literal status, so the line is skipped.
+        ["set", _, "-", ..] => return None,
         ["set", key, _] => *key,
         ["set", key, _, "--commit", _] if literal == part => *key,
         _ => return None,
     };
     Action::parse(args).ok()?;
-    watch::validate_key(key).ok()?;
     Some(key.into())
 }
 
@@ -107,6 +110,7 @@ mod tests {
             "substate set key ready; echo secret",
             "substate set key ready && echo $SECRET",
             "substate set key ready\nexit 0",
+            "substate set key -",
         ] {
             assert!(inspect(command).keys.is_empty(), "{command}");
         }

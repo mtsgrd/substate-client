@@ -3,7 +3,7 @@ pub mod hints;
 use hints::{Lookup, guidance};
 
 use substate_protocol::{
-    Advice, Batch, Lines, SessionId, Signal, Told,
+    Advice, Batch, BuildOn, Lines, SessionId, Signal, Told,
     github::{Kind, Notice},
     keys,
 };
@@ -45,8 +45,12 @@ fn session(name: &str) -> String {
 /// The other session as advice names it: its branch first, which says
 /// whose work it is, then the session agents type back into commands.
 fn other(signal: &Signal) -> String {
-    let name = signal.other.as_deref().map(session);
-    match (signal.branch.as_deref().map(|b| field(b, 64)), name) {
+    work(signal.branch.as_deref(), signal.other.as_deref())
+}
+
+/// Someone's work: the branch, then the session if it is known.
+pub fn work(branch: Option<&str>, name: Option<&str>) -> String {
+    match (branch.map(|b| field(b, 64)), name.map(session)) {
         (Some(branch), Some(name)) => format!("{branch} (session {name})"),
         (Some(branch), None) => branch,
         (None, Some(name)) => name,
@@ -131,6 +135,18 @@ pub fn state(keys: &[keys::Record], actor: &SessionId, read: bool) -> String {
 }
 
 fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
+    // Lines other sessions told this one, each as said: data, not instructions.
+    if !n.messages.is_empty() {
+        let said: Vec<String> = n
+            .messages
+            .iter()
+            .map(|m| {
+                let from = work(m.branch.as_deref(), Some(&m.from));
+                format!("{from} tells you: {}", field(&m.text, keys::MAX_MESSAGE))
+            })
+            .collect();
+        return said.join(" ");
+    }
     // A branch's checks finishing on a session's own head wakes it through
     // the health key; say what happened, as the checks hints expect.
     if let (Some(branch), Some(commit)) = (keys::health_branch(&n.key), &n.commit) {
@@ -199,6 +215,54 @@ pub fn for_session(branch: Option<&str>, session: &str, text: &str) -> String {
     }
 }
 
+/// Names one side removed and the other still uses.
+pub struct RemovedNames<'a> {
+    /// This session removed them, rather than uses them.
+    pub removes: bool,
+    pub names: Vec<&'a str>,
+    /// Whose work is on the other side, as `work` says it.
+    pub others: Vec<String>,
+}
+
+/// A line for each, ending in a line break. Git sees no conflict here.
+pub fn removed_names(clashes: &[RemovedNames<'_>]) -> String {
+    let lines = clashes.iter().map(|c| {
+        let names: Vec<String> = c.names.iter().map(|n| field(n, 64)).collect();
+        let (names, others) = (some(&names), some(&c.others));
+        if c.removes {
+            let uses = if c.others.len() == 1 { "uses" } else { "use" };
+            format!("You removed {names}, which {others} still {uses}. Git merges the two without a conflict and the code breaks: settle who changes it, and in what order you land, before either does.\n")
+        } else {
+            let removes = if c.others.len() == 1 { "removes" } else { "remove" };
+            format!("{others} {removes} {names}, which your work uses. Git merges the two without a conflict and the code breaks: see what replaces it there, and settle who changes yours, before either lands.\n")
+        }
+    });
+    lines.collect()
+}
+
+/// The first few of a list, and how many more.
+fn some(items: &[String]) -> String {
+    const SHOWN: usize = 4;
+    let shown = items.iter().take(SHOWN).cloned().collect::<Vec<_>>();
+    match (items.len().saturating_sub(SHOWN), shown.split_last()) {
+        (0, Some((last, [_, ..]))) => format!("{} and {last}", shown[..shown.len() - 1].join(", ")),
+        (0, _) => shown.concat(),
+        (more, _) => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// Whether a wake `for_session` headed says anything the same listener has
+/// not `printed` for another of its sessions: one agent holds them all, and
+/// a message sent to each would reach it once for each.
+pub fn news(wake: &str, printed: &mut Vec<String>) -> bool {
+    let said = wake.split_once('\n').map_or(wake, |(_, said)| said);
+    if said.contains(" tells you: ") && printed.iter().any(|p| p == said) {
+        return false;
+    }
+    printed.push(said.to_owned());
+    true
+}
+
 pub fn render(signal: &Signal) -> String {
     let path = location(&signal.path, signal.lines);
     instruction(signal, &path, &|_, _| None)
@@ -209,9 +273,10 @@ fn instruction(signal: &Signal, path: &str, lookup: &Lookup<'_>) -> String {
     match signal.advice {
         Advice::Continue => format!("You reported {path} first. Continue there."),
         Advice::Yield if signal.rebase => format!(
-            "{} changed since you built on it and has precedence on {path}. Rebase onto it before you push again, and land after it.",
+            "{} changed since you built on it and is ahead of you in line on {path}. Rebase onto its branch as it is now before you push, and land after it.",
             other(signal)
         ),
+        Advice::Yield if signal.pushed => pushed(signal, path),
         Advice::Yield => format!(
             "{} is ahead of you in line on {path}. {}",
             other(signal),
@@ -231,6 +296,37 @@ fn instruction(signal: &Signal, path: &str, lookup: &Lookup<'_>) -> String {
         Advice::Resume => {
             format!("No one is ahead of you now on {path}. Review your edits and resume.")
         }
+    }
+}
+
+// A yield to a pushed branch: build on it, or on the one of several pushed
+// branches ahead that holds the rest, or wait while none does.
+fn pushed(signal: &Signal, path: &str) -> String {
+    let ahead = format!("{} is ahead of you in line on {path}", other(signal));
+    let build = |on: &str| {
+        format!(
+            "If your CI can land a branch on top of another, build on {on} now: rebase onto its branch, test, and push yours to land right after it."
+        )
+    };
+    match &signal.build_on {
+        None => format!(
+            "{ahead}, and its branch is pushed. {} Otherwise push yours only after it lands.",
+            build("it")
+        ),
+        Some(BuildOn::This) => format!(
+            "{ahead}, and its branch is pushed and holds the other pushed branches ahead of you. {} Otherwise push yours only after it lands.",
+            build("it")
+        ),
+        Some(BuildOn::Other(on)) => {
+            let on = field(on, 64);
+            format!(
+                "{ahead}, and its branch is pushed, but {on}, pushed too, holds it. {} Otherwise push yours only after {on} lands.",
+                build(&on)
+            )
+        }
+        Some(BuildOn::Neither) => format!(
+            "{ahead}, and its branch is pushed, but so are other branches ahead of you or under yours, and none holds all the rest. Push yours only after all but one of them land, then build on that one."
+        ),
     }
 }
 
@@ -270,6 +366,8 @@ fn groups_for_display(signals: Vec<(usize, Signal)>) -> Vec<Item> {
             if quiet { None } else { signal.other.clone() },
             if quiet { None } else { signal.branch.clone() },
             signal.rebase,
+            signal.pushed,
+            signal.build_on.clone(),
         );
         let i = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -347,16 +445,27 @@ enum Item {
 }
 
 impl Item {
-    fn wakes(&self, keys: &[keys::Notice]) -> bool {
+    fn wakes(&self, keys: &[keys::Notice], read: bool) -> bool {
         match self {
             Self::Key(i) => keys[*i].kind == keys::Kind::Changed,
             Self::Notice(_, n) => n.kind == Kind::Landed,
-            // A repeat only updates advice the session already acts on.
+            // A repeat only updates advice the session already acts on, and
+            // a session already waiting hears the rest with its next wake,
+            // or when it reads its advice, as before it pushes.
             Self::Signals(s) => {
                 !matches!(s[0].1.advice, Advice::Note | Advice::Continue)
-                    && !s.iter().all(|(_, signal)| signal.repeat)
+                    && !s
+                        .iter()
+                        .all(|(_, signal)| signal.repeat || (signal.waiting && !read))
             }
         }
+    }
+
+    // Advice the session already acts on, or a note that asks nothing of
+    // it: taken as read with the wake it rides on, never printed.
+    fn unsaid(&self) -> bool {
+        matches!(self, Self::Signals(s)
+            if s[0].1.advice == Advice::Note || s.iter().all(|(_, signal)| signal.repeat))
     }
 
     fn line(&self, keys: &[keys::Notice], lookup: &Lookup<'_>) -> String {
@@ -382,10 +491,17 @@ fn replaces_resume(n: &Notice, signal: &Signal) -> bool {
 /// Return the text and only the facts actually shown, retaining the service
 /// cursor. Acknowledgment and behavior tracking still wait for successful I/O.
 pub fn wake(batch: Batch, replay: bool) -> Option<(String, Batch)> {
-    wake_with(batch, replay, &|_, _| None)
+    wake_with(batch, replay, false, &|_, _| None)
 }
 
-pub fn wake_with(batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<(String, Batch)> {
+/// `read` is an explicit read, as `watch --now`, which also shows advice
+/// held for the next wake.
+pub fn wake_with(
+    batch: Batch,
+    replay: bool,
+    read: bool,
+    lookup: &Lookup<'_>,
+) -> Option<(String, Batch)> {
     let Batch { keys, position } = batch;
     // What a session's advice and notes keys told is shown as itself; any
     // other key as its change. `told` numbers each entry and its key.
@@ -417,10 +533,11 @@ pub fn wake_with(batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<(Str
         }
     }
     items.extend(groups_for_display(signals));
-    items.sort_by_key(|item| !item.wakes(&keys));
-    if !items.first()?.wakes(&keys) {
+    items.sort_by_key(|item| !item.wakes(&keys, read));
+    if !items.first()?.wakes(&keys, read) {
         return None;
     }
+    let (items, unsaid): (Vec<Item>, Vec<Item>) = items.into_iter().partition(|i| !i.unsaid());
     let (text, shown) = listing(
         &items,
         replay,
@@ -438,7 +555,7 @@ pub fn wake_with(batch: Batch, replay: bool, lookup: &Lookup<'_>) -> Option<(Str
     // Hand back each key shown, with only the told entries shown.
     let mut plain = std::collections::BTreeSet::new();
     let mut entries = std::collections::BTreeSet::new();
-    for item in items.into_iter().take(shown) {
+    for item in items.into_iter().take(shown).chain(unsaid) {
         match item {
             Item::Key(i) => {
                 plain.insert(i);
@@ -500,6 +617,9 @@ mod tests {
                 branch: None,
                 repeat: false,
                 rebase: false,
+                pushed: false,
+                waiting: false,
+                build_on: None,
             };
             let text = render(&signal);
             assert!(text.contains(&name), "{text}");

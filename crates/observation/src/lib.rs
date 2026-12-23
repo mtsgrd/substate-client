@@ -1,10 +1,17 @@
 //! The watcher owns local Git paths and emits complete snapshots only.
 mod fingerprints;
 mod git;
+mod names;
 mod watch;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/worktrees.rs"]
+mod worktrees;
 
 pub use fingerprints::{Fingerprints, HunkFingerprint};
-pub use git::{SetupIssue, default_branch, repository_name, setup_issue};
+pub use git::{
+    SetupIssue, default_branch, git, hash_object, isolated_git, repository_name, setup_issue,
+};
+pub use names::{Clash, NameCheck, Other, Worktree};
 use std::io;
 use substate_protocol::{ReportId, WorkingSet};
 pub use watch::GitObserver;
@@ -24,9 +31,17 @@ pub fn discover(
 
 /// Assign an opaque ID to one new submission. Reuse it for retries.
 pub fn new_report_id() -> io::Result<ReportId> {
+    random_id()
+        .map(ReportId)
+        .ok_or_else(|| io::Error::other("cannot generate report ID"))
+}
+
+/// 128 random bits as 32 lowercase hex digits: an ID no one else draws.
+/// None when the system gives no randomness.
+pub fn random_id() -> Option<String> {
     let mut id = [0; 16];
-    getrandom04::fill(&mut id).map_err(|_| io::Error::other("cannot generate report ID"))?;
-    Ok(ReportId(format!("{:032x}", u128::from_be_bytes(id))))
+    getrandom04::fill(&mut id).ok()?;
+    Some(format!("{:032x}", u128::from_be_bytes(id)))
 }
 
 pub trait Observer {

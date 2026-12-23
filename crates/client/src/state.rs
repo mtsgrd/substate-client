@@ -2,7 +2,7 @@ use crate::live::Binding;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
@@ -28,12 +28,8 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn blocked(&self) -> bool {
-        self.waiting
-    }
-
     pub fn away_at(&self) -> Option<Duration> {
-        if self.blocked() {
+        if self.waiting {
             None
         } else {
             self.seen.map(|seen| seen.saturating_add(GRACE))
@@ -41,7 +37,7 @@ impl Session {
     }
 
     pub fn active(&self, now: Duration) -> bool {
-        self.blocked() || self.away_at().is_some_and(|away| away > now)
+        self.waiting || self.away_at().is_some_and(|away| away > now)
     }
 }
 
@@ -138,7 +134,9 @@ impl State {
             .write(true)
             .mode(0o600)
             .open(&tmp)?;
-        serde_json::to_writer(&mut file, self)?;
+        // One write: serializing straight to the file makes a system call
+        // per token, which cost the serving thread 50-100 ms a save.
+        file.write_all(&serde_json::to_vec(self)?)?;
         file.sync_all()?;
         fs::rename(tmp, path)
     }
@@ -161,7 +159,7 @@ impl State {
     pub fn until_exit(&self, now: Duration) -> Option<Duration> {
         let mut idle = self.idle_floor;
         for session in self.sessions.values() {
-            if session.blocked() {
+            if session.waiting {
                 return None;
             }
             if let Some(away) = session.away_at() {

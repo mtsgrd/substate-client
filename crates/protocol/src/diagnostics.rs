@@ -9,7 +9,6 @@ pub enum Mode {
     Fixture,
     HostedSmoke,
     Hosted,
-    ZircAssisted,
     SubstateOnly,
 }
 
@@ -21,7 +20,6 @@ impl Mode {
             Some("hosted") => Self::Hosted,
             Some("fixture") => Self::Fixture,
             Some("hosted_smoke") => Self::HostedSmoke,
-            Some("zirc_assisted") => Self::ZircAssisted,
             _ => Self::SubstateOnly,
         }
     }

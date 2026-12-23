@@ -1,14 +1,17 @@
 //! Shared keys for one authorised stream. The service supplies the time,
 //! active sessions and next position under its stream lock.
 pub mod sessions;
+mod upgrade;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::keys::{
-    BUILT_IN, BUILT_IN_SOURCE, BuiltIn, Json, Kind, MAX_RULES, Notice, Operation, RULE_SOURCE,
-    Record, Source, Writer, is_pattern, watches,
+    ADVICE, BUILT_IN_SOURCE, BuiltIn, Json, Kind, MAX_RULES, MESSAGES, Message, NOTES, Notice,
+    Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key, covers, is_pattern,
+    session_key, watches,
 };
 use substate_protocol::{SessionId, Told, WorkingSet};
+pub use upgrade::upgrade;
 
 /// How many things a session's advice or notes key keeps, newest last.
 const TOLD: usize = 20;
@@ -38,9 +41,44 @@ pub struct Store {
     /// Derived keys, by the key each one sets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     rules: BTreeMap<String, Rule>,
+    /// Integration sources, by the key or `PREFIX/` each one's grant names.
+    /// Only that source sets the keys there.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    owners: BTreeMap<String, String>,
     subscriptions: BTreeMap<SessionId, BTreeSet<String>>,
+    /// The names a session watches only until a change to one wakes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    once: BTreeMap<SessionId, BTreeSet<String>>,
     position: u64,
 }
+
+/// One key a reflection writes: the key, what it holds now, and the branch
+/// and commit it is about.
+type Change = (String, Value, Option<(String, String)>);
+
+/// What an integration source reports for one key its scope names.
+#[derive(Clone, Debug, Default)]
+pub struct Reported {
+    pub value: Json,
+    pub commit: Option<String>,
+    /// The report's title.
+    pub detail: Option<String>,
+    pub link: Option<String>,
+    /// As [`BuiltIn::about`]: the branch and commit the result is about.
+    pub about: Option<(String, String)>,
+}
+
+fn custom(value: Json, commit: Option<String>) -> Value {
+    Value::Custom {
+        value,
+        commit,
+        detail: None,
+        link: None,
+    }
+}
+
+/// Refused for a key an integration source sets.
+const SOURCE_SETS: &str = "a source sets this key";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Rule {
@@ -87,65 +125,53 @@ struct Entry {
     // On a session's advice or notes key, the session it tells.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tells: Option<SessionId>,
+    // On a session's messages key, the session the lines are for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    messages: Option<SessionId>,
 }
 
+/// A key's value. Its one variant is the tag stores save it with.
 #[derive(Clone, Serialize, Deserialize)]
 enum Value {
     Custom {
-        // Stores written before values were JSON call this a status.
-        #[serde(alias = "status")]
         value: substate_protocol::keys::Json,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit: Option<String>,
         detail: Option<String>,
         link: Option<String>,
     },
-    /// A reservation from before 0.5.0, kept as it was stored. Nothing reads
-    /// or lists it, and nothing can make another.
-    Lease(Json),
 }
 
 impl Entry {
-    /// Whether this is a key anyone can read: not an old reservation.
-    fn kept(&self) -> bool {
-        matches!(self.value, Value::Custom { .. })
-    }
-
     fn status(&self) -> String {
+        if self.messages.is_some() {
+            return "message".into();
+        }
         if self.tells.is_some() {
             return Told::status(&self.told());
         }
-        match &self.value {
-            Value::Custom { value, .. } => substate_protocol::keys::label(Some(value)),
-            Value::Lease(_) => String::new(),
-        }
+        let Value::Custom { value, .. } = &self.value;
+        substate_protocol::keys::label(Some(value))
     }
 
     fn record(&self, key: &str) -> Record {
-        let mut record = Record {
-            value: None,
-            key: key.into(),
-            status: self.status(),
-            commit: None,
-            detail: None,
-            link: None,
-            version: self.version,
-            position: self.position,
-            source: self.source.clone(),
-        };
-        if let Value::Custom {
+        let Value::Custom {
             value,
             commit,
             detail,
             link,
-        } = &self.value
-        {
-            record.value = (!value.is_null()).then(|| value.clone());
-            record.commit.clone_from(commit);
-            record.detail.clone_from(detail);
-            record.link.clone_from(link);
+        } = &self.value;
+        Record {
+            value: (!value.is_null()).then(|| value.clone()),
+            key: key.into(),
+            status: self.status(),
+            commit: commit.clone(),
+            detail: detail.clone(),
+            link: link.clone(),
+            version: self.version,
+            position: self.position,
+            source: self.source.clone(),
         }
-        record
     }
 
     fn notice(&self, key: &str, id: &SessionId, after: u64) -> Option<Notice> {
@@ -166,26 +192,31 @@ impl Entry {
         } else {
             Vec::new()
         };
-        let commit = match &self.value {
-            Value::Custom { commit, .. } => commit.clone(),
-            Value::Lease(_) => None,
+        let messages = match &self.value {
+            Value::Custom { value, .. } if self.messages.as_ref() == Some(id) => {
+                Message::list(value)
+                    .into_iter()
+                    .filter(|message| message.position > after)
+                    .collect()
+            }
+            _ => Vec::new(),
         };
+        let Value::Custom { commit, .. } = &self.value;
         Some(Notice {
             position,
             key: key.into(),
             status: self.status(),
             kind,
-            commit,
+            commit: commit.clone(),
             told,
+            messages,
         })
     }
 
     /// What an advice or notes key holds, oldest first.
     fn told(&self) -> Vec<Told> {
-        match &self.value {
-            Value::Custom { value, .. } => Told::list(value),
-            Value::Lease(_) => Vec::new(),
-        }
+        let Value::Custom { value, .. } = &self.value;
+        Told::list(value)
     }
 }
 
@@ -213,7 +244,7 @@ impl Store {
         self.position
     }
 
-    /// What each session watches. Watches add up until the session ends.
+    /// What each session watches.
     pub fn into_subscriptions(self) -> BTreeMap<SessionId, BTreeSet<String>> {
         self.subscriptions
     }
@@ -248,7 +279,6 @@ impl Store {
         }
         self.entries
             .get(key)
-            .filter(|entry| entry.kept())
             .map(|entry| entry.record(key))
             .into_iter()
             .collect()
@@ -256,10 +286,7 @@ impl Store {
 
     /// Every key's record, cleared ones included.
     pub fn statuses(&self) -> impl Iterator<Item = Record> {
-        self.entries
-            .iter()
-            .filter(|(_, e)| e.kept())
-            .map(|(k, e)| e.record(k))
+        self.entries.iter().map(|(k, e)| e.record(k))
     }
 
     pub fn apply(
@@ -283,6 +310,7 @@ impl Store {
                 .collect()),
             Operation::End => {
                 self.subscriptions.remove(actor);
+                self.once.remove(actor);
                 for entry in self.entries.values_mut() {
                     entry.changed.remove(actor);
                     entry.introduced.remove(actor);
@@ -292,9 +320,21 @@ impl Store {
                 Ok(Vec::new())
             }
             _ if !ctx.active.contains_key(actor) => Err("inactive session"),
-            // A watch adds to what the session watches. Everything stays
-            // watched until the session ends.
-            Operation::Subscribe { keys } => {
+            // A watch adds to what the session watches, until it ends or
+            // unwatches, or with `once` until a change wakes it. The latest
+            // watch of a name says which.
+            Operation::Subscribe { keys, once } => {
+                let marked = self.once.entry(actor.clone()).or_default();
+                for key in &keys {
+                    if once {
+                        marked.insert(key.clone());
+                    } else {
+                        marked.remove(key);
+                    }
+                }
+                if marked.is_empty() {
+                    self.once.remove(actor);
+                }
                 let watched = self.subscriptions.entry(actor.clone()).or_default();
                 let added: Vec<String> = keys
                     .into_iter()
@@ -314,36 +354,61 @@ impl Store {
                 self.position = ctx.position;
                 Ok(Vec::new())
             }
+            Operation::Unsubscribe { keys } => Ok(self.unsubscribe(actor, keys, ctx)),
             Operation::Set { ref key, .. } if self.rules.contains_key(key) => {
                 Err("a rule sets this key")
             }
             Operation::Set { .. } => self.set(ctx.source(Writer::Session, &actor.0), op, ctx),
+            Operation::Tell { to, text } => self.message(actor, &to, text, ctx),
+            Operation::Rule { ref key, .. } if self.owned(key) => Err(SOURCE_SETS),
             Operation::Rule { key, all, is } => self.rule(key, all, is, ctx),
         }
     }
 
-    /// `built` is the branch and commit the sender says its result came from.
-    /// The one session there hears the result without watching the key.
-    pub fn webhook(
+    /// Drops exactly the names given, and what a dropped watch had still to
+    /// introduce. Answers with a record for each name it didn't watch.
+    fn unsubscribe(
         &mut self,
-        source: &str,
-        op: Operation,
-        built: Option<(&str, &str)>,
+        actor: &SessionId,
+        keys: Vec<String>,
         ctx: &Context<'_>,
-    ) -> Result<Vec<Record>, &'static str> {
-        op.validate()?;
-        // A deployment's head is a writer's claim, so it must look like one.
-        let owner = built
-            .filter(|(_, head)| substate_protocol::checks::validate_commit(head).is_ok())
-            .and_then(|(branch, head)| crate::routing::owner(branch, head, ctx.active))
-            .cloned();
-        let records = self.set(ctx.source(Writer::Webhook, source), op, ctx)?;
-        if let (Some(owner), Some(record)) = (owner, records.first())
-            && let Some(entry) = self.entries.get_mut(&record.key)
-        {
-            entry.changed.insert(owner);
+    ) -> Vec<Record> {
+        let watched = self.subscriptions.entry(actor.clone()).or_default();
+        let (dropped, unknown): (Vec<_>, Vec<_>) =
+            keys.into_iter().partition(|key| watched.remove(key));
+        let left = watched.clone();
+        if left.is_empty() {
+            self.subscriptions.remove(actor);
         }
-        Ok(records)
+        if let Some(marked) = self.once.get_mut(actor) {
+            for key in &dropped {
+                marked.remove(key);
+            }
+            if marked.is_empty() {
+                self.once.remove(actor);
+            }
+        }
+        for (key, entry) in &mut self.entries {
+            if !left.iter().any(|pattern| watches(pattern, key)) {
+                entry.introduced.remove(actor);
+            }
+        }
+        self.position = ctx.position;
+        let source = ctx.source(Writer::Service, BUILT_IN_SOURCE);
+        unknown
+            .into_iter()
+            .map(|key| Record {
+                value: None,
+                key,
+                status: substate_protocol::keys::NOT_WATCHED.into(),
+                commit: None,
+                detail: None,
+                link: None,
+                version: 0,
+                position: ctx.position,
+                source: source.clone(),
+            })
+            .collect()
     }
 
     fn set(
@@ -361,8 +426,11 @@ impl Store {
             if_version,
         } = op
         else {
-            return Err("webhook requires set");
+            return Err("expected set");
         };
+        if self.owned(&key) {
+            return Err(SOURCE_SETS);
+        }
         let prior = self.entries.get(&key);
         let version = prior.map_or(0, |entry| entry.version);
         if if_version.is_some_and(|expected| expected != version) {
@@ -432,11 +500,11 @@ impl Store {
                 continue;
             };
             let (advice, notes): (Vec<_>, Vec<_>) = entries.into_iter().partition(Told::wakes);
-            for (family, entries) in [("advice", advice), ("notes", notes)] {
+            for (part, entries) in [(ADVICE, advice), (NOTES, notes)] {
                 if entries.is_empty() {
                     continue;
                 }
-                let key = format!("{BUILT_IN}/{}/{name}/{family}", sessions::FAMILY);
+                let key = session_key(name, part);
                 let mut list = self.entries.get(&key).map(Entry::told).unwrap_or_default();
                 list.extend(entries);
                 let list = list.split_off(list.len().saturating_sub(TOLD));
@@ -454,13 +522,65 @@ impl Store {
                 );
                 let entry = self.entries.get_mut(&key).expect("just published");
                 entry.tells = Some(id.clone());
-                if family == "advice" {
+                if part == ADVICE {
                     entry.changed.insert(id.clone());
                 } else {
                     entry.noted.insert(id.clone());
                 }
             }
         }
+    }
+
+    /// Keep a line one session tells another in the recipient's
+    /// `substate/sessions/NAME/messages`, which wakes it once. It keeps the
+    /// latest few.
+    fn message(
+        &mut self,
+        from: &SessionId,
+        to: &str,
+        text: String,
+        ctx: &Context<'_>,
+    ) -> Result<Vec<Record>, &'static str> {
+        let names = sessions::names(ctx.active);
+        let sender = names.get(from).ok_or("inactive session")?.clone();
+        let recipient = names
+            .iter()
+            .find(|(_, name)| name.as_str() == to)
+            .map(|(id, _)| (*id).clone())
+            .ok_or("no active session has that name")?;
+        if recipient == *from {
+            return Err("a session cannot tell itself");
+        }
+        let key = session_key(to, MESSAGES);
+        let mut list: Vec<Message> = match self.entries.get(&key).map(|entry| &entry.value) {
+            Some(Value::Custom { value, .. }) => Message::list(value),
+            _ => Vec::new(),
+        };
+        list.push(Message {
+            position: ctx.position,
+            from: sender,
+            branch: ctx.active.get(from).and_then(|work| work.branch.clone()),
+            text,
+        });
+        let list = list.split_off(list.len().saturating_sub(TOLD));
+        let value = Value::Custom {
+            value: Message::value(&list),
+            commit: None,
+            detail: None,
+            link: None,
+        };
+        // Substate keeps the line, so it is cleared with the recipient's key;
+        // the line names its sender.
+        self.publish(
+            &key,
+            value,
+            ctx.source(Writer::Service, BUILT_IN_SOURCE),
+            ctx,
+        );
+        let entry = self.entries.get_mut(&key).expect("just published");
+        entry.messages = Some(recipient.clone());
+        entry.changed.insert(recipient);
+        Ok(vec![entry.record(&key)])
     }
 
     /// Take back everything GitHub told, as when its access is revoked:
@@ -497,10 +617,123 @@ impl Store {
         }
     }
 
+    /// Whether an integration source's scope names `key`.
+    fn owned(&self, key: &str) -> bool {
+        self.owners.keys().any(|scope| covers(scope, key))
+    }
+
+    /// Make the keys `source`'s grant names hold exactly `current`, and only
+    /// that source set them. Keys there it doesn't report are cleared,
+    /// whoever set them, and rules there stop: the source takes them. With
+    /// no scopes, a source that is gone gives up its keys, cleared.
+    /// Returns each landing it newly reports, as branch and commit.
+    pub fn reflect_source(
+        &mut self,
+        source: &str,
+        scopes: &[String],
+        current: BTreeMap<String, Reported>,
+        ctx: &Context<'_>,
+    ) -> Vec<(String, String)> {
+        let writer = ctx.source(Writer::Source, source);
+        let gone: Vec<String> = self
+            .owners
+            .iter()
+            .filter(|(held, owner)| *owner == source && !scopes.contains(held))
+            .map(|(held, _)| held.clone())
+            .collect();
+        let mut changes = Vec::new();
+        for held in gone {
+            self.owners.remove(&held);
+            changes.extend(self.held_under(&held, &BTreeSet::new()));
+            self.position = ctx.position;
+        }
+        for scope in scopes {
+            // Owning a scope is itself a change, so it is saved even before
+            // the source reports anything.
+            if self
+                .owners
+                .insert(scope.clone(), source.to_owned())
+                .as_deref()
+                != Some(source)
+            {
+                self.position = ctx.position;
+            }
+            self.rules.retain(|key, _| !covers(scope, key));
+        }
+        let mut kept = BTreeSet::new();
+        let mut landings = Vec::new();
+        for (key, report) in current {
+            if !scopes.iter().any(|scope| covers(scope, &key))
+                || substate_protocol::keys::validate_key(&key).is_err()
+            {
+                continue;
+            }
+            let same = self.entries.get(&key).is_some_and(|entry| {
+                entry.source.kind == Writer::Source
+                    && entry.source.id == source
+                    && matches!(&entry.value, Value::Custom { value, commit, detail, link }
+                        if *value == report.value && *commit == report.commit
+                            && *detail == report.detail && *link == report.link)
+            });
+            if !same {
+                if let Some(landing) = report
+                    .commit
+                    .as_deref()
+                    .and_then(|commit| crate::github::landing(&key, &report.value, commit))
+                {
+                    landings.push(landing);
+                }
+                let value = Value::Custom {
+                    value: report.value,
+                    commit: report.commit,
+                    detail: report.detail,
+                    link: report.link,
+                };
+                changes.push((key.clone(), value, report.about));
+            }
+            kept.insert(key);
+        }
+        for scope in scopes {
+            changes.extend(self.held_under(scope, &kept));
+        }
+        self.write_reflection(changes, &writer, ctx);
+        landings
+    }
+
+    /// Clears for every key under `scope` that holds a value and isn't kept.
+    fn held_under(&self, scope: &str, kept: &BTreeSet<String>) -> Vec<Change> {
+        self.entries
+            .iter()
+            .filter(|(key, entry)| {
+                covers(scope, key)
+                    && !kept.contains(*key)
+                    && !matches!(&entry.value, Value::Custom { value, .. } if value.is_null())
+            })
+            .map(|(key, _)| (key.clone(), custom(Json::Null, None), None))
+            .collect()
+    }
+
+    fn write_reflection(&mut self, changes: Vec<Change>, source: &Source, ctx: &Context<'_>) {
+        if changes.is_empty() {
+            return;
+        }
+        for (key, value, about) in changes {
+            self.publish(&key, value, source.clone(), ctx);
+            // A result about a branch and commit wakes the one session there.
+            if let Some(owner) = about.and_then(|(branch, commit)| {
+                crate::routing::owner(&branch, &commit, ctx.active).cloned()
+            }) && let Some(entry) = self.entries.get_mut(&key)
+            {
+                entry.changed.insert(owner);
+            }
+        }
+        self.evaluate(ctx);
+    }
+
     /// Say who is working, on what and where they meet, from the sessions
     /// active now. A session that ends has its key cleared.
     pub fn reflect_sessions(&mut self, ctx: &Context<'_>) {
-        self.reflect(sessions::FAMILY, sessions::project(ctx.active), ctx);
+        self.reflect(SESSIONS, sessions::project(ctx.active), ctx);
     }
 
     /// Make the keys under `substate/FAMILY/` say exactly `current`: set the
@@ -508,13 +741,7 @@ impl Store {
     /// there. A role's definition, which people set, stays. Watchers hear
     /// only what changed. Names that cannot be key words are left out.
     pub fn reflect(&mut self, family: &str, current: BTreeMap<String, BuiltIn>, ctx: &Context<'_>) {
-        let prefix = format!("{BUILT_IN}/{family}/");
-        let custom = |value, commit| Value::Custom {
-            value,
-            commit,
-            detail: None,
-            link: None,
-        };
+        let prefix = built_in_key(family, "");
         let mut changes = Vec::new();
         let mut kept = BTreeSet::new();
         for (
@@ -553,21 +780,8 @@ impl Store {
                 changes.push((key.clone(), custom(Json::Null, None), None));
             }
         }
-        if changes.is_empty() {
-            return;
-        }
-        for (key, value, about) in changes {
-            let source = ctx.source(Writer::Service, BUILT_IN_SOURCE);
-            self.publish(&key, value, source, ctx);
-            // A result about a branch and commit wakes the one session there.
-            if let Some(owner) = about.and_then(|(branch, commit)| {
-                crate::routing::owner(&branch, &commit, ctx.active).cloned()
-            }) && let Some(entry) = self.entries.get_mut(&key)
-            {
-                entry.changed.insert(owner);
-            }
-        }
-        self.evaluate(ctx);
+        let source = ctx.source(Writer::Service, BUILT_IN_SOURCE);
+        self.write_reflection(changes, &source, ctx);
     }
 
     /// The commit every input agrees on, if each holds the rule's value.
@@ -579,9 +793,7 @@ impl Store {
                 if !watches(pattern, key) || self.rules.contains_key(key) {
                     continue;
                 }
-                let Value::Custom { value, commit, .. } = &entry.value else {
-                    return None;
-                };
+                let Value::Custom { value, commit, .. } = &entry.value;
                 // A cleared key under a pattern is no longer one of its keys.
                 if value.is_null() && is_pattern(pattern) {
                     continue;
@@ -641,15 +853,27 @@ impl Store {
     fn publish(&mut self, key: &str, value: Value, source: Source, ctx: &Context<'_>) {
         let own = |id: &SessionId| source.kind == Writer::Session && source.id == id.0;
         let mut changed = BTreeSet::new();
-        // Watchers hear the change.
+        // Watchers hear the change, and stop watching the names they
+        // watched only until one woke them.
         for id in ctx.active.keys() {
-            if !own(id)
-                && self
-                    .subscriptions
-                    .get(id)
-                    .is_some_and(|keys| keys.iter().any(|pattern| watches(pattern, key)))
-            {
-                changed.insert(id.clone());
+            let Some(watched) = self.subscriptions.get_mut(id) else {
+                continue;
+            };
+            if own(id) || !watched.iter().any(|pattern| watches(pattern, key)) {
+                continue;
+            }
+            changed.insert(id.clone());
+            if let Some(marked) = self.once.get_mut(id) {
+                marked.retain(|pattern| {
+                    let done = watches(pattern, key);
+                    if done {
+                        watched.remove(pattern);
+                    }
+                    !done
+                });
+                if marked.is_empty() {
+                    self.once.remove(id);
+                }
             }
         }
         let old = self.entries.remove(key);
@@ -666,6 +890,7 @@ impl Store {
                 introduced: BTreeMap::new(),
                 noted: BTreeSet::new(),
                 tells: None,
+                messages: None,
             },
         );
     }

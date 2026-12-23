@@ -4,7 +4,7 @@ use super::{Located, MAX_BYTES, MAX_WORKFLOWS, Report, actions, scripts};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use substate_client::workflow::{Relation, id};
 
 const PACKAGE: &str = "package.json";
@@ -16,19 +16,9 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 pub(crate) fn git_bounded(root: &Path, args: &[&str], limit: u64) -> Option<String> {
-    let mut child = Command::new("git")
-        .current_dir(root)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH")?)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .args(["--no-replace-objects", "--no-optional-locks"])
+    let mut child = substate_observation::isolated_git(root)?
         .args(args)
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .ok()?;
     let mut output = String::new();

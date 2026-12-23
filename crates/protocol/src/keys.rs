@@ -10,7 +10,7 @@ pub enum Operation {
     /// Any JSON value. Null clears the key and keeps its version.
     Set {
         key: String,
-        // A webhook's delivery sends a word as `status`.
+        // Older writers send a word as `status`.
         #[serde(alias = "status")]
         value: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -28,11 +28,56 @@ pub enum Operation {
         #[serde(default)]
         is: serde_json::Value,
     },
+    /// Watch `keys` until the session ends, or with `once` only until a
+    /// change to one of them wakes the session.
     Subscribe {
         keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once: bool,
+    },
+    /// Stop watching exactly these names. The answer is a record for each
+    /// one the session didn't watch.
+    Unsubscribe {
+        keys: Vec<String>,
+    },
+    /// A short line for another session, by the name in its
+    /// `substate/sessions/` key. Its listener wakes once to read it.
+    Tell {
+        to: String,
+        text: String,
     },
     End,
 }
+
+/// A line one session told another, kept in the recipient's
+/// `substate/sessions/NAME/messages` key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub position: u64,
+    /// The sender, by the name in its `substate/sessions/` key.
+    pub from: String,
+    /// The branch the sender was on, which says whose work it speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub text: String,
+}
+
+impl Message {
+    /// What a messages key holds, oldest first.
+    #[must_use]
+    pub fn list(value: &Json) -> Vec<Self> {
+        serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+
+    /// The value a messages key holds for this list.
+    #[must_use]
+    pub fn value(list: &[Self]) -> Json {
+        serde_json::to_value(list).unwrap_or_default()
+    }
+}
+
+/// The longest line `substate tell` sends.
+pub const MAX_MESSAGE: usize = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -62,6 +107,7 @@ pub struct Source {
 #[serde(rename_all = "snake_case")]
 pub enum Writer {
     Session,
+    /// The deploy webhook, removed 23 Dec 2026, in older records.
     Webhook,
     Service,
     /// An integration source, writing the keys its grant names.
@@ -81,6 +127,10 @@ pub struct Notice {
     /// cursor, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub told: Vec<crate::Told>,
+    /// On a session's own messages key, the lines others told it since its
+    /// cursor, oldest first. Older clients see only the key's change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<Message>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,12 +140,6 @@ pub enum Kind {
     Changed,
     /// A change that rides along with the session's next wake.
     Noted,
-}
-
-/// A webhook's status stays one short lowercase word.
-#[must_use]
-pub fn status_word(value: &str) -> bool {
-    word(value) && value.len() <= 64
 }
 
 fn word(value: &str) -> bool {
@@ -115,16 +159,49 @@ pub fn validate_key(key: &str) -> Result<(), &'static str> {
 /// Keys under this root say what Substate itself knows: sessions, queues and
 /// checks. Anyone in the repository can read and watch them. Nobody sets them.
 pub const BUILT_IN: &str = "substate";
+/// The built-in family of sessions: `substate/sessions/NAME` and its parts.
+pub const SESSIONS: &str = "sessions";
+/// The built-in family of the roles people define: `substate/roles/NAME`.
+pub const ROLES: &str = "roles";
+/// The built-in family of keys for the default branch's checks.
+pub const CHECKS: &str = "checks";
+/// The built-in family of keys for each branch's head commit.
+pub const HEADS: &str = "heads";
 /// The built-in family GitHub's branch health is reflected into.
 pub const HEALTH: &str = "health";
+/// A session's part for what it was told that wakes it.
+pub const ADVICE: &str = "advice";
+/// A session's part for what it was told that doesn't wake it.
+pub const NOTES: &str = "notes";
+/// A session's part for the lines other sessions sent it.
+pub const MESSAGES: &str = "messages";
+
+/// The built-in key `substate/FAMILY/NAME`. With no name, the start every key
+/// of the family shares.
+#[must_use]
+pub fn built_in_key(family: &str, name: &str) -> String {
+    format!("{BUILT_IN}/{family}/{name}")
+}
+
+/// The name in a built-in key of `family`: `NAME` for `substate/FAMILY/NAME`.
+#[must_use]
+pub fn in_family<'a>(key: &'a str, family: &str) -> Option<&'a str> {
+    key.strip_prefix(BUILT_IN)?
+        .strip_prefix('/')?
+        .strip_prefix(family)?
+        .strip_prefix('/')
+}
+
+/// A session's key for one part: `substate/sessions/NAME/PART`.
+#[must_use]
+pub fn session_key(name: &str, part: &str) -> String {
+    built_in_key(SESSIONS, &format!("{name}/{part}"))
+}
 
 /// The branch a built-in health key is about, in its key's words.
 #[must_use]
 pub fn health_branch(key: &str) -> Option<&str> {
-    key.strip_prefix(BUILT_IN)?
-        .strip_prefix('/')?
-        .strip_prefix(HEALTH)?
-        .strip_prefix('/')
+    in_family(key, HEALTH)
 }
 /// Who a built-in key says set it.
 pub const BUILT_IN_SOURCE: &str = "substate";
@@ -142,6 +219,22 @@ pub struct BuiltIn {
 #[must_use]
 pub fn built_in(key: &str) -> bool {
     key.split('/').next() == Some(BUILT_IN)
+}
+
+/// Whether a grant's scope names `key`: one key, or every key under a scope
+/// that ends in `/`.
+#[must_use]
+pub fn covers(scope: &str, key: &str) -> bool {
+    match scope.strip_suffix('/') {
+        Some(_) => key.starts_with(scope),
+        None => key == scope,
+    }
+}
+
+/// Whether two scopes could name the same key.
+#[must_use]
+pub fn overlaps(a: &str, b: &str) -> bool {
+    covers(a, b) || covers(b, a)
 }
 
 pub const MAX_RULE_INPUTS: usize = 16;
@@ -166,21 +259,16 @@ pub fn validate_pattern(pattern: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Whether the name stands for more than one key. A stored name ending in
-/// `/`, as clients before 0.5.0 wrote one, stands for every key under it:
-/// a new one is refused, and one already saved keeps working.
+/// Whether the name stands for more than one key.
 #[must_use]
 pub fn is_pattern(pattern: &str) -> bool {
-    pattern.ends_with('/') || pattern.split('/').any(|part| part == "*" || part == "**")
+    pattern.split('/').any(|part| part == "*" || part == "**")
 }
 
-/// The dashboard's `watches` in substate/web/app.js says the same for the
-/// subscriptions it shows; keep the two alike.
+/// Whether a subscription to the name covers the key. In a name, `*` stands
+/// for one part and a last `**` for one part or more.
 #[must_use]
 pub fn watches(pattern: &str, key: &str) -> bool {
-    if let Some(legacy) = pattern.strip_suffix('/') {
-        return key.len() > legacy.len() && key.starts_with(pattern);
-    }
     let mut parts = key.split('/');
     for want in pattern.split('/') {
         let Some(part) = parts.next() else {
@@ -200,17 +288,28 @@ pub fn watches(pattern: &str, key: &str) -> bool {
 /// people set. Substate writes `substate/roles/NAME/work` beside it.
 #[must_use]
 pub fn role_definition(key: &str) -> Option<&str> {
-    let name = key.strip_prefix("substate/roles/")?;
+    let name = in_family(key, ROLES)?;
     crate::state::source_id(name).then_some(name)
+}
+
+/// The session a `substate/sessions/NAME/messages` key holds lines for.
+#[must_use]
+pub fn messages_of(key: &str) -> Option<&str> {
+    session_of(key, MESSAGES)
 }
 
 /// The session a `substate/sessions/NAME/advice` key tells. Its changes are
 /// the dashboard's advice history.
 #[must_use]
 pub fn advice_of(key: &str) -> Option<&str> {
-    let name = key
-        .strip_prefix("substate/sessions/")?
-        .strip_suffix("/advice")?;
+    session_of(key, ADVICE)
+}
+
+/// The session NAME in its key `substate/sessions/NAME/PART`.
+fn session_of<'a>(key: &'a str, part: &str) -> Option<&'a str> {
+    let name = in_family(key, SESSIONS)?
+        .strip_suffix(part)?
+        .strip_suffix('/')?;
     (!name.is_empty() && !name.contains('/')).then_some(name)
 }
 
@@ -225,6 +324,9 @@ pub type Json = serde_json::Value;
 pub const MAX_VALUE_BYTES: usize = 16 * 1024;
 pub const MAX_VALUE_DEPTH: usize = 16;
 const MAX_LABEL: usize = 64;
+
+/// The status of `Unsubscribe`'s answer for a name the session didn't watch.
+pub const NOT_WATCHED: &str = "not watched";
 
 /// A value on one line: a string as it is, anything else as compact JSON,
 /// clipped. A cleared key reads "cleared".
@@ -270,12 +372,31 @@ pub(crate) fn validate_value(value: &serde_json::Value) -> Result<(), &'static s
 }
 
 pub(crate) fn validate_detail(detail: Option<&str>) -> Result<(), &'static str> {
-    if detail.is_some_and(|s| {
-        s.chars().count() > 200
-            || s.contains(['\u{2028}', '\u{2029}'])
-            || s.contains(char::is_control)
-    }) {
+    if detail.is_some_and(|s| !one_line(s, 200)) {
         return Err("invalid detail");
+    }
+    Ok(())
+}
+
+fn one_line(s: &str, max: usize) -> bool {
+    s.chars().count() <= max
+        && !s.contains(['\u{2028}', '\u{2029}'])
+        && !s.contains(char::is_control)
+}
+
+/// A link a key's value points at: an http or https URL with a host, in
+/// one word.
+pub fn validate_link(url: &str) -> Result<(), &'static str> {
+    let target = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("invalid link")?;
+    if target.is_empty()
+        || target.starts_with('/')
+        || url.contains(char::is_whitespace)
+        || url.contains(char::is_control)
+    {
+        return Err("invalid link");
     }
     Ok(())
 }
@@ -314,17 +435,16 @@ impl Operation {
                 }
                 validate_detail(detail.as_deref())?;
                 if let Some(url) = link {
-                    let target = url
-                        .strip_prefix("https://")
-                        .or_else(|| url.strip_prefix("http://"))
-                        .ok_or("invalid link")?;
-                    if target.is_empty()
-                        || target.starts_with('/')
-                        || url.contains(char::is_whitespace)
-                        || url.contains(char::is_control)
-                    {
-                        return Err("invalid link");
-                    }
+                    validate_link(url)?;
+                }
+                Ok(())
+            }
+            Self::Tell { to, text } => {
+                if !word(to) {
+                    return Err("invalid session");
+                }
+                if text.trim().is_empty() || !one_line(text, MAX_MESSAGE) {
+                    return Err("a message is one line of up to 400 characters");
                 }
                 Ok(())
             }
@@ -348,7 +468,10 @@ impl Operation {
                 }
                 validate_value(is)
             }
-            Self::Subscribe { keys } => keys.iter().try_for_each(|key| validate_pattern(key)),
+            Self::Unsubscribe { keys } if keys.is_empty() => Err("name a key to stop watching"),
+            Self::Subscribe { keys, .. } | Self::Unsubscribe { keys } => {
+                keys.iter().try_for_each(|key| validate_pattern(key))
+            }
             Self::End | Self::State { key: None } => Ok(()),
         }
     }
@@ -463,10 +586,6 @@ fn one_pattern_grammar() {
         assert_eq!(watches(pattern, key), hit, "{pattern} {key}");
         assert!(validate_pattern(pattern).is_ok(), "{pattern}");
     }
-    // A pattern saved by a client before 0.5.0 still matches; a new one is
-    // refused.
-    assert!(watches("deploy/", "deploy/web/eu") && !watches("deploy/", "deploy"));
-    assert!(is_pattern("deploy/"));
     for bad in [
         "**/web",
         "deploy/**/web",

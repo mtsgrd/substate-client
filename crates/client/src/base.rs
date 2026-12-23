@@ -3,7 +3,6 @@
 //! it, so a session hears of a move before it fetches. Said when a session
 //! starts and when a watch ends: the two moments an agent looks.
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 /// What to tell session `name` if the default branch has commits its
 /// checkout lacks, naming the files both sides changed.
@@ -59,13 +58,9 @@ fn lines(text: &str) -> Vec<&str> {
 
 /// Whether git succeeded, and what it printed, trimmed.
 fn git(root: &Path, args: &[&str]) -> (bool, String) {
-    let Ok(output) = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["--no-optional-locks", "-c", "core.quotePath=false"])
+    let Ok(output) = substate_observation::git(root)
+        .args(["-c", "core.quotePath=false"])
         .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .output()
     else {
         return (false, String::new());

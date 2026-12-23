@@ -1,10 +1,10 @@
 //! Explicit, local setup. Neither command needs a login or a running daemon.
+use crate::update::trusted;
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 
@@ -13,6 +13,11 @@ const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.7.0
+    (
+        14892,
+        "6eb478dda2a9b3e67dc4af74d529f1444ac12c79ccaa37d511e6e7c33a115b28",
+    ),
     // 0.6.0
     (
         12554,
@@ -124,10 +129,6 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
     }
 }
 
-fn trusted(meta: &fs::Metadata) -> bool {
-    meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
-}
-
 // Check each component before descending. Never follow a symlink, take over
 // a shared directory or adjust permissions on the user's existing files.
 fn directory(path: &Path, create: bool) -> io::Result<bool> {
@@ -167,29 +168,17 @@ fn manage(config: &Path, root: &Path, action: Action) -> io::Result<&'static str
     update(&folder, action, RELEASED)
 }
 
-// Only a candidate for an older release needs the platform checksum tool.
-// Pass an open file, never a path or a command from the working directory.
+// Whether `file` is a guide a release shipped. Only one of a released
+// guide's size is read for its checksum.
 fn previous(file: &Path, len: u64, releases: &[(u64, &str)]) -> io::Result<bool> {
     if !releases.iter().any(|&(size, _)| size == len) {
         return Ok(false);
     }
-    let mut checksum = if cfg!(target_os = "macos") {
-        let mut cmd = Command::new("/usr/bin/shasum");
-        cmd.args(["-a", "256"]);
-        cmd
-    } else {
-        Command::new("/usr/bin/sha256sum")
-    };
-    let output = checksum.env_clear().stdin(fs::File::open(file)?).output()?;
-    let digest = output
-        .stdout
-        .split(|&b| b == b' ')
-        .next()
-        .unwrap_or_default();
-    Ok(output.status.success()
-        && releases
-            .iter()
-            .any(|&(size, sha)| size == len && sha.as_bytes() == digest))
+    let digest = ring::digest::digest(&ring::digest::SHA256, &fs::read(file)?);
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(releases
+        .iter()
+        .any(|&(size, sha)| size == len && sha == hex))
 }
 
 fn update(folder: &Path, action: Action, releases: &[(u64, &str)]) -> io::Result<&'static str> {

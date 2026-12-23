@@ -5,11 +5,11 @@ use substate_protocol::Lines;
 
 /// At each boundary, the first report of the run starting there, or a gap.
 /// Only active coverage has an age. Dropping and re-adding a line resets it.
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Ranges(BTreeMap<u32, Option<u64>>);
 
 impl Ranges {
-    pub(super) fn new(lines: Vec<Lines>, previous: Option<&Self>, position: u64) -> Self {
+    pub(super) fn new(lines: &[Lines], previous: Option<&Self>, position: u64) -> Self {
         // Count coverage because a snapshot can contain overlapping, out-of-order
         // or repeated ranges. Split at old boundaries to preserve continuous runs.
         let mut edges = BTreeMap::<u32, i64>::new();
@@ -60,6 +60,31 @@ impl Ranges {
             }
         }
         result
+    }
+
+    /// The covered lines as maximal runs, whatever their ages.
+    pub(super) fn runs(&self) -> Vec<Lines> {
+        let mut runs = Vec::new();
+        let mut start = None;
+        for (&line, first) in &self.0 {
+            match (start, first.is_some()) {
+                (None, true) => start = Some(line),
+                (Some(from), false) => {
+                    runs.push(Lines {
+                        start: (from + 1).try_into().unwrap(),
+                        end: line.try_into().unwrap(),
+                    });
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        runs
+    }
+
+    /// The age of the oldest covered line.
+    pub(super) fn oldest(&self) -> Option<u64> {
+        self.0.values().flatten().copied().min()
     }
 
     pub(super) fn first(&self, line: NonZeroU32) -> Option<u64> {

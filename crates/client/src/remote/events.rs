@@ -1,7 +1,7 @@
 //! Each stream has a dedicated agent so its owner can interrupt
 //! an in-flight TLS read without closing any ordinary service exchanges.
 use super::{Remote, pairing, wire};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use substate_protocol::SessionId;
@@ -40,18 +40,9 @@ impl Remote {
         endpoint: &str,
         request: &impl serde::Serialize,
     ) -> Result<impl BufRead, &'static str> {
-        let response = self
-            .transport
-            .send(endpoint, request, Some(&self.token), true)?;
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(';').next());
-        if response.status() != 200 || mime != Some("text/event-stream") {
-            return Err("expected an event stream");
-        }
-        Ok(BufReader::new(response.into_body().into_reader()))
+        self.transport
+            .stream(endpoint, request, &self.token, "text/event-stream")?
+            .ok_or("expected an event stream")
     }
 
     pub fn subscribe(&self, sessions: Vec<SessionId>, sink: UnixStream) -> io::Result<EventStream> {
@@ -124,7 +115,7 @@ fn revoked(mut input: impl BufRead, mut sink: impl Write) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::{
-        io::Cursor,
+        io::{BufReader, Cursor},
         net::{TcpListener, TcpStream},
         time::Duration,
     };
@@ -180,7 +171,8 @@ mod tests {
             headers.contains(&"accept: text/event-stream".into()),
             stream
         );
-        assert_eq!(headers.contains(&"x-substate: 1".into()), paired);
+        let (name, value) = wire::GUARD;
+        assert_eq!(headers.contains(&format!("{name}: {value}")), paired);
         let body = serde_json::to_vec(body).unwrap();
         assert!(headers.contains(&format!("content-length: {}", body.len())));
         let mut bytes = vec![0; body.len()];

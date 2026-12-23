@@ -6,9 +6,7 @@ use super::{GitObserver, Observer, change_channel};
 use notify::{Event, EventKind, event::Flag};
 use substate_protocol::{Lines, WorkingSet};
 
-#[path = "../../../../tests/fixtures/worktrees.rs"]
-mod worktrees;
-use worktrees::{FILE, ORIGINAL, Repo, git};
+use crate::worktrees::{FILE, ORIGINAL, Repo, git};
 
 mod bases;
 mod labels;
@@ -293,6 +291,23 @@ fn branch_head_and_tracking_changes_wake_without_range_changes() {
 }
 
 #[test]
+fn sha256_checkouts_report_their_github_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    git(root, &["init", "--object-format=sha256", "-b", "main"]);
+    git(root, &["commit", "--allow-empty", "-m", "base"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &["remote", "add", "origin", "git@github.com:Me/Project.git"],
+    );
+    git(root, &["update-ref", "refs/remotes/origin/main", &head]);
+    git(root, &["remote", "set-head", "origin", "main"]);
+    let (_, work) = next(GitObserver::from_remote_default(root).unwrap());
+    assert_eq!(work.git.unwrap().head, head);
+}
+
+#[test]
 fn changing_the_local_choice_switches_both_fork_identity_and_default() {
     let repo = Repo::new();
     repo.write("old", "new\n");
@@ -464,12 +479,9 @@ mod live {
         assert_eq!(linked.root(), repo.linked.canonicalize().unwrap());
         assert_eq!(primary.repository(), linked.repository());
         let id = linked.repository().clone();
-        assert!(
-            id.0.strip_prefix("local-")
-                .unwrap()
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit())
-        );
+        assert!(substate_protocol::is_object_id(
+            id.0.strip_prefix("local-").unwrap()
+        ));
         let initial = receive(&mut linked).unwrap();
         assert_eq!(initial.base, repo.base);
         assert!(initial.git.is_none());

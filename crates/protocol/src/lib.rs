@@ -109,6 +109,10 @@ pub struct WorkingSet {
     /// The checked-out branch, so advice to others can name this work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// The branch `base` follows, by name: the remote's default branch, onto
+    /// which a landing reported to `land/BRANCH` lands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
     /// Commits on the branch beyond `base`, newest first and at most
     /// `MAX_COMMITS`. A branch holding the commit that last changed a path
     /// on another is built on it there, so the two don't compete.
@@ -153,36 +157,26 @@ impl WorkingSet {
         if let Some(context) = &self.git {
             context.validate()?;
         }
-        if self.commits.len() > MAX_COMMITS
-            || self
-                .commits
-                .iter()
-                .any(|commit| !matches!(commit.len(), 40 | 64) || !is_lower_hex(commit))
-        {
+        if self.commits.len() > MAX_COMMITS || self.commits.iter().any(|c| !is_object_id(c)) {
             return Err("invalid branch commits");
         }
         for (path, commit) in &self.origins {
-            if !self.files.contains_key(path)
-                || !matches!(commit.len(), 40 | 64)
-                || !is_lower_hex(commit)
-            {
+            if !self.files.contains_key(path) || !is_object_id(commit) {
                 return Err("invalid path origin");
             }
         }
         for (path, commit) in &self.bases {
-            if !matches!(self.files.get(path), Some(Some(_)))
-                || !matches!(commit.len(), 40 | 64)
-                || !is_lower_hex(commit)
-            {
+            if !matches!(self.files.get(path), Some(Some(_))) || !is_object_id(commit) {
                 return Err("invalid path base");
             }
         }
         if !self.cherry_picks.is_empty() {
             let origins: std::collections::BTreeSet<_> = self.origins.values().collect();
             for (picked, source) in &self.cherry_picks {
+                // Both IDs come from one repository, so they have one length.
                 if !origins.contains(picked)
                     || source.len() != picked.len()
-                    || !is_lower_hex(source)
+                    || !is_object_id(source)
                     || self.cherry_picks.contains_key(source)
                 {
                     return Err("invalid cherry-pick source");
@@ -191,8 +185,7 @@ impl WorkingSet {
         }
         for (path, rebased) in &self.rebased {
             if !matches!(self.files.get(path), Some(Some(lines)) if lines.len() == rebased.lines.len())
-                || !matches!(rebased.base.len(), 40 | 64)
-                || !is_lower_hex(&rebased.base)
+                || !is_object_id(&rebased.base)
                 || rebased.lines.iter().any(|r| r.start > r.end)
             {
                 return Err("invalid rebased ranges");
@@ -236,9 +229,8 @@ pub struct Signal {
     pub lines: Option<Lines>,
     /// The other session, by the name in its `substate/sessions/` key: on
     /// yield advice the one that goes first, on a possible overlap or a note
-    /// the one on the other side. None when it reported no name. Clients up
-    /// to 0.5.0 read it as `leader`, on yields only.
-    #[serde(default, rename = "leader", skip_serializing_if = "Option::is_none")]
+    /// the one on the other side. None when it reported no name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other: Option<String>,
     /// The other session's branch, when its checkout is on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +243,31 @@ pub struct Signal {
     /// changed since: the recipient should rebase onto it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rebase: bool,
+    /// A yield to a session whose branch is pushed: the recipient can build
+    /// on it and land right after it, instead of waiting for it to land.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pushed: bool,
+    /// The recipient already waits, and this changes only whom it waits for
+    /// or frees part of what it waits on: it rides along with the
+    /// recipient's next wake instead of waking it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+    /// On a yield to a pushed branch, when several pushed branches are
+    /// ahead of the recipient or under its own: which one to build on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_on: Option<BuildOn>,
+}
+
+/// Which of several pushed branches a session should build on.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildOn {
+    /// This yield's leader, which holds the others.
+    This,
+    /// Another pushed branch, which holds this yield's leader.
+    Other(String),
+    /// None yet: no one of them holds all the others.
+    Neither,
 }
 
 /// One thing Substate told a session, kept in its `substate/sessions/NAME/advice`
@@ -322,18 +339,19 @@ impl Batch {
     pub fn told(name: &str, position: u64, told: Vec<Told>) -> Self {
         let (advice, notes): (Vec<_>, Vec<_>) = told.into_iter().partition(Told::wakes);
         let keys = [
-            ("notes", notes, keys::Kind::Noted),
-            ("advice", advice, keys::Kind::Changed),
+            (keys::NOTES, notes, keys::Kind::Noted),
+            (keys::ADVICE, advice, keys::Kind::Changed),
         ]
         .into_iter()
         .filter(|(_, told, _)| !told.is_empty())
-        .map(|(family, told, kind)| keys::Notice {
+        .map(|(part, told, kind)| keys::Notice {
             position: told.iter().map(Told::position).max().unwrap_or(position),
-            key: format!("{}/sessions/{name}/{family}", keys::BUILT_IN),
+            key: keys::session_key(name, part),
             status: Told::status(&told),
             kind,
             commit: None,
             told,
+            messages: Vec::new(),
         })
         .collect();
         Self { keys, position }
@@ -434,6 +452,21 @@ pub fn validate_session_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// What may identify a session on the wire, where it is one path segment: at most 128
+/// ASCII letters, digits, dots, underscores and hyphens, and neither `.` nor `..`. Every
+/// session name is one.
+pub fn validate_session_id(id: &str) -> Result<(), &'static str> {
+    if matches!(id, "" | "." | "..")
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err("invalid session id");
+    }
+    Ok(())
+}
+
 /// How many of a branch's commits a report lists.
 pub const MAX_COMMITS: usize = 128;
 
@@ -481,6 +514,16 @@ fn a_session_name_is_one_shell_word() {
 }
 
 #[test]
+fn a_session_id_is_one_path_segment() {
+    for id in ["login", "auto-0f3a", "v1.2_x", "..a", &"x".repeat(128)] {
+        assert!(validate_session_id(id).is_ok());
+    }
+    for id in ["", ".", "..", "a/b", "a b", "a%2F", "é", &"x".repeat(129)] {
+        assert!(validate_session_id(id).is_err());
+    }
+}
+
+#[test]
 fn personal_labels_are_bounded() {
     for name in ["repo", "owner/my_repo-1.0"] {
         assert!(validate_repository_name(name).is_ok());
@@ -521,6 +564,13 @@ pub fn is_object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && is_lower_hex(id)
 }
 
+/// Git's null object ID, all zeros at either length, which names no object:
+/// what a push that creates a branch starts from and one that deletes it ends at.
+#[must_use]
+pub fn is_null_object_id(id: &str) -> bool {
+    is_object_id(id) && id.bytes().all(|b| b == b'0')
+}
+
 pub(crate) fn is_lower_hex(value: &str) -> bool {
     value
         .bytes()
@@ -534,6 +584,45 @@ pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+/// Wall time read once at the start, then carried on by the monotonic clock,
+/// so a process's times never step back when the system clock is set.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    started: std::time::Duration,
+    start: std::time::Instant,
+}
+
+impl Clock {
+    /// Start a clock at the current wall time.
+    ///
+    /// # Errors
+    /// Returns an error if the system clock is set before 1970.
+    pub fn start() -> Result<Self, std::time::SystemTimeError> {
+        Ok(Self {
+            started: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?,
+            start: std::time::Instant::now(),
+        })
+    }
+
+    /// The wall time it started at, since the Unix epoch.
+    #[must_use]
+    pub fn started(&self) -> std::time::Duration {
+        self.started
+    }
+
+    /// The time since it started.
+    #[must_use]
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.start.elapsed()
+    }
+
+    /// Now, since the Unix epoch: the start's wall time and the time since.
+    #[must_use]
+    pub fn now(&self) -> std::time::Duration {
+        self.started + self.elapsed()
+    }
 }
 
 #[test]
@@ -551,6 +640,7 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         rebased: Default::default(),
         pushed: false,
         branch: None,
+        default_branch: None,
         commits: Vec::new(),
         origins: BTreeMap::new(),
         files: BTreeMap::from([("a".into(), None)]),

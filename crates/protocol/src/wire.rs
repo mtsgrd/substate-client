@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 /// Operator-only endpoint. Paired machines use `pairing::STREAM`.
 pub const STREAM: &str = "/v1/stream/events";
 
+/// What Substate's own clients send with every write and a cross-site form cannot, as a
+/// header's name and value.
+pub const GUARD: (&str, &str) = ("x-substate", "1");
+
 pub const SNAPSHOTS: &str = "/v1/stream/snapshots";
 pub const NDJSON: &str = "application/x-ndjson";
 

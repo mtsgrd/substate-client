@@ -1,19 +1,13 @@
 use super::*;
+use crate::testing::{lines, working_set};
 use Status::*;
 use substate_protocol::github::Kind;
-use substate_protocol::{Lines, ReportId, github::GitContext};
+use substate_protocol::{Lines, github::GitContext};
 
 const HEALTH: &str = "substate/health/trunk";
 
 fn session(name: &str) -> SessionId {
     SessionId(name.into())
-}
-
-fn lines(start: u32, end: u32) -> Lines {
-    Lines {
-        start: start.try_into().unwrap(),
-        end: end.try_into().unwrap(),
-    }
 }
 
 fn files(paths: &[&str]) -> BTreeMap<String, Option<Vec<Lines>>> {
@@ -25,26 +19,13 @@ fn files(paths: &[&str]) -> BTreeMap<String, Option<Vec<Lines>>> {
 
 fn work(branch: &str, head: &str, paths: &[&str]) -> WorkingSet {
     WorkingSet {
-        repository_name: None,
-        task_title: None,
-        session_name: None,
-        insertions: Default::default(),
-        cherry_picks: Default::default(),
-        bases: BTreeMap::new(),
-        rebased: Default::default(),
-        pushed: false,
-        branch: None,
-        commits: Vec::new(),
-        origins: BTreeMap::new(),
         git: Some(GitContext {
             slug: "Org/Repo".into(),
             branch: Some(branch.into()),
             head: head.into(),
             upstream_head: None,
         }),
-        report: ReportId("local".into()),
-        base: "base".into(),
-        files: files(paths),
+        ..working_set("local", "base", files(paths))
     }
 }
 
@@ -199,6 +180,24 @@ fn a_feature_result_is_about_its_head_and_tells_no_one_else() {
     }
     assert_eq!(record(&mut state, "push/x").position, 5);
 }
+
+#[test]
+fn a_branch_name_too_long_or_folded_onto_another_gets_no_keys() {
+    let mut state = State::default();
+    let active = Active::new();
+    let long = format!("{}/{}", "a".repeat(90), "b".repeat(90));
+    for (position, branch) in [(1, "Topic"), (2, "topic"), (3, long.as_str()), (4, "trunk")] {
+        let head = format!("head{position}");
+        state.apply(&push(branch, "base", &head, &[]), position, &active);
+    }
+    // Head and health keys are named alike: the first of two names that
+    // fold together keeps the key.
+    for keys in [state.head_keys(), state.health_keys()] {
+        assert_eq!(keys.keys().collect::<Vec<_>>(), ["topic", "trunk"]);
+        assert_eq!(keys["topic"].commit.as_deref(), Some("head1"));
+    }
+}
+
 #[test]
 fn checks_may_precede_a_push_but_cannot_advance_or_rewind_the_head() {
     let active = Active::from([(session("target"), work("trunk", "b", &[]))]);
@@ -372,19 +371,21 @@ fn a_head_stuck_on_another_branch_commit_moves_on_the_next_push() {
 
 #[test]
 fn deleting_a_ref_clears_its_health_until_it_is_recreated() {
-    let mut state = State::default();
     let active = Active::from([(session("a"), work("trunk", "bad", &[]))]);
-    let zero = "0".repeat(40);
     let initial = push("trunk", "base", "bad", &[]);
-    state.apply(&initial, 1, &active);
-    state.apply(&check("trunk", "bad", "ci", Failed, 1), 2, &active);
-    state.apply(&push("trunk", "bad", &zero, &[]), 3, &active);
-    assert!(state.apply(&initial, 4, &active).is_empty());
-    assert!(!state.health_keys().contains_key("trunk"));
-    assert!(state.records(Some("substate/heads/trunk")).is_empty());
-    assert_eq!(record(&mut state, "push/bad").status, Failed);
-    state.apply(&push("trunk", &zero, "new", &[]), 5, &active);
-    assert_eq!(record(&mut state, "substate/heads/trunk").head, "new");
+    // Git's null ID: 40 zeros, or 64 in a SHA-256 repository.
+    for zero in ["0".repeat(40), "0".repeat(64)] {
+        let mut state = State::default();
+        state.apply(&initial, 1, &active);
+        state.apply(&check("trunk", "bad", "ci", Failed, 1), 2, &active);
+        state.apply(&push("trunk", "bad", &zero, &[]), 3, &active);
+        assert!(state.apply(&initial, 4, &active).is_empty());
+        assert!(!state.health_keys().contains_key("trunk"));
+        assert!(state.records(Some("substate/heads/trunk")).is_empty());
+        assert_eq!(record(&mut state, "push/bad").status, Failed);
+        state.apply(&push("trunk", &zero, "new", &[]), 5, &active);
+        assert_eq!(record(&mut state, "substate/heads/trunk").head, "new");
+    }
 }
 
 #[test]

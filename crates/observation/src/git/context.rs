@@ -5,7 +5,7 @@ use super::{CheckoutState, invalid_git_output, optional_output, output, utf8};
 use std::io;
 use std::path::Path;
 use substate_protocol::github::GitContext;
-use substate_protocol::validate_repository_name;
+use substate_protocol::{is_object_id, validate_repository_name};
 
 /// Actionable setup failures. No repository data is embedded in an issue.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,9 +50,12 @@ pub(crate) enum Comparison {
     Automatic,
 }
 
-pub(super) struct Selection {
+pub(crate) struct Selection {
     pub base: String,
     remote: Option<String>,
+    /// The branch the base follows, by name, unless the base was given: the
+    /// remote's default or local main.
+    pub branch: Option<String>,
 }
 
 impl Comparison {
@@ -71,25 +74,30 @@ impl Comparison {
         selected.merge_base(dir, &head).map(drop)
     }
 
-    pub(super) fn resolve(&self, dir: &Path) -> io::Result<Selection> {
+    pub(crate) fn resolve(&self, dir: &Path) -> io::Result<Selection> {
         let remote = selected_remote(dir)?;
-        let base = match (self, remote.as_deref()) {
-            (Self::Explicit(name), _) => name.clone(),
+        let (base, branch) = match (self, remote.as_deref()) {
+            (Self::Explicit(name), _) => (name.clone(), None),
             (_, Some(name)) => {
                 let prefix = format!("refs/remotes/{name}/");
                 let head = format!("{prefix}HEAD");
                 let target = optional_output(dir, &["symbolic-ref", "--quiet", &head])?;
-                if !target.is_some_and(|t| t.starts_with(prefix.as_bytes())) {
+                let Some(branch) = target
+                    .as_deref()
+                    .and_then(|t| t.strip_prefix(prefix.as_bytes()))
+                else {
                     return Err(SetupIssue::RemoteHead.error());
-                }
-                head
+                };
+                let branch = str::from_utf8(branch).ok().map(|b| b.trim_end().to_owned());
+                (head, branch)
             }
             (Self::Automatic, None) => {
-                let main = "refs/heads/main";
-                if optional_output(dir, &["show-ref", "--verify", "--quiet", main])?.is_none() {
+                let main = "main";
+                let base = format!("refs/heads/{main}");
+                if optional_output(dir, &["show-ref", "--verify", "--quiet", &base])?.is_none() {
                     return Err(SetupIssue::LocalMain.error());
                 }
-                main.to_owned()
+                (base, Some(main.to_owned()))
             }
             (Self::Remote, None) => {
                 return Err(io::Error::new(
@@ -98,7 +106,11 @@ impl Comparison {
                 ));
             }
         };
-        Ok(Selection { base, remote })
+        Ok(Selection {
+            base,
+            remote,
+            branch,
+        })
     }
 }
 
@@ -116,20 +128,7 @@ fn local_value(dir: &Path, key: &str) -> io::Result<Option<String>> {
 
 /// The comparison branch for role instructions, using the observer's remote selection.
 pub fn default_branch(dir: &Path) -> Option<String> {
-    let selection = Comparison::Automatic.resolve(dir).ok()?;
-    if let Some(remote) = selection.remote {
-        let reference =
-            optional_output(dir, &["symbolic-ref", "--quiet", &selection.base]).ok()??;
-        return std::str::from_utf8(&reference)
-            .ok()?
-            .trim_end()
-            .strip_prefix(&format!("refs/remotes/{remote}/"))
-            .map(str::to_owned);
-    }
-    selection
-        .base
-        .strip_prefix("refs/heads/")
-        .map(str::to_owned)
+    Comparison::Automatic.resolve(dir).ok()?.branch
 }
 
 fn selected_remote(dir: &Path) -> io::Result<Option<String>> {
@@ -184,7 +183,7 @@ impl Selection {
             return Ok(None);
         };
 
-        if !is_sha1(&state.head) {
+        if !is_object_id(&state.head) {
             return Ok(None);
         }
         let reference = utf8(&state.reference)?;
@@ -201,10 +200,6 @@ impl Selection {
             upstream_head,
         }))
     }
-}
-
-fn is_sha1(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn tracking_head(dir: &Path, remote: &str, reference: &str) -> io::Result<Option<String>> {
@@ -224,7 +219,7 @@ fn tracking_head(dir: &Path, remote: &str, reference: &str) -> io::Result<Option
     if name != remote || !tracking.starts_with(&format!("refs/remotes/{remote}/")) {
         return Ok(None);
     }
-    Ok(commit_at(dir, tracking)?.filter(|oid| is_sha1(oid)))
+    Ok(commit_at(dir, tracking)?.filter(|oid| is_object_id(oid)))
 }
 
 fn commit_at(dir: &Path, reference: &str) -> io::Result<Option<String>> {

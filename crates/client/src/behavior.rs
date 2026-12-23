@@ -309,6 +309,7 @@ mod tests {
             rebased: Default::default(),
             pushed: false,
             branch: None,
+            default_branch: None,
             commits: Vec::new(),
             origins: Default::default(),
             report: ReportId("private-report".into()),
@@ -328,6 +329,9 @@ mod tests {
             branch: None,
             repeat: false,
             rebase: false,
+            pushed: false,
+            waiting: false,
+            build_on: None,
         }
     }
 

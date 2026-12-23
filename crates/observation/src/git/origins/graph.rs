@@ -1,7 +1,6 @@
 //! A bounded commit graph with one explicit tree comparison per parent.
 //! Missing edges, including history outside the window, are never proof.
 use super::{Change, Scan, git, utf8};
-use crate::git::output;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
@@ -27,22 +26,22 @@ struct Entry<'a> {
 const COMMITS: usize = substate_protocol::MAX_COMMITS;
 
 pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
-    let commits = output(
-        root,
-        &[
-            "--no-replace-objects",
+    let listed = git(root)
+        .args([
             "rev-list",
             "--parents",
             &format!("--max-count={COMMITS}"),
             &format!("{base}..{head}"),
             "--",
-        ],
-    )
-    .ok()?;
+        ])
+        .output()
+        .ok()
+        .filter(|listed| listed.status.success())?;
+    let commits = utf8(&listed.stdout).ok()?;
     // Ask Git for explicit pairs. A combined merge diff omits paths taken
     // unchanged from either side. An empty parent diff also matters.
     let mut edges = String::new();
-    for line in utf8(&commits).ok()?.lines() {
+    for line in commits.lines() {
         let mut ids = line.split_ascii_whitespace();
         let id = ids.next()?;
         for parent in ids {
@@ -57,8 +56,7 @@ pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
         .flat_map(|parent| parent.changed.keys().copied())
         .collect();
     Some(Scan {
-        commits: utf8(&commits)
-            .ok()?
+        commits: commits
             .lines()
             .filter_map(|line| line.split_ascii_whitespace().next())
             .map(str::to_owned)
@@ -68,7 +66,7 @@ pub(super) fn history(root: &Path, base: &str, head: &str) -> Option<Scan> {
             .filter_map(|path| Some(((*path).to_owned(), resolve(&graph, head, path)?)))
             .collect(),
         touched: paths.iter().map(|path| (*path).to_owned()).collect(),
-        complete: utf8(&commits).ok()?.lines().count() < COMMITS,
+        complete: commits.lines().count() < COMMITS,
     })
 }
 
@@ -98,7 +96,7 @@ fn comparisons(root: &Path, ids: BTreeSet<&str>) -> Option<(String, Vec<u8>)> {
         return None;
     }
     let mut cmd = git(root);
-    cmd.args(["--no-replace-objects", "rev-list", "--no-walk", "--parents"])
+    cmd.args(["rev-list", "--no-walk", "--parents"])
         .args(ids)
         .arg("--");
     let rows = bounded(&mut cmd, "")?;
@@ -166,21 +164,10 @@ fn replayed(root: &Path, local: &Entry, main: &Entry, budget: &mut usize) -> boo
     *budget -= 1;
     let merge = |ours: &str, ancestor: &str, theirs: &str, expected: &str| {
         let merged = bounded(
-            git(root).args([
-                "--no-replace-objects",
-                "merge-file",
-                "--object-id",
-                "-p",
-                ours,
-                ancestor,
-                theirs,
-            ]),
+            git(root).args(["merge-file", "--object-id", "-p", ours, ancestor, theirs]),
             "",
         )?;
-        let published = bounded(
-            git(root).args(["--no-replace-objects", "cat-file", "blob", expected]),
-            "",
-        )?;
+        let published = bounded(git(root).args(["cat-file", "blob", expected]), "")?;
         Some(merged == published)
     };
     // Undoing the topic must also reproduce the upstream parent. This
@@ -192,7 +179,6 @@ fn replayed(root: &Path, local: &Entry, main: &Entry, budget: &mut usize) -> boo
 fn compare(root: &Path, edges: &str) -> Option<Vec<u8>> {
     let mut cmd = git(root);
     cmd.args([
-        "--no-replace-objects",
         "diff-tree",
         "--stdin",
         "--always",

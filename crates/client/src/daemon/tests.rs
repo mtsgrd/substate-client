@@ -4,10 +4,12 @@ use super::*;
 use crate::exchange;
 use std::fs;
 use std::io::Write;
+use std::panic;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Instant;
 use substate_protocol::github::{Kind, Notice, Operation, Record, Status};
 use substate_protocol::{
     Advice, Registration, Signal, Told, WorkingSet, diagnostics::Diagnostic, keys,
@@ -32,9 +34,78 @@ struct TestService {
     sender: Arc<Mutex<Option<UnixStream>>>,
     reports: mpsc::Sender<(SessionId, WorkingSet)>,
     pending: Arc<Mutex<Option<(SessionId, Batch)>>>,
+    // Seconds the daemon's clock is ahead, as slow ticks leave it.
+    skew: Arc<AtomicU64>,
+    held: Arc<Mutex<Vec<Held>>>,
+    // Answer on the serving thread, as a service in the daemon's process.
+    inline: bool,
+    // Stall the daemon once a wait answers with a wake: the second clock
+    // read after the answer comes past a listener's whole time to confirm.
+    stall_wake: Arc<AtomicBool>,
+    stall: Arc<AtomicU64>,
+}
+
+// The next call of a kind ("tick", "keys", "wait" or "report") waits for
+// the test once it has started.
+struct Held {
+    call: &'static str,
+    running: mpsc::Sender<()>,
+    go: mpsc::Receiver<()>,
 }
 
 impl TestService {
+    fn clock(&self) -> impl FnMut() -> Duration + Send + 'static {
+        let real = session_clock().unwrap();
+        let (skew, stall) = (self.skew.clone(), self.stall.clone());
+        move || {
+            let left =
+                stall.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+            if left == Ok(1) {
+                skew.fetch_add(REQUEST_TIMEOUT.as_secs() + 1, Ordering::Relaxed);
+            }
+            real() + Duration::from_secs(skew.load(Ordering::Relaxed))
+        }
+    }
+
+    // Hold the next `call` until the sender sends or drops. The receiver
+    // hears once it has started.
+    fn hold(&self, call: &'static str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (running, started) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        self.held.lock().unwrap().push(Held {
+            call,
+            running,
+            go: wait,
+        });
+        (started, go)
+    }
+
+    // Whether this call was one held.
+    fn held(&self, call: &str) -> bool {
+        let held = {
+            let mut holds = self.held.lock().unwrap();
+            let index = holds.iter().position(|h| h.call == call);
+            index.map(|index| holds.remove(index))
+        };
+        let Some(held) = held else {
+            return false;
+        };
+        // A test that failed has dropped its ends: go on regardless.
+        let _ = held.running.send(());
+        let _ = held.go.recv();
+        true
+    }
+
+    // Wake the daemon for a tick slower than a listener's whole time to
+    // confirm, and do `during` while it runs.
+    fn slow_tick(&self, during: impl FnOnce()) {
+        let (started, go) = self.hold("tick");
+        self.invalidate();
+        started.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        during();
+        go.send(()).unwrap();
+    }
+
     fn publish(&self, id: &SessionId, position: u64) {
         *self.pending.lock().unwrap() = Some((
             id.clone(),
@@ -47,6 +118,7 @@ impl TestService {
                     status: "updated".into(),
                     commit: None,
                     told: vec![],
+                    messages: vec![],
                 }],
             },
         ));
@@ -89,6 +161,11 @@ impl TestService {
                 sender: Arc::default(),
                 streams: Arc::default(),
                 pending: Arc::default(),
+                skew: Arc::default(),
+                held: Arc::default(),
+                inline: false,
+                stall_wake: Arc::default(),
+                stall: Arc::default(),
                 reports,
             },
             rx,
@@ -116,6 +193,21 @@ impl Connection for TestService {
     fn pairing_denied(&self) -> bool {
         self.reject_wait && self.waits.load(Ordering::Relaxed) != 0
     }
+
+    // A held tick leaves the clock past a listener's whole time to confirm
+    // and finds a change.
+    fn take_changes(&mut self) -> bool {
+        if !self.held("tick") {
+            return false;
+        }
+        self.skew
+            .fetch_add(REQUEST_TIMEOUT.as_secs() + 1, Ordering::Relaxed);
+        true
+    }
+
+    fn worker(&self) -> Option<Box<dyn Service + Send>> {
+        (!self.inline).then(|| Box::new(self.clone()) as Box<dyn Service + Send>)
+    }
 }
 
 impl Service for TestService {
@@ -124,6 +216,7 @@ impl Service for TestService {
         actor: &Registration,
         op: keys::Operation,
     ) -> Result<Vec<keys::Record>, &'static str> {
+        self.held("keys");
         op.validate()?;
         self.key_calls
             .lock()
@@ -166,12 +259,14 @@ impl Service for TestService {
     }
 
     fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str> {
+        self.held("report");
         work.validate()?;
         self.reports.send((actor.session.clone(), work)).unwrap();
         Ok(1)
     }
 
     fn wait(&self, actor: &Registration, after: u64) -> Result<Option<Batch>, &'static str> {
+        self.held("wait");
         self.waits.fetch_add(1, Ordering::Relaxed);
         if let Some(reads) = &self.reads {
             reads.send(after).unwrap();
@@ -182,13 +277,17 @@ impl Service for TestService {
         if self.offline.load(Ordering::Relaxed) {
             return Err("test service disconnected");
         }
-        Ok(self
+        let batch = self
             .pending
             .lock()
             .unwrap()
             .as_ref()
             .filter(|(id, batch)| *id == actor.session && batch.position > after)
-            .map(|(_, batch)| batch.clone()))
+            .map(|(_, batch)| batch.clone());
+        if batch.is_some() && self.stall_wake.swap(false, Ordering::Relaxed) {
+            self.stall.store(2, Ordering::Relaxed);
+        }
+        Ok(batch)
     }
 }
 
@@ -199,6 +298,15 @@ struct Server<'a> {
 
 impl<'a> Server<'a> {
     fn start(dir: &Path, home: &'a Home, service: impl Connection + Send + 'static) -> Self {
+        Self::with_clock(dir, home, service, session_clock().unwrap())
+    }
+
+    fn with_clock(
+        dir: &Path,
+        home: &'a Home,
+        service: impl Connection + Send + 'static,
+        clock: impl FnMut() -> Duration + Send + 'static,
+    ) -> Self {
         let local = Home::open(dir.to_owned()).unwrap();
         let local = if home.is_embedded() {
             local.embedded()
@@ -207,7 +315,7 @@ impl<'a> Server<'a> {
         };
         let (ready, bound) = mpsc::channel();
         let thread = thread::spawn(move || {
-            serve(local, session_clock()?, None, Mode::ZircAssisted, |_| {
+            serve(local, clock, None, Mode::Fixture, |_| {
                 ready.send(()).unwrap();
                 Ok(service)
             })
@@ -274,6 +382,9 @@ fn exercise_overlap(
         branch: None,
         repeat: false,
         rebase: false,
+        pushed: false,
+        waiting: false,
+        build_on: None,
     };
     *service.pending.lock().unwrap() = Some((
         actor.clone(),
@@ -326,7 +437,7 @@ fn check_diagnostics(server: &Server, name: &str, actor: &SessionId, work: &Work
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(events.iter().all(|d| d.mode == Mode::ZircAssisted));
+    assert!(events.iter().all(|d| d.mode == Mode::Fixture));
     assert!(
         events
             .iter()
@@ -458,6 +569,221 @@ fn losing_the_print_confirmation_does_not_repeat_a_listener() {
 }
 
 #[test]
+fn a_confirmation_arriving_after_a_slow_tick_is_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (mut service, reports) = TestService::new();
+    let (reads, cursors) = mpsc::channel();
+    let (opened, connected) = mpsc::channel();
+    service.reads = Some(reads);
+    service.opened = Some(opened);
+    let server = Server::with_clock(home.path(), &home, service.clone(), service.clock());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    let (id, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    let stream = home.connect().unwrap().unwrap();
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    let wait = Request::Session {
+        guard: Some(id.clone()),
+        fixture: false,
+        action: Action::Wait,
+        id: SessionId("a".into()),
+        dir: repo.main.clone(),
+        json: false,
+        labelled: false,
+    };
+    send(&stream, &wait).unwrap();
+    assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
+    service.publish(&id, 7);
+    // One slow tick finds the wake. The confirmation arrives during the next.
+    service.slow_tick(|| {});
+    let mut reader = std::io::BufReader::new(&stream);
+    assert!(
+        matches!(crate::read_reply(&mut reader).unwrap(), Reply::Wake(text) if text.contains("test/stream"))
+    );
+    service.slow_tick(|| send(&stream, &Request::Printed).unwrap());
+    assert!(matches!(
+        crate::read_reply(&mut reader).unwrap(),
+        Reply::Done
+    ));
+    assert!(
+        server
+            .session(Action::Read, "a", &repo.main)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(cursors.try_iter().last(), Some(7));
+}
+
+#[test]
+fn a_wake_sent_after_a_stall_still_has_its_time_to_confirm() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (mut service, reports) = TestService::new();
+    let (opened, connected) = mpsc::channel();
+    service.opened = Some(opened);
+    // Answered on the serving thread, the stall comes between the wait's
+    // answer and the wake leaving.
+    service.inline = true;
+    let server = Server::with_clock(home.path(), &home, service.clone(), service.clock());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    let (id, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    let stream = home.connect().unwrap().unwrap();
+    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    let wait = Request::Session {
+        guard: Some(id.clone()),
+        fixture: false,
+        action: Action::Wait,
+        id: SessionId("a".into()),
+        dir: repo.main.clone(),
+        json: false,
+        labelled: false,
+    };
+    send(&stream, &wait).unwrap();
+    // Saving before a wake leaves can stall past a listener's whole time
+    // to confirm, as a full flush to disk on macOS can under load.
+    service.stall_wake.store(true, Ordering::Relaxed);
+    service.publish(&id, 7);
+    service.invalidate();
+    let mut reader = std::io::BufReader::new(&stream);
+    let wake = crate::read_reply(&mut reader).unwrap();
+    assert!(matches!(wake, Reply::Wake(text) if text.contains("test/stream")));
+    // The daemon goes round again before the listener answers.
+    server.send(Request::Status).unwrap();
+    let _ = send(&stream, &Request::Printed);
+    let done = crate::read_reply(&mut reader);
+    assert!(matches!(done, Ok(Reply::Done)), "{:?}", done.err());
+}
+
+#[test]
+fn a_slow_call_holds_up_only_its_own_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    thread::scope(|scope| {
+        let (started, go) = service.hold("wait");
+        let read = scope.spawn(|| server.session(Action::Read, "a", &repo.main));
+        started.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        // Another session starts, and so reports, while a's wait is out.
+        server.session(Action::Start, "b", &repo.linked).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(read.join().unwrap().unwrap(), "");
+    });
+}
+
+#[test]
+fn a_start_outlasts_its_deadline_while_its_first_report_is_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, _reports) = TestService::new();
+    let server = Server::with_clock(home.path(), &home, service.clone(), service.clock());
+    thread::scope(|scope| {
+        let (started, go) = service.hold("report");
+        let start = scope.spawn(|| server.session(Action::Start, "a", &repo.main));
+        started.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        // The start's time runs out while the service answers, and the
+        // daemon goes round meanwhile.
+        service
+            .skew
+            .fetch_add(REQUEST_TIMEOUT.as_secs() + 1, Ordering::Relaxed);
+        server.send(Request::Status).unwrap();
+        go.send(()).unwrap();
+        assert_eq!(start.join().unwrap().unwrap(), "");
+    });
+}
+
+#[test]
+fn a_stop_waits_for_the_calls_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    // Connected first, the daemon has taken it in before the command.
+    let stop = home.connect().unwrap().unwrap();
+    stop.set_read_timeout(Some(REQUEST_TIMEOUT)).unwrap();
+    let read = Action::Keys(keys::Operation::State {
+        key: Some("test/stop".into()),
+    });
+    thread::scope(|scope| {
+        let (started, go) = service.hold("keys");
+        let command = scope.spawn(|| server.session(read, "a", &repo.main));
+        started.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        // The stop waits to be read before the command's answer exists,
+        // and a peer comes before an answer.
+        send(&stop, &Request::Stop).unwrap();
+        go.send(()).unwrap();
+        assert!(command.join().unwrap().is_ok());
+        let mut reader = std::io::BufReader::new(&stop);
+        assert!(matches!(crate::read_reply(&mut reader), Ok(Reply::Done)));
+    });
+}
+
+#[test]
+fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repo::new();
+    let (service, _reports) = TestService::new();
+    let calls = Calls::new().unwrap();
+    let mut daemon = Daemon {
+        scenario: None,
+        live: Live::default(),
+        service: service.clone(),
+        names: Names::new(calls.waker()),
+        calls,
+        state: State::load(&dir.path().join("live.json"), None, Duration::ZERO).unwrap(),
+        path: None,
+        trace: Trace::new(Mode::SubstateOnly, Duration::ZERO),
+    };
+    let id = SessionId("a".into());
+    let (live, state) = (&mut daemon.live, &mut daemon.state);
+    live.register(state, &Action::Start, &id, &repo.main)
+        .unwrap();
+    let actor = state.sessions[&id].binding.as_ref().unwrap().actor.clone();
+    let (stream, _client) = UnixStream::pair().unwrap();
+    let mut peer = Peer::new(stream, 1, Duration::ZERO).unwrap();
+    peer.subscription = Some(Subscription {
+        id,
+        action: Action::Start,
+        offered: None,
+        names: BTreeSet::new(),
+        first: true,
+        invalidated: true,
+        subscribed: false,
+        announced: None,
+        json: false,
+        labelled: false,
+    });
+    let peers = std::slice::from_ref(&peer);
+    let late = REQUEST_TIMEOUT * 2;
+    assert_eq!(
+        daemon.deadline(peers, late, None, None),
+        Some(REQUEST_TIMEOUT)
+    );
+    let (started, go) = service.hold("wait");
+    let wait = |service: &mut dyn Service, actor: &Registration| service.wait(actor, 0);
+    let answer = |batch| Answer::Peer(1, ForPeer::Batch(batch));
+    let call = daemon
+        .calls
+        .start(&mut daemon.service, &actor, wait, answer);
+    assert!(call.is_none());
+    started.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    // Its passed deadline would otherwise wake the daemon at once, again.
+    assert_eq!(daemon.deadline(peers, late, None, None), None);
+    go.send(()).unwrap();
+}
+
+#[test]
 fn a_disconnected_terminal_cannot_follow_a_reused_name() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::open(dir.path().join("home")).unwrap();
@@ -548,7 +874,16 @@ fn live_registration_tracks_edits_recovers_cursors_and_clears_work() {
 fn idle_sessions_have_only_the_away_deadline_and_make_no_background_calls() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Repo::new();
-    let (mut service, rx) = TestService::new();
+    let (service, rx) = TestService::new();
+    let mut inline = TestService {
+        inline: true,
+        ..service.clone()
+    };
+    let mut calls = Calls::new().unwrap();
+    let mut calls = Asker {
+        service: &mut inline,
+        calls: &mut calls,
+    };
     let mut live = Live::default();
     let mut state = State::load(&dir.path().join("live.json"), None, Duration::ZERO).unwrap();
     let mut trace = Trace::new(Mode::SubstateOnly, Duration::ZERO);
@@ -562,12 +897,12 @@ fn idle_sessions_have_only_the_away_deadline_and_make_no_background_calls() {
         let timeout = Timespec::try_from(Duration::from_secs(5)).unwrap();
         assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
     }
-    live.tick(&mut state, &mut service, &mut trace, Duration::ZERO);
+    live.tick(&mut state, &mut calls, &mut trace, Duration::ZERO);
     rx.try_recv().expect("initial report");
     let grace_end = state.sessions[&id].away_at().unwrap();
     assert_eq!(live.deadline(&state, Duration::ZERO), Some(grace_end));
     for now in [grace_end / 2, grace_end, grace_end * 2] {
-        live.tick(&mut state, &mut service, &mut trace, now);
+        live.tick(&mut state, &mut calls, &mut trace, now);
     }
     assert!(service.key_calls.lock().unwrap().is_empty());
     assert_eq!(service.waits.load(Ordering::Relaxed), 0);
@@ -750,6 +1085,7 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
                     status: "ready".into(),
                     commit: None,
                     told: vec![],
+                    messages: vec![],
                 }],
                 position: 10,
             },
@@ -766,12 +1102,7 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
             .count(),
         1
     );
-    assert!(calls.contains(&(
-        actor,
-        keys::Operation::Subscribe {
-            keys: vec![key.into(), "test/build".into()]
-        }
-    )));
+    assert!(calls.contains(&(actor, watch(&[key, "test/build"]))));
     verify_key_diagnostics(&server, key);
 }
 
@@ -1024,6 +1355,13 @@ fn expired_members_are_reported_with_new_ids_before_resubscribing() {
     assert_eq!(*service.streams.lock().unwrap(), [vec![actor], vec![same]]);
 }
 
+fn watch(keys: &[&str]) -> keys::Operation {
+    keys::Operation::Subscribe {
+        keys: keys.iter().map(|key| (*key).into()).collect(),
+        once: false,
+    }
+}
+
 #[test]
 fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
     let dir = tempfile::tempdir().unwrap();
@@ -1039,36 +1377,45 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
     let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
     connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
     let key = "test/independent";
-    let op = keys::Operation::Subscribe {
-        keys: vec![key.into(), "deploy/prod".into()],
-    };
+    let op = watch(&[key, "deploy/prod"]);
     let expected = (actor.clone(), op.clone());
     thread::scope(|scope| {
         let waiter = scope.spawn(|| server.session(Action::Keys(op), "a", &repo.main));
-        assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
-        service.invalidate();
-        assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
         let calls = [expected.clone(), expected];
-        assert_eq!(*service.key_calls.lock().unwrap(), calls[..1]);
-        service.expire();
-        connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
-        assert_eq!(*service.key_calls.lock().unwrap(), calls);
-        assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
-        *service.pending.lock().unwrap() = Some((
-            actor,
-            Batch {
-                position: 11,
-                keys: vec![keys::Notice {
+        // A failed check would leave the waiter blocked, and the scope with
+        // it: stop the daemon to end it, then fail.
+        let checks = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
+            service.invalidate();
+            assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
+            assert_eq!(*service.key_calls.lock().unwrap(), calls[..1]);
+            service.expire();
+            connected.recv_timeout(REQUEST_TIMEOUT).unwrap();
+            // The subscription goes back on a call thread, and the wait
+            // follows its answer: only then has the service heard it.
+            assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
+            assert_eq!(*service.key_calls.lock().unwrap(), calls);
+            *service.pending.lock().unwrap() = Some((
+                actor,
+                Batch {
                     position: 11,
-                    kind: keys::Kind::Changed,
-                    key: key.into(),
-                    status: "updated".into(),
-                    commit: None,
-                    told: vec![],
-                }],
-            },
-        ));
-        service.invalidate();
+                    keys: vec![keys::Notice {
+                        position: 11,
+                        kind: keys::Kind::Changed,
+                        key: key.into(),
+                        status: "updated".into(),
+                        commit: None,
+                        told: vec![],
+                        messages: vec![],
+                    }],
+                },
+            ));
+            service.invalidate();
+        }));
+        if let Err(failure) = checks {
+            let _ = server.send(Request::Stop);
+            panic::resume_unwind(failure);
+        }
         let text = waiter.join().unwrap().unwrap();
         assert_eq!(text.matches(key).count(), 1);
         assert_eq!(*service.key_calls.lock().unwrap(), calls);
@@ -1474,9 +1821,66 @@ fn embedded_wait_wakes_when_the_first_worktree_withdraws() -> io::Result<()> {
         Ok(())
     })?;
     assert!(server.session(Action::Read, "b", &repo.main)?.is_empty());
+    // An agent tells for its session b from another of its worktrees, and
+    // still can't end b from there.
+    let tell = keys::Operation::Tell {
+        to: "a".into(),
+        text: "b caps posts at 10 a day".into(),
+    };
+    server.session(Action::Keys(tell), "b", &repo.linked)?;
+    assert!(server.session(Action::End, "b", &repo.linked).is_err());
+    let heard = server.session(Action::Read, "a", &repo.linked)?;
+    assert!(
+        heard.contains("(session b) tells you: b caps posts at 10 a day"),
+        "{heard}"
+    );
     server.session(Action::End, "a", &repo.linked)?;
     server.session(Action::End, "b", &repo.main)?;
     assert!(server.send(Request::Status)?.contains("active=0 waits=0"));
+    Ok(())
+}
+
+#[test]
+fn a_removed_name_another_worktree_uses_wakes_both_once() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = Home::open(dir.path().join("home"))?.embedded();
+    let repo = repo_with_origin();
+    let git = |args: &[&str]| worktrees::git(&repo.main, args);
+    fs::write(repo.main.join("rule.ts"), "export const LISTED = 1;\n")?;
+    git(&["add", "."]);
+    git(&["commit", "-qm", "rule"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&["switch", "-qc", "alice"]);
+    worktrees::git(&repo.linked, &["reset", "-q", "--hard", "origin/main"]);
+    fs::write(repo.linked.join("feature.ts"), "run(LISTED);\n")?;
+    worktrees::git(&repo.linked, &["add", "."]);
+    let server = Server::start(home.path(), &home, embedded::Local::default());
+    server.session(Action::Start, "a", &repo.main)?;
+    server.session(Action::Start, "b", &repo.linked)?;
+
+    thread::scope(|scope| -> io::Result<()> {
+        let waiter = scope.spawn(|| server.session(Action::Wait, "b", &repo.linked));
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while !server.send(Request::Status)?.contains("waits=1") {
+            assert!(Instant::now() < deadline, "wait did not register");
+            thread::yield_now();
+        }
+        fs::write(repo.main.join("rule.ts"), "export const other = 1;\n")?;
+        let woken = waiter.join().unwrap()?;
+        assert!(
+            woken.starts_with("alice (session a) removes LISTED, which your work uses."),
+            "{woken}"
+        );
+        Ok(())
+    })?;
+    let read = server.session(Action::Read, "a", &repo.main)?;
+    assert!(
+        read.starts_with("You removed LISTED, which topic (session b) still uses."),
+        "{read}"
+    );
+    // Each has been told: the same clash is not said again.
+    assert!(server.session(Action::Read, "a", &repo.main)?.is_empty());
+    assert!(server.session(Action::Read, "b", &repo.linked)?.is_empty());
     Ok(())
 }
 

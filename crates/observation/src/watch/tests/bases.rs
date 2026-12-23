@@ -52,6 +52,11 @@ fn ranges_map_onto_the_newer_contents_main_holds() {
     // Lines 6 and 7 here: 8 and the replaced 9 there.
     assert_eq!(work.files[FILE], Some(vec![super::lines(6, 7)]));
     assert_eq!(rebased.lines, [super::lines(8, 9)]);
+    // A text conversion for people's diffs says nothing of the lines.
+    fs::write(repo.main.join(".git/info/attributes"), "* diff=double\n").unwrap();
+    repo.git(&["config", "diff.double.textconv", "sed G"]);
+    let converted = observer.rescan().unwrap();
+    assert_eq!(converted.rebased[FILE].lines, [super::lines(8, 9)]);
 }
 
 #[test]

@@ -43,24 +43,22 @@ impl Target<'_> {
     ) -> Deliveries {
         let mut out = Vec::new();
         for (session, work) in self.participants(active) {
-            if work.base == self.head || work.git.as_ref().is_some_and(|git| git.head == self.head)
-            {
+            // The push's lines are on the commit it started from, never its
+            // head, so only work on that base compares, and none at the head.
+            if work.base != before || work.git.as_ref().is_some_and(|git| git.head == self.head) {
                 continue;
             }
             // Only lines both sides changed are advice; a shared file alone
             // is a path, which picks no one.
             for (path, local) in &work.files {
-                let Some(changed) = files.get(path) else {
+                let (Some(a), Some(Some(b))) = (local, files.get(path)) else {
                     continue;
                 };
-                if work.base != before || is_lockfile(path) {
+                if is_lockfile(path) {
                     continue;
                 }
-                let (Some(a), Some(b)) = (local, changed) else {
-                    continue;
-                };
-                let a = Ranges::new(a.clone(), None, 0);
-                let b = Ranges::new(b.clone(), None, 0);
+                let a = Ranges::new(a, None, 0);
+                let b = Ranges::new(b, None, 0);
                 for lines in Ranges::segments([&a, &b].into_iter()) {
                     if a.first(lines.start).is_some() && b.first(lines.start).is_some() {
                         out.push((

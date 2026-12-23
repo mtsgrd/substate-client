@@ -1,6 +1,6 @@
 //! Short-lived, checkout-local editor. No account credentials or network
 //! service. File access requires the launch capability and this exact origin.
-use super::{Hint, catalog, files};
+use super::{Hint, catalog, files, render};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -34,32 +34,30 @@ enum Request {
     },
 }
 
+/// The values the editor's two previews fill in.
+const SAMPLES: [[(&str, &str); 6]; 2] = [
+    [
+        ("branch", "auth-refresh"),
+        ("commit", "a83bc21"),
+        ("source", "sentry"),
+        ("key", "issue/428"),
+        ("status", "failed"),
+        ("path", "src/session.rs"),
+    ],
+    [
+        ("branch", "billing/tax"),
+        ("commit", "b904af2"),
+        ("source", "linear"),
+        ("key", "issue/12"),
+        ("status", "ready"),
+        ("path", "src/billing.rs"),
+    ],
+];
+
 fn preview(hint: Hint, yaml: &str, second: bool) -> io::Result<String> {
-    let branch = if second {
-        "billing/tax"
-    } else {
-        "auth-refresh"
-    };
-    let commit = if second { "b904af2" } else { "a83bc21" };
     let doc = hint.describe(yaml)?;
-    let fields = [
-        ("branch", branch),
-        ("commit", commit),
-        ("source", if second { "linear" } else { "sentry" }),
-        ("key", if second { "issue/12" } else { "issue/428" }),
-        ("status", if second { "ready" } else { "failed" }),
-        (
-            "path",
-            if second {
-                "src/billing.rs"
-            } else {
-                "src/session.rs"
-            },
-        ),
-    ];
-    substate_client::output::hints::expand(doc["text"].as_str().unwrap_or_default(), &fields)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map_err(io::Error::other)
+    let text = doc["text"].as_str().unwrap_or_default();
+    render(text, &SAMPLES[usize::from(second)]).map_err(io::Error::other)
 }
 
 fn apply(root: &Path, request: Request) -> io::Result<Value> {
@@ -67,7 +65,7 @@ fn apply(root: &Path, request: Request) -> io::Result<Value> {
     let second = matches!(request, Request::Preview { sample: true, .. });
     match request {
         Request::List => Ok(
-            json!({"items":catalog()?,"repo":root.file_name().and_then(|v|v.to_str()).unwrap_or("Checkout"),
+            json!({"items":catalog(),"repo":root.file_name().and_then(|v|v.to_str()).unwrap_or("Checkout"),
             "branch":crate::discovery::git_bounded(root,&["rev-parse","--abbrev-ref","HEAD"],1024).unwrap_or_default().trim()}),
         ),
         Request::Open { id } => Hint::parse(&id)?.open(root),
@@ -77,10 +75,7 @@ fn apply(root: &Path, request: Request) -> io::Result<Value> {
             id, original, text, ..
         } => {
             let hint = Hint::parse(&id)?;
-            let raw = original
-                .clone()
-                .or_else(|| hint.default_yaml())
-                .ok_or_else(|| io::Error::other("Missing hint"))?;
+            let raw = original.clone().unwrap_or_else(|| hint.default_yaml());
             let yaml = files::revised(hint, &raw, &text)?;
             if save {
                 files::save(root, hint, original.as_deref(), &yaml)?;

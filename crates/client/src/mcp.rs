@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use substate_protocol::keys;
 
 const EVENTS: &str = "io.modelcontextprotocol/events";
 const EVENT: &str = "substate.key_changed";
@@ -90,8 +91,8 @@ impl Keys for Session {
         // `watch --json` tells the session's advice and notes as words; here
         // they are keys like any other.
         if told {
-            for family in ["advice", "notes"] {
-                let key = format!("substate/sessions/{}/{family}", self.name);
+            for part in [keys::ADVICE, keys::NOTES] {
+                let key = keys::session_key(&self.name, part);
                 let value = self.read(&key)?;
                 let version = value["version"].as_u64().unwrap_or_default();
                 if lock(&self.told).insert(key, version) != Some(version) {

@@ -118,6 +118,10 @@ impl Service for FakeService<'_> {
                     branch: None,
                     repeat: false,
                     rebase: false,
+                    // Every branch in login.json is pushed, so a yield says so.
+                    pushed: advice == Advice::Yield,
+                    waiting: false,
+                    build_on: None,
                 });
             }
             self.accepted += 1;

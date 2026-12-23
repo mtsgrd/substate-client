@@ -11,6 +11,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use substate_client::remote::DAEMON_LOCK;
 
 const INSTALLER: &str = include_str!("../../../install.sh");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -134,7 +135,9 @@ impl Download {
     }
 }
 
-fn trusted(meta: &fs::Metadata) -> bool {
+/// Whether only this user can change what `meta` describes: it is theirs,
+/// and neither its group nor others may write to it.
+pub(super) fn trusted(meta: &fs::Metadata) -> bool {
     meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
 }
 
@@ -188,8 +191,8 @@ fn daemons(base: &Path) -> io::Result<BTreeSet<String>> {
     for home in Home::installed(base)? {
         let Some(stream) = home.connect()? else {
             // A daemon mid-startup must not be mistaken for a stopped one.
-            if home.path().join("daemon.lock").try_exists()? {
-                home.lock_file("daemon.lock")?.try_lock()?;
+            if home.path().join(DAEMON_LOCK).try_exists()? {
+                home.lock_file(DAEMON_LOCK)?.try_lock()?;
             }
             continue;
         };

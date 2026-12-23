@@ -6,7 +6,7 @@ pub use context::{SetupIssue, default_branch, repository_name, setup_issue};
 
 use crate::Fingerprints;
 use std::collections::BTreeMap;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -47,32 +47,15 @@ fn file_id(metadata: &std::fs::Metadata) -> (u64, u64) {
 impl Checkout {
     #[cfg(unix)]
     pub fn local_repository(&self) -> io::Result<substate_protocol::RepositoryId> {
-        use std::io::Write;
-        use substate_protocol::RepositoryId;
-
         // The local service must group linked worktrees, never independent
         // clones. No remote URLs, credentials or paths in the identifier.
-        // hash-object without -w computes a digest without writing to Git.
         let common = self.common_dir.canonicalize()?;
         let (device, inode) = file_id(&common.metadata()?);
-        let mut child = git(&self.root)
-            .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let written = write!(input, "substate-local-v1\0{device}\0{inode}\0")
-            .and_then(|_| input.write_all(common.as_os_str().as_encoded_bytes()));
-        drop(input);
-        let result = child.wait_with_output()?;
-        written?;
-        if !result.status.success() {
-            return Err(io::Error::other("cannot identify local repository"));
-        }
-        Ok(RepositoryId(format!(
-            "local-{}",
-            utf8(&result.stdout)?.trim_end()
-        )))
+        let mut input = format!("substate-local-v1\0{device}\0{inode}\0").into_bytes();
+        input.extend_from_slice(common.as_os_str().as_encoded_bytes());
+        let digest = hash_object(&self.root, &input)?
+            .ok_or_else(|| io::Error::other("cannot identify local repository"))?;
+        Ok(substate_protocol::RepositoryId(format!("local-{digest}")))
     }
 
     pub fn discover(dir: &Path) -> io::Result<Self> {
@@ -256,6 +239,7 @@ impl Checkout {
                 .ok()
                 .and_then(|reference| reference.strip_prefix("refs/heads/"))
                 .map(str::to_owned),
+            default_branch: selected.branch.clone(),
             report: crate::new_report_id()?,
             base,
             insertions,
@@ -311,22 +295,10 @@ impl Checkout {
         if cached {
             cmd.arg("--cached");
         }
-        // A rename touches both the old and new paths.
         let mut child = cmd
-            .args([
-                "--raw",
-                "--numstat",
-                "-z",
-                "--unified=0",
-                "--inter-hunk-context=0",
-                "--no-renames",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--submodule=short",
-                base,
-                "--",
-            ])
+            .args(["--raw", "--numstat", "-z"])
+            .args(HUNKS)
+            .args(["--submodule=short", base, "--"])
             .stdout(Stdio::piped())
             .spawn()?;
         let diff = parse_diff(
@@ -343,22 +315,60 @@ impl Checkout {
     }
 }
 
-fn git(dir: &Path) -> Command {
+/// Git in `dir`, as Substate runs it everywhere: on the checkout at `dir`
+/// whatever a hook's environment names, without fetching missing objects,
+/// writing back index stat data (which would wake the observer again) or
+/// logging Git's errors.
+pub fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    // Don't inherit a hook's checkout, fetch missing objects, write back
-    // index stat data (which would wake us again) or log raw Git errors.
-    cmd.current_dir(dir)
-        .arg("--no-optional-locks")
-        .env_remove("GIT_DIR")
+    cmd.env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_INDEX_FILE");
+    hardened(cmd, dir)
+}
+
+/// The same with nothing inherited, to read what the repository holds
+/// alone: no environment but `PATH`, no system or user configuration and
+/// no replace objects. None without a `PATH`.
+pub fn isolated_git(dir: &Path) -> Option<Command> {
+    let mut cmd = Command::new("git");
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH")?)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("--no-replace-objects");
+    Some(hardened(cmd, dir))
+}
+
+fn hardened(mut cmd: Command, dir: &Path) -> Command {
+    cmd.current_dir(dir)
+        .arg("--no-optional-locks")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     cmd
+}
+
+/// The object ID `git hash-object --stdin` gives `input` in `dir`'s
+/// repository, without writing the object: an opaque digest of local
+/// facts. None when Git gives none.
+pub fn hash_object(dir: &Path, input: &[u8]) -> io::Result<Option<String>> {
+    let mut child = git(dir)
+        .args(["hash-object", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let written = child.stdin.take().unwrap().write_all(input);
+    let result = child.wait_with_output()?;
+    written?;
+    let digest = str::from_utf8(&result.stdout)
+        .unwrap_or_default()
+        .trim_end();
+    let given = result.status.success() && substate_protocol::is_object_id(digest);
+    Ok(given.then(|| digest.to_owned()))
 }
 
 fn output(dir: &Path, args: &[&str]) -> io::Result<Vec<u8>> {
@@ -389,6 +399,18 @@ fn utf8(bytes: &[u8]) -> io::Result<&str> {
 }
 
 type Files = BTreeMap<String, Option<Vec<Lines>>>;
+
+/// How every diff here asks for hunks, so that each header names exactly
+/// the lines changed: no context, no hunks fused, and no renames (a rename
+/// touches both its paths), colour, external diff or text conversion.
+const HUNKS: [&str; 6] = [
+    "--unified=0",
+    "--inter-hunk-context=0",
+    "--no-renames",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+];
 
 struct Diff {
     files: Files,
@@ -519,10 +541,9 @@ fn parse_diff(
 /// far apart in one file then compare as separate, and one beside another
 /// session's edit overlaps it.
 fn insertion_point(old: &[u8]) -> Option<Lines> {
-    let after = str::from_utf8(old.strip_suffix(b",0")?)
-        .ok()?
-        .parse::<u32>()
-        .ok()?;
+    let (after, 0) = hunk_side(old)? else {
+        return None;
+    };
     Some(Lines {
         start: after.max(1).try_into().ok()?,
         end: after.checked_add(1)?.try_into().ok()?,
@@ -540,12 +561,17 @@ fn touching(lines: Lines) -> Lines {
 }
 
 fn hunk_lines(side: &[u8]) -> Option<Lines> {
-    let spec = str::from_utf8(side).ok()?;
-    let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
-    let start = start.parse::<u32>().ok()?;
-    let count = count.parse::<u32>().ok()?;
+    let (start, count) = hunk_side(side)?;
     Some(Lines {
         start: start.try_into().ok()?,
         end: start.checked_add(count.checked_sub(1)?)?.try_into().ok()?,
     })
+}
+
+/// One side of a hunk header, `START[,COUNT]`: its first line and how many
+/// lines it spans, one when Git leaves the count out.
+fn hunk_side(spec: &[u8]) -> Option<(u32, u32)> {
+    let spec = str::from_utf8(spec).ok()?;
+    let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
+    Some((start.parse().ok()?, count.parse().ok()?))
 }

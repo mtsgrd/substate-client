@@ -46,7 +46,7 @@ pub struct Reply {
 /// The key that defines the role.
 #[must_use]
 pub fn key(name: &str) -> String {
-    format!("substate/roles/{name}")
+    crate::keys::built_in_key(crate::keys::ROLES, name)
 }
 
 impl Action {
@@ -63,9 +63,6 @@ impl Action {
 impl Selector {
     pub fn validate(&self) -> Result<(), &'static str> {
         crate::keys::validate_pattern(&self.key).map_err(|_| "invalid role key")?;
-        if self.key.ends_with('/') {
-            return Err("invalid role key");
-        }
         match &self.is {
             Some(Json::Null) => Err("a role's is cannot be null"),
             Some(value) => crate::keys::validate_value(value),
@@ -111,4 +108,28 @@ pub struct Coverage {
     pub active: usize,
     pub waiting: usize,
     pub members: Vec<Member>,
+}
+
+#[test]
+fn role_keys_are_bounded_by_segments() {
+    let mut when = Selector {
+        key: "alert/*/19/**".into(),
+        is: None,
+    };
+    assert!(when.validate().is_ok());
+    assert!(when.matches("alert/sentry/19/42"));
+    assert!(when.matches("alert/custom/19/a/b"));
+    assert!(!when.matches("alert/custom/190/a"));
+    assert!(!when.matches("alert/custom/19"));
+    // The value it waits for is compared as JSON.
+    when.is = Some(serde_json::json!({"state": "red"}));
+    assert!(when.takes(&serde_json::json!({"state": "red"})));
+    assert!(!when.takes(&serde_json::json!("red")));
+    // A role can cover every key.
+    when.key = "**".into();
+    assert!(when.validate().is_ok() && when.matches("alert/custom/19"));
+    for bad in ["x/**/z", "x/*z", "/abc", "x//", "x/"] {
+        when.key = bad.into();
+        assert!(when.validate().is_err());
+    }
 }

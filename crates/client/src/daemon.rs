@@ -1,27 +1,41 @@
+mod calls;
 mod embedded;
 mod events;
+mod names;
 mod shared;
-use crate::{Action, Home, Reply, Request, live::Live, send, state::State, trace::Trace};
+use crate::{
+    Action, Home, Reply, Request,
+    live::Live,
+    send,
+    state::{Session, State},
+    trace::Trace,
+};
+use calls::{Answer, Asker, Calls, ForPeer};
 use events::Events;
+use names::Names;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 use substate_client::{
     fixture::{FakeService, Scenario},
     output,
     remote::{PAIRING_DENIED, Remote, UsageListener},
 };
+use substate_observation::Clash;
 use substate_protocol::{
-    Batch, Service, SessionId,
+    Batch, Clock, Registration, Service, SessionId,
     diagnostics::{Event, Mode},
-    keys::Operation,
+    keys::{Operation, Record},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Peer {
+    // Numbered as it connected, for its answers from the service to find it.
+    id: u64,
     stream: UnixStream,
     input: Vec<u8>,
     deadline: Option<Duration>,
@@ -41,6 +55,8 @@ struct Subscription {
     id: SessionId,
     action: Action,
     offered: Option<Batch>,
+    // Removed names the offered wake tells of.
+    names: BTreeSet<Clash>,
     first: bool,
     invalidated: bool,
     subscribed: bool,
@@ -50,10 +66,11 @@ struct Subscription {
 }
 
 impl Peer {
-    fn new(stream: UnixStream, now: Duration) -> io::Result<Self> {
+    fn new(stream: UnixStream, id: u64, now: Duration) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
         stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
         Ok(Self {
+            id,
             stream,
             input: vec![],
             deadline: Some(now + REQUEST_TIMEOUT),
@@ -88,6 +105,12 @@ impl Peer {
             &mut self.input,
         ))?))
     }
+
+    // Input can arrive in time and wait unread while the daemon is busy.
+    fn has_input(&self) -> bool {
+        let mut fds = [PollFd::new(&self.stream, PollFlags::IN)];
+        poll(&mut fds, Some(&Timespec::default())).is_ok_and(|ready| ready > 0)
+    }
 }
 
 impl Subscription {
@@ -96,6 +119,28 @@ impl Subscription {
             let _ = send(stream, &Reply::Error(error.into()));
         } else if matches!(self.action, Action::End | Action::Codex) {
             let _ = send(stream, &Reply::Done);
+        }
+    }
+
+    /// A wake as this listener asked for it.
+    fn reply(&self, batch: &Batch, text: String) -> Reply {
+        if self.json {
+            // Advice and notes are told as words, not as a key's value.
+            let named = |n: &&substate_protocol::keys::Notice| {
+                n.kind == substate_protocol::keys::Kind::Changed
+                    && n.told.is_empty()
+                    && substate_protocol::keys::validate_key(&n.key).is_ok()
+            };
+            let keys: Vec<_> = batch
+                .keys
+                .iter()
+                .filter(named)
+                .map(|n| n.key.clone())
+                .collect();
+            let other = keys.len() < batch.keys.len() || !self.names.is_empty();
+            Reply::Changed { keys, other, text }
+        } else {
+            Reply::Wake(text)
         }
     }
 
@@ -131,12 +176,29 @@ struct Daemon<'a, S> {
     scenario: Option<&'a Scenario>,
     live: Live,
     service: S,
+    calls: Calls,
+    names: Names,
     state: State,
     path: Option<PathBuf>,
     trace: Trace,
 }
 
-impl<S: Service> Daemon<'_, S> {
+// The registration a session's calls use: its binding's, or a fixture's.
+fn registration(
+    scenario: Option<&Scenario>,
+    session: &Session,
+    id: &SessionId,
+) -> io::Result<Registration> {
+    match &session.binding {
+        Some(binding) => Ok(binding.actor.clone()),
+        None => scenario
+            .expect("a session without a binding is a fixture's")
+            .actor(id)
+            .map_err(io::Error::other),
+    }
+}
+
+impl<S: Connection> Daemon<'_, S> {
     fn save(&self) -> io::Result<()> {
         if let Some(path) = &self.path {
             self.state.save(path)?;
@@ -156,8 +218,11 @@ impl<S: Service> Daemon<'_, S> {
         } else {
             None
         };
+        // A peer's time stops while the service answers for its session,
+        // and the answer wakes the daemon.
         peers
             .iter()
+            .filter(|peer| !self.calling(peer))
             .filter_map(|peer| peer.deadline)
             .chain(refresh)
             .chain(retry)
@@ -222,6 +287,7 @@ impl<S: Service> Daemon<'_, S> {
             .ok_or("session ended")?;
         session.cursor = batch.position;
         session.unconfirmed = false;
+        self.names.printed(&sub.id, sub.names.clone());
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
@@ -293,9 +359,8 @@ impl<S: Service> Daemon<'_, S> {
                 return Err("session already has a wait");
             }
             session.waiting = true;
-        }
-        if action.waits() {
             peer.deadline = None;
+            self.names.asked = true;
         }
         session.seen = Some(now);
         if begin {
@@ -312,6 +377,7 @@ impl<S: Service> Daemon<'_, S> {
                 id,
                 action,
                 offered: None,
+                names: BTreeSet::new(),
                 first: true,
                 invalidated: true,
                 subscribed: false,
@@ -562,7 +628,11 @@ impl<S: Service> Daemon<'_, S> {
         Ok(Some(Reply::Done))
     }
 
-    fn deliver(&mut self, peer: &mut Peer, now: Duration) -> io::Result<bool> {
+    fn deliver(
+        &mut self,
+        peer: &mut Peer,
+        clock: &mut impl FnMut() -> Duration,
+    ) -> io::Result<bool> {
         if let Some(viewer) = &peer.viewer {
             return Ok(self
                 .watch_status(&viewer.id)
@@ -591,14 +661,7 @@ impl<S: Service> Daemon<'_, S> {
         {
             return Ok(keep);
         }
-        let actor = match &session.binding {
-            Some(binding) => binding.actor.clone(),
-            None => self
-                .scenario
-                .unwrap()
-                .actor(&sub.id)
-                .map_err(io::Error::other)?,
-        };
+        let actor = registration(self.scenario, session, &sub.id)?;
         if let Some(binding) = &mut session.binding
             && binding.ready()
         {
@@ -619,35 +682,69 @@ impl<S: Service> Daemon<'_, S> {
         }
         // Keep explicit keys until this waiter exits. A new registration
         // after server expiry needs its subscription installed again.
-        if !sub.subscribed && matches!(sub.action, Action::Keys(_)) {
-            let result = shared::execute(&mut self.service, &actor, sub);
-            match result {
-                Ok(None) => sub.subscribed = true,
-                Ok(Some(text)) => {
-                    let _ = send(&peer.stream, &Reply::Text(text));
-                    return Ok(false);
+        if !sub.subscribed
+            && let Action::Keys(op) = &sub.action
+        {
+            if self.calls.busy(&actor) {
+                sub.invalidated = true;
+                return Ok(true);
+            }
+            let (op, number) = (op.clone(), peer.id);
+            let records = self.calls.start(
+                &mut self.service,
+                &actor,
+                move |service, actor| service.keys(actor, op),
+                move |records| Answer::Peer(number, ForPeer::Records(records)),
+            );
+            return match records {
+                Some(records) => self.executed(peer, records, clock),
+                None => Ok(true),
+            };
+        }
+        self.wake(peer, &actor, clock)
+    }
+
+    fn executed(
+        &mut self,
+        peer: &mut Peer,
+        records: Result<Vec<Record>, &'static str>,
+        clock: &mut impl FnMut() -> Duration,
+    ) -> io::Result<bool> {
+        let sub = peer.subscription.as_mut().expect("registered subscriber");
+        let Some(session) = self.state.sessions.get_mut(&sub.id) else {
+            sub.closed(&self.live, &peer.stream);
+            return Ok(false);
+        };
+        let actor = registration(self.scenario, session, &sub.id)?;
+        let Action::Keys(op) = &sub.action else {
+            unreachable!("expected a state command")
+        };
+        match records.map(|records| shared::shown(op, &records, &actor.session)) {
+            Ok(None) => sub.subscribed = true,
+            Ok(Some(text)) => {
+                let _ = send(&peer.stream, &Reply::Text(text));
+                return Ok(false);
+            }
+            Err("service unavailable") if sub.action.waits() => {
+                sub.invalidated = true;
+                if let Some(b) = &mut session.binding {
+                    b.connection(false, clock(), &mut self.trace, &sub.id);
                 }
-                Err("service unavailable") if sub.action.waits() => {
-                    sub.invalidated = true;
-                    if let Some(b) = &mut session.binding {
-                        b.connection(false, now, &mut self.trace, &sub.id);
-                    }
-                    return Ok(true);
-                }
-                Err(message) => {
-                    let _ = send(&peer.stream, &Reply::Error(message.into()));
-                    return Ok(false);
-                }
+                return Ok(true);
+            }
+            Err(message) => {
+                let _ = send(&peer.stream, &Reply::Error(message.into()));
+                return Ok(false);
             }
         }
-        self.wake(peer, &actor, now)
+        self.wake(peer, &actor, clock)
     }
 
     fn wake(
         &mut self,
         peer: &mut Peer,
-        actor: &substate_protocol::Registration,
-        now: Duration,
+        actor: &Registration,
+        clock: &mut impl FnMut() -> Duration,
     ) -> io::Result<bool> {
         let sub = peer.subscription.as_mut().expect("registered subscriber");
         let session = self
@@ -655,7 +752,6 @@ impl<S: Service> Daemon<'_, S> {
             .sessions
             .get_mut(&sub.id)
             .expect("registered session");
-        let id = &sub.id;
         if session.printing {
             if sub.action == Action::Read && sub.offered.is_none() {
                 let _ = send(
@@ -666,7 +762,37 @@ impl<S: Service> Daemon<'_, S> {
             }
             return Ok(true);
         }
-        let result = self.service.wait(actor, session.cursor);
+        if self.calls.busy(actor) {
+            sub.invalidated = true;
+            return Ok(true);
+        }
+        let (after, number) = (session.cursor, peer.id);
+        let batch = self.calls.start(
+            &mut self.service,
+            actor,
+            move |service, actor| service.wait(actor, after),
+            move |batch| Answer::Peer(number, ForPeer::Batch(batch)),
+        );
+        match batch {
+            Some(batch) => self.woken(peer, batch, clock),
+            None => Ok(true),
+        }
+    }
+
+    fn woken(
+        &mut self,
+        peer: &mut Peer,
+        result: Result<Option<Batch>, &'static str>,
+        clock: &mut impl FnMut() -> Duration,
+    ) -> io::Result<bool> {
+        let sub = peer.subscription.as_mut().expect("registered subscriber");
+        let Some(session) = self.state.sessions.get_mut(&sub.id) else {
+            sub.closed(&self.live, &peer.stream);
+            return Ok(false);
+        };
+        let id = &sub.id;
+        // The call can be slow: time what follows from its answer.
+        let now = clock();
         if let Some(b) = &mut session.binding {
             b.connection(result.is_ok(), now, &mut self.trace, id);
         }
@@ -688,9 +814,29 @@ impl<S: Service> Daemon<'_, S> {
             }
             crate::hints::event_text(&session.binding.as_ref()?.root, event, values)
         };
-        let Some((mut text, batch)) = batch.and_then(|b| output::wake_with(b, replay, &lookup))
-        else {
-            if sub.action == Action::Read {
+        let read = sub.action == Action::Read;
+        let said = batch.and_then(|b| output::wake_with(b, replay, read, &lookup));
+        // Desktop is only told where its unread advice ends, so it hears of
+        // removed names when it reads.
+        let root = session.binding.as_ref().map(|b| b.root.clone());
+        sub.names = root
+            .filter(|_| sub.action != Action::Codex)
+            .map_or_else(BTreeSet::new, |root| self.names.news(id, &root));
+        // On its own the news confirms nothing the service told.
+        let said = said.or_else(|| {
+            let position = session.cursor;
+            (!sub.names.is_empty()).then(|| {
+                (
+                    String::new(),
+                    Batch {
+                        keys: vec![],
+                        position,
+                    },
+                )
+            })
+        });
+        let Some((mut text, batch)) = said else {
+            if read {
                 self.trace
                     .event(Event::Silent, now, Some(id), session.cursor);
                 let _ = send(&peer.stream, &Reply::Done);
@@ -698,6 +844,8 @@ impl<S: Service> Daemon<'_, S> {
             }
             return Ok(true);
         };
+        let session = &self.state.sessions[id];
+        text.push_str(&names::said(&sub.names, &self.live, &self.state));
         if sub.labelled {
             // One listener for several sessions says which work each wake is for.
             let branch = session
@@ -706,6 +854,7 @@ impl<S: Service> Daemon<'_, S> {
                 .and_then(|b| self.live.branch(&b.root));
             text = output::for_session(branch, &id.0, &text);
         }
+        let session = self.state.sessions.get_mut(id).expect("registered session");
         if session.expected.replace(batch.position) != Some(batch.position) {
             self.trace
                 .event(Event::Expected, now, Some(id), batch.position);
@@ -727,38 +876,35 @@ impl<S: Service> Daemon<'_, S> {
             Some(id),
             batch.position,
         );
-        let reply = if sub.json {
-            // Advice and notes are told as words, not as a key's value.
-            let named = |n: &&substate_protocol::keys::Notice| {
-                n.kind == substate_protocol::keys::Kind::Changed
-                    && n.told.is_empty()
-                    && substate_protocol::keys::validate_key(&n.key).is_ok()
-            };
-            let keys: Vec<_> = batch
-                .keys
-                .iter()
-                .filter(named)
-                .map(|n| n.key.clone())
-                .collect();
-            let other = keys.len() < batch.keys.len();
-            Reply::Changed { keys, other, text }
-        } else {
-            Reply::Wake(text)
-        };
+        let reply = sub.reply(&batch, text);
         sub.offered = Some(batch);
         let sent = send(&peer.stream, &reply).is_ok();
-        peer.deadline = Some(now + REQUEST_TIMEOUT);
+        // Saving first can stall too, as a full flush to disk on macOS can
+        // under load: a listener's whole time to confirm starts once the
+        // wake has left.
+        peer.deadline = Some(clock() + REQUEST_TIMEOUT);
         Ok(sent)
+    }
+
+    // Whether the service is answering a call for the peer's session.
+    fn calling(&self, peer: &Peer) -> bool {
+        let binding = peer
+            .subscription
+            .as_ref()
+            .and_then(|sub| self.state.sessions.get(&sub.id)?.binding.as_ref());
+        binding.is_some_and(|b| self.calls.busy(&b.actor))
     }
 }
 
-// Block until an IPC or observation event, or the next service/lifetime
-// deadline. Worktree readiness needs no periodic filesystem polling.
+// Block until an IPC, observation or answer event, or the next
+// service/lifetime deadline. Worktree readiness needs no periodic
+// filesystem polling.
 fn ready(
     listener: &UnixListener,
     peers: &[Peer],
     live: &Live,
     events: &Events,
+    calls: &Calls,
     timeout: Option<Duration>,
 ) -> io::Result<Option<usize>> {
     let mut fds: Vec<_> = peers
@@ -770,6 +916,7 @@ fn ready(
         fds.push(PollFd::new(socket, PollFlags::IN));
     }
     let inputs = fds.len();
+    fds.push(PollFd::new(calls.socket(), PollFlags::IN));
     fds.extend(live.observers().map(|w| PollFd::new(w, PollFlags::IN)));
     let timeout = timeout.map(|d| Timespec::try_from(d).expect("bounded timeout"));
     match poll(&mut fds, timeout.as_ref()) {
@@ -802,11 +949,8 @@ pub fn run(home: Home) -> io::Result<()> {
 }
 
 fn session_clock() -> io::Result<impl Fn() -> Duration> {
-    let started = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(io::Error::other)?;
-    let start = Instant::now();
-    Ok(move || started + start.elapsed())
+    let clock = Clock::start().map_err(io::Error::other)?;
+    Ok(move || clock.now())
 }
 
 fn restore<'a, S: Service>(
@@ -824,9 +968,12 @@ fn restore<'a, S: Service>(
         None => State::fresh(None, started),
     };
     let service = connect(&mut state).map_err(io::Error::other)?;
+    let calls = Calls::new()?;
     let mut daemon = Daemon {
         scenario,
         service,
+        names: Names::new(calls.waker()),
+        calls,
         state,
         path,
         trace: Trace::new(mode, started),
@@ -847,8 +994,7 @@ fn restore<'a, S: Service>(
                     session.binding.as_mut().unwrap().recover();
                 }
             }
-        }
-        if scenario.is_some() {
+        } else {
             daemon
                 .trace
                 .event(Event::Recovered, clock(), None, daemon.state.step as u64);
@@ -869,7 +1015,16 @@ trait Connection: Service {
         None
     }
 
-    fn pairing_denied(&self) -> bool;
+    fn pairing_denied(&self) -> bool {
+        false
+    }
+
+    /// A copy that calls from another thread, for a service outside this
+    /// process: no session then waits on another's call.
+    fn worker(&self) -> Option<Box<dyn Service + Send>> {
+        None
+    }
+
     fn subscribe(
         &self,
         _members: Vec<SessionId>,
@@ -879,11 +1034,7 @@ trait Connection: Service {
     }
 }
 
-impl Connection for FakeService<'_> {
-    fn pairing_denied(&self) -> bool {
-        false
-    }
-}
+impl Connection for FakeService<'_> {}
 
 impl Connection for Remote {
     fn listen_usage(&self, home: &Home) -> Option<UsageListener> {
@@ -901,19 +1052,31 @@ impl Connection for Remote {
     fn pairing_denied(&self) -> bool {
         Remote::pairing_denied(self)
     }
+
+    fn worker(&self) -> Option<Box<dyn Service + Send>> {
+        Some(Box::new(self.clone()))
+    }
 }
 
 fn deliver_pending(
     daemon: &mut Daemon<'_, impl Connection>,
     peers: &mut Vec<Peer>,
-    now: Duration,
+    clock: &mut impl FnMut() -> Duration,
 ) -> io::Result<bool> {
     for index in (0..peers.len()).rev() {
         if daemon.service.pairing_denied() {
             break;
         }
+        // A tick or another peer's delivery can take a while.
+        let now = clock();
         let peer = &mut peers[index];
-        if peer.deadline.is_some_and(|t| t <= now) || !daemon.deliver(peer, now)? {
+        // Deliver what is ready before holding a peer to its deadline, and
+        // read what it sent. The service's time to answer for its session
+        // is not the peer's.
+        let keep = daemon.deliver(peer, clock)?;
+        let expired =
+            peer.deadline.is_some_and(|t| t <= now) && !peer.has_input() && !daemon.calling(peer);
+        if !keep || expired {
             daemon.close(&peers.swap_remove(index), now)?;
         }
     }
@@ -960,13 +1123,18 @@ fn tick(
             }
         }
     }
-    if daemon.live.tick(
-        &mut daemon.state,
-        &mut daemon.service,
-        &mut daemon.trace,
-        now,
-    ) {
+    let mut calls = Asker {
+        service: &mut daemon.service,
+        calls: &mut daemon.calls,
+    };
+    if daemon
+        .live
+        .tick(&mut daemon.state, &mut calls, &mut daemon.trace, now)
+    {
         daemon.save()?;
+    }
+    if daemon.names.tick(&daemon.live, &daemon.state) {
+        events::invalidate(peers);
     }
     // Graph viewers must rediscover after HEAD moves even when no
     // publisher changes a status. Reuse this registration's Git observer.
@@ -984,12 +1152,75 @@ fn tick(
     Ok(())
 }
 
-fn accept(listener: &UnixListener, peers: &mut Vec<Peer>, now: Duration) -> io::Result<()> {
+// Act on what the service has answered since the last pass.
+fn answered(
+    daemon: &mut Daemon<'_, impl Connection>,
+    peers: &mut Vec<Peer>,
+    clock: &mut impl FnMut() -> Duration,
+) -> io::Result<()> {
+    for done in daemon.calls.finished() {
+        let (number, answer) = match done.answer {
+            // A call that panicked has nothing to act on.
+            None => continue,
+            Some(Answer::Binding(answer)) => {
+                let (state, trace) = (&mut daemon.state, &mut daemon.trace);
+                if daemon
+                    .live
+                    .answer(state, &done.registration, answer, trace, clock())
+                {
+                    daemon.save()?;
+                }
+                continue;
+            }
+            Some(Answer::Peer(number, answer)) => (number, answer),
+        };
+        // A peer that has gone takes no answer.
+        let Some(index) = peers.iter().position(|peer| peer.id == number) else {
+            continue;
+        };
+        let peer = &mut peers[index];
+        let keep = match answer {
+            ForPeer::Batch(batch) => daemon.woken(peer, batch, clock)?,
+            ForPeer::Records(records) => daemon.executed(peer, records, clock)?,
+        };
+        if !keep {
+            let now = clock();
+            daemon.close(&peers.swap_remove(index), now)?;
+        }
+    }
+    Ok(())
+}
+
+// The daemon waits for the calls out before it stops, so that every
+// request read before then is answered.
+fn finish_calls(
+    daemon: &mut Daemon<'_, impl Connection>,
+    peers: &mut Vec<Peer>,
+    clock: &mut impl FnMut() -> Duration,
+) -> io::Result<()> {
+    while daemon.calls.any() {
+        let mut fds = [PollFd::new(daemon.calls.socket(), PollFlags::IN)];
+        match poll(&mut fds, None) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+        answered(daemon, peers, clock)?;
+    }
+    Ok(())
+}
+
+fn accept(
+    listener: &UnixListener,
+    peers: &mut Vec<Peer>,
+    accepted: &mut u64,
+    now: Duration,
+) -> io::Result<()> {
     match listener.accept() {
         Ok((stream, _)) => {
+            *accepted += 1;
             // A client can disconnect before setup. On macOS setting
             // a write timeout then fails with EINVAL for this peer.
-            if let Ok(peer) = Peer::new(stream, now) {
+            if let Ok(peer) = Peer::new(stream, *accepted, now) {
                 peers.push(peer);
             }
         }
@@ -1016,11 +1247,13 @@ fn serve<S: Connection>(
     let mut daemon = restore(&home, &mut clock, scenario, mode, connect)?;
     let usage = daemon.service.listen_usage(&home);
     let mut peers: Vec<Peer> = vec![];
+    let mut accepted = 0;
     let mut events = Events::default();
     loop {
+        answered(&mut daemon, &mut peers, &mut clock)?;
         let now = clock();
         tick(&mut daemon, &mut peers, now)?;
-        if !deliver_pending(&mut daemon, &mut peers, now)? {
+        if !deliver_pending(&mut daemon, &mut peers, &mut clock)? {
             return Ok(());
         }
         if !home.is_embedded() {
@@ -1033,6 +1266,7 @@ fn serve<S: Connection>(
         let exit = daemon.state.until_exit(now);
         if exit == Some(Duration::ZERO) {
             daemon.trace.event(Event::IdleExit, now, None, 0);
+            finish_calls(&mut daemon, &mut peers, &mut clock)?;
             daemon.save()?;
             return Ok(());
         }
@@ -1042,6 +1276,7 @@ fn serve<S: Connection>(
             &peers,
             &daemon.live,
             &events,
+            &daemon.calls,
             deadline.map(|t| t.saturating_sub(clock())),
         )?
         else {
@@ -1059,7 +1294,7 @@ fn serve<S: Connection>(
             continue;
         }
         if index == peers.len() {
-            accept(&bound.listener, &mut peers, now)?;
+            accept(&bound.listener, &mut peers, &mut accepted, now)?;
             continue;
         }
         let mut peer = peers.swap_remove(index);
@@ -1069,6 +1304,7 @@ fn serve<S: Connection>(
         }
         let reply = match peer.read() {
             Ok(Some(Request::Stop)) if peer.subscription.is_none() => {
+                finish_calls(&mut daemon, &mut peers, &mut clock)?;
                 daemon.save()?;
                 drop(usage);
                 drop(bound);

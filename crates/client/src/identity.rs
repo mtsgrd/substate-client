@@ -1,7 +1,6 @@
 //! A local CLI default, separate from the daemon's opaque registration ID.
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use substate_protocol::SessionId;
 
 pub(super) fn default_session() -> io::Result<SessionId> {
@@ -16,30 +15,10 @@ fn checkout_session(dir: &Path) -> io::Result<SessionId> {
     let (root, repository) = crate::git_setup::discover(dir).map_err(io::Error::other)?;
     // Match the observer's repository identity scheme. The canonical root
     // distinguishes linked checkouts. Neither HEAD nor a branch name is stable.
-    // Send the path over stdin and never store a Git object (no -w).
-    let mut child = Command::new("git")
-        .current_dir(&root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .args(["hash-object", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let mut stdin = child.stdin.take().unwrap();
-    let written = write!(stdin, "substate-session-v1\0{}\0", repository.0)
-        .and_then(|()| stdin.write_all(root.as_os_str().as_encoded_bytes()));
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    written?;
-    let digest = std::str::from_utf8(&output.stdout)
-        .unwrap_or_default()
-        .trim_end();
-    if !output.status.success() || !substate_protocol::is_object_id(digest) {
-        return Err(io::Error::other("cannot identify checkout"));
-    }
+    let mut input = format!("substate-session-v1\0{}\0", repository.0).into_bytes();
+    input.extend_from_slice(root.as_os_str().as_encoded_bytes());
+    let digest = substate_observation::hash_object(&root, &input)?
+        .ok_or_else(|| io::Error::other("cannot identify checkout"))?;
     Ok(SessionId(format!("auto-{digest}")))
 }
 
@@ -56,8 +35,7 @@ fn checkout_id_survives_aliases_and_branch_changes_but_separates_linked_trees() 
     let linked = checkout_session(&repo.linked).unwrap();
     assert_ne!(main, linked);
     let suffix = linked.0.strip_prefix("auto-").unwrap();
-    assert!(matches!(suffix.len(), 40 | 64));
-    assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(substate_protocol::is_object_id(suffix));
 
     let alias = repo.main.join("private-alias");
     std::os::unix::fs::symlink(&repo.linked, &alias).unwrap();

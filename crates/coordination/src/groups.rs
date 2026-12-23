@@ -129,8 +129,7 @@ impl Workspace {
                 } else if entry.job.state != State::Uncertain {
                     return Err("job not uncertain");
                 }
-                queue.entries.remove(index);
-                queue.promote();
+                queue.leave(index);
             }
         }
         self.forget_empty();
@@ -159,10 +158,7 @@ impl Workspace {
         match (&entry.job.state, delivery) {
             (State::Uncertain, _) => return Ok(false),
             (State::Running, Delivery::Possible) => entry.job.state = State::Uncertain,
-            _ => {
-                queue.entries.remove(index);
-                queue.promote();
-            }
+            _ => queue.leave(index),
         }
         self.forget_empty();
         Ok(true)
@@ -207,6 +203,12 @@ impl Workspace {
 impl Queue {
     fn index(&self, job: &str) -> Option<usize> {
         self.entries.iter().position(|e| e.job.id == job)
+    }
+
+    /// A job gives up its place, and waiters start in any slot it frees.
+    fn leave(&mut self, index: usize) {
+        self.entries.remove(index);
+        self.promote();
     }
 
     // Start waiters in order while slots are free. A lowered limit lets

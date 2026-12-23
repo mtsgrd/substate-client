@@ -7,6 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use substate_client::remote::{Remote, require_machine};
 use substate_protocol::groups::{self, Request};
+use substate_protocol::keys;
 
 fn workspace() -> io::Result<Remote> {
     if fixture_mode()? {
@@ -76,8 +77,9 @@ pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
                     job: job.clone(),
                 };
                 if let Err(message) = remote.groups(&request) {
+                    let key = keys::built_in_key(groups::FAMILY, name);
                     eprintln!(
-                        "substate: could not confirm completion of {name} job {job} ({message}). Read substate/queues/{name}"
+                        "substate: could not confirm completion of {name} job {job} ({message}). Read {key}"
                     );
                 }
             })

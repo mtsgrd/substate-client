@@ -1,6 +1,6 @@
-use substate_client::output::wake;
+use substate_client::output::{for_session, news, wake, wake_with};
 use substate_protocol::{
-    Advice, Batch, Lines, ReportId, SessionId, Signal, Told,
+    Advice, Batch, BuildOn, Lines, ReportId, SessionId, Signal, Told,
     github::{Kind, Notice},
     keys,
 };
@@ -34,6 +34,9 @@ fn signal(advice: Advice) -> Signal {
         branch: None,
         repeat: false,
         rebase: false,
+        pushed: false,
+        waiting: false,
+        build_on: None,
     }
 }
 
@@ -108,15 +111,17 @@ fn notes_never_wake_and_follow_actionable_advice() {
     let mut all = vec![notice(Kind::Landed)];
     all.extend(notes);
     let batch = told(17, all, &[signal(Advice::Note), signal(Advice::Continue)]);
-    let (text, _) = wake(batch, false).unwrap();
+    let (text, display) = wake(batch.clone(), false).unwrap();
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
+    assert_eq!(lines.len(), 4, "{text}");
     assert!(lines[0].contains("abcdef1 landed on main"));
-    // Going first, like a note, rides along after what woke the session.
+    // Going first rides along after what woke the session; a note, which
+    // asks nothing, is taken as read without a line.
     assert!(lines[1].contains("green again"));
     assert!(lines[2].contains("fixer role"));
-    assert!(lines[3..].iter().any(|l| l.contains("Continue")), "{text}");
-    assert!(lines[3..].iter().any(|l| l.contains("Carry on")), "{text}");
+    assert!(lines[3].contains("Continue"), "{text}");
+    assert!(!text.contains("Carry on"), "{text}");
+    assert_eq!(display, batch);
     assert!(wake(told(17, vec![], &[signal(Advice::Continue)]), false).is_none());
 }
 
@@ -260,7 +265,7 @@ fn yield_advice_names_the_session_that_goes_first() {
         ),
         "{text}"
     );
-    assert_eq!(text.matches("Push yours").count(), 1, "{text}");
+    assert_eq!(text.matches("push now to go first").count(), 1, "{text}");
 }
 
 #[test]
@@ -272,6 +277,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         kind,
         commit: None,
         told: vec![],
+        messages: vec![],
     };
     let mut batch = Batch {
         position: 6,
@@ -297,6 +303,7 @@ fn a_branch_health_wake_says_what_its_checks_did() {
             kind: keys::Kind::Changed,
             commit: Some("abcdef123456".into()),
             told: vec![],
+            messages: vec![],
         }],
     };
     let (text, _) = wake(health("red"), false).unwrap();
@@ -328,9 +335,10 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
             kind: keys::Kind::Changed,
             commit: Some("abcdef123456".into()),
             told: vec![],
+            messages: vec![],
         }],
     };
-    let (text, shown) = wake_with(batch.clone(), true, &|event, values| {
+    let (text, shown) = wake_with(batch.clone(), true, false, &|event, values| {
         assert_eq!(event.id, "ci-failed");
         hints::expand("Inspect {{branch}} at {{commit}}.", values).ok()
     })
@@ -338,7 +346,7 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
     assert!(text.starts_with("Replaying an unconfirmed wake.\nChecks failed for abcdef1 on main."));
     assert!(text.contains("Repository hint: Inspect main at abcdef123456."));
     assert_eq!(shown.position, 15);
-    let fallback = wake_with(batch.clone(), false, &|_, _| Some("x".repeat(400))).unwrap();
+    let fallback = wake_with(batch.clone(), false, false, &|_, _| Some("x".repeat(400))).unwrap();
     assert_eq!(fallback.0, wake(batch, false).unwrap().0);
 }
 
@@ -364,7 +372,7 @@ fn advice_names_the_branch_before_the_session_and_repeats_stay_quiet() {
         ..leader.clone()
     };
     let (text, _) = wake(told(11, vec![], &[long]), false).unwrap();
-    assert!(text.contains("land after it."), "{text}");
+    assert!(text.contains("and can build on it."), "{text}");
     let branch_only = Signal {
         other: None,
         ..leader.clone()
@@ -381,11 +389,163 @@ fn advice_names_the_branch_before_the_session_and_repeats_stay_quiet() {
         text.contains("bob/pinned (session auto-31c3) changed since you built on it"),
         "{text}"
     );
-    assert!(text.contains("Rebase onto it"), "{text}");
+    assert!(
+        text.contains("Rebase onto its branch as it is now"),
+        "{text}"
+    );
     // Only a repeat: nothing wakes, so it waits for the next wake.
     let repeat = Signal {
         repeat: true,
         ..leader
     };
     assert!(wake(told(11, vec![], &[repeat]), false).is_none());
+}
+
+#[test]
+fn a_yield_to_an_unpushed_branch_says_finished_work_can_go_first() {
+    let (text, _) = wake(told(11, vec![], &[signal(Advice::Yield)]), false).unwrap();
+    assert!(text.contains("isn't pushed. If yours is tested and no pushed branch is ahead of you, push now to go first."), "{text}");
+    assert!(!text.contains("only after it lands"), "{text}");
+}
+
+#[test]
+fn a_yield_to_a_pushed_branch_says_to_build_on_it() {
+    let pushed = Signal {
+        other: Some("auto-31c3".into()),
+        branch: Some("bob/pinned".into()),
+        pushed: true,
+        ..signal(Advice::Yield)
+    };
+    let (text, _) = wake(told(11, vec![], &[pushed]), false).unwrap();
+    assert!(text.contains("bob/pinned (session auto-31c3) is ahead of you in line on src/lib.rs lines 3–5, and its branch is pushed. If your CI can land a branch on top of another, build on it now"), "{text}");
+}
+
+#[test]
+fn advice_for_a_session_already_waiting_rides_along_with_its_next_wake() {
+    let more = Signal {
+        other: Some("auto-77aa".into()),
+        branch: Some("carol/series".into()),
+        waiting: true,
+        ..signal(Advice::Yield)
+    };
+    let freed = Signal {
+        path: "src/main.rs".into(),
+        waiting: true,
+        ..signal(Advice::Resume)
+    };
+    let held = [more.clone(), freed.clone()];
+    assert!(wake(told(11, vec![], &held), false).is_none());
+    // Read before a push, they show.
+    let (read, _) = wake_with(told(11, vec![], &held), false, true, &|_, _| None).unwrap();
+    assert!(
+        read.contains("carol/series (session auto-77aa) is ahead"),
+        "{read}"
+    );
+    // The wake that frees it last shows them too.
+    let last = Signal {
+        path: "src/web.rs".into(),
+        position: 12,
+        ..signal(Advice::Resume)
+    };
+    let (text, _) = wake(told(12, vec![], &[more, freed, last]), false).unwrap();
+    assert!(
+        text.contains("carol/series (session auto-77aa) is ahead"),
+        "{text}"
+    );
+    assert!(
+        text.contains("src/main.rs") && text.contains("src/web.rs"),
+        "{text}"
+    );
+}
+
+#[test]
+fn of_several_pushed_branches_a_yield_says_which_to_build_on() {
+    let pushed = |build_on| Signal {
+        other: Some("auto-31c3".into()),
+        branch: Some("bob/pinned".into()),
+        pushed: true,
+        build_on: Some(build_on),
+        ..signal(Advice::Yield)
+    };
+    let text = |build_on| {
+        wake(told(11, vec![], &[pushed(build_on)]), false)
+            .unwrap()
+            .0
+    };
+    let this = text(BuildOn::This);
+    assert!(this.contains("is pushed and holds the other pushed branches ahead of you. If your CI can land a branch on top of another, build on it now"), "{this}");
+    let other = text(BuildOn::Other("carol/series".into()));
+    assert!(other.contains("but carol/series, pushed too, holds it. If your CI can land a branch on top of another, build on carol/series now"), "{other}");
+    assert!(
+        other.contains("Otherwise push yours only after carol/series lands."),
+        "{other}"
+    );
+    let neither = text(BuildOn::Neither);
+    assert!(neither.contains("none holds all the rest. Push yours only after all but one of them land, then build on that one."), "{neither}");
+}
+
+#[test]
+fn a_repeat_on_another_wake_is_taken_as_read_unsaid() {
+    let repeat = Signal {
+        other: Some("auto-31c3".into()),
+        branch: Some("bob/pinned".into()),
+        repeat: true,
+        ..signal(Advice::Yield)
+    };
+    let new = Signal {
+        other: Some("auto-77aa".into()),
+        branch: Some("carol/series".into()),
+        repeat: false,
+        ..repeat.clone()
+    };
+    let batch = told(11, vec![], &[repeat, new]);
+    let (text, display) = wake(batch.clone(), false).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("carol/series (session auto-77aa) is ahead"),
+        "{text}"
+    );
+    assert_eq!(display, batch);
+}
+
+#[test]
+fn one_listener_prints_a_message_to_two_of_its_sessions_once() {
+    let mut printed = vec![];
+    let told = "carol (session c) tells you: limits are 10 a day\n";
+    let ahead = "carol/series (session c) is ahead of you\n";
+    let mut say = |to: &str, text: &str| news(&for_session(Some(to), to, text), &mut printed);
+    assert!(say("alice/a", told));
+    assert!(!say("alice/b", told));
+    // Advice is each session's own to act on, even when it reads the same.
+    assert!(say("alice/a", ahead));
+    assert!(say("alice/b", ahead));
+}
+
+#[test]
+fn a_message_from_another_session_is_shown_as_said() {
+    let batch = Batch {
+        position: 7,
+        keys: vec![keys::Notice {
+            position: 7,
+            key: "substate/sessions/bob/messages".into(),
+            status: "message".into(),
+            kind: keys::Kind::Changed,
+            commit: None,
+            told: vec![],
+            messages: vec![keys::Message {
+                position: 7,
+                from: "carol".into(),
+                branch: Some("carol/reactions".into()),
+                text: "I push the Reaction type first; build on it".into(),
+            }],
+        }],
+    };
+    let (text, display) = wake(batch.clone(), false).unwrap();
+    assert!(
+        text.contains(
+            "carol/reactions (session carol) tells you: I push the Reaction type first; build on it"
+        ),
+        "{text}"
+    );
+    assert_eq!(display, batch);
 }

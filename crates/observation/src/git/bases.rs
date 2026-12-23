@@ -2,7 +2,7 @@
 //! it as of the comparison base. Two checkouts whose merge-bases differ still
 //! hold the same base file when they name the same commit, so their line
 //! ranges are comparable. Only commit IDs enter a report, never object IDs.
-use super::{Files, git, utf8};
+use super::{Files, HUNKS, git, hunk_side, utf8};
 use std::collections::BTreeMap;
 use std::path::Path;
 use substate_protocol::{Lines, Rebased};
@@ -86,18 +86,9 @@ type Hunk = (u32, u32, u32, u32);
 /// What the branch changed in one path. None is a failed diff.
 fn changes(root: &Path, base: &str, tip: &str, path: &str) -> Option<Vec<Hunk>> {
     let result = git(root)
-        .args([
-            "--literal-pathspecs",
-            "diff",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-renames",
-            base,
-            tip,
-            "--",
-            path,
-        ])
+        .args(["--literal-pathspecs", "diff"])
+        .args(HUNKS)
+        .args([base, tip, "--", path])
         .output()
         .ok()?;
     if !result.status.success() {
@@ -112,13 +103,9 @@ fn changes(root: &Path, base: &str, tip: &str, path: &str) -> Option<Vec<Hunk>> 
 }
 
 fn hunk(header: &str) -> Option<Hunk> {
-    let side = |spec: &str| -> Option<(u32, u32)> {
-        let (start, count) = spec.split_once(',').unwrap_or((spec, "1"));
-        Some((start.parse().ok()?, count.parse().ok()?))
-    };
     let mut parts = header.split(' ');
-    let (a, b) = side(parts.next()?)?;
-    let (c, d) = side(parts.next()?.strip_prefix('+')?)?;
+    let (a, b) = hunk_side(parts.next()?.as_bytes())?;
+    let (c, d) = hunk_side(parts.next()?.strip_prefix('+')?.as_bytes())?;
     Some((a, b, c, d))
 }
 

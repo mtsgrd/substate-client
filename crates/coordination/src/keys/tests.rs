@@ -2,7 +2,6 @@ use super::*;
 use substate_protocol::ReportId;
 
 const KEY: &str = "deploy/web";
-const LEASE: &str = "lease/build";
 
 fn id(name: &str) -> SessionId {
     SessionId(name.into())
@@ -30,6 +29,7 @@ fn active() -> BTreeMap<SessionId, WorkingSet> {
                 rebased: Default::default(),
                 pushed: false,
                 branch: None,
+                default_branch: None,
                 commits: Vec::new(),
                 origins: BTreeMap::new(),
                 git: None,
@@ -60,6 +60,7 @@ fn set_at(status: &str, version: Option<u64>, commit: Option<String>) -> Operati
 fn subscribe(key: &str) -> Operation {
     Operation::Subscribe {
         keys: vec![key.into()],
+        once: false,
     }
 }
 
@@ -163,29 +164,6 @@ fn only_changing_the_commit_publishes_a_new_version_and_wakes_interested_session
 }
 
 #[test]
-fn webhook_commits_survive_history_and_omission_clears_the_current_value() {
-    let mut store = Store::default();
-    let active = active();
-    let commit = "2170fdeb".repeat(5);
-    let op = set_at("ready", None, Some(commit.clone()));
-    let response = store
-        .webhook("deploy", op, None, &context(1, &active))
-        .unwrap();
-    let history = store.run("a", Operation::State { key: None }, 2);
-    assert_eq!(response, history);
-    let saved = serde_json::to_string(&history).unwrap();
-    let cleared = store.one("a", set("ready", Some(1)), 3);
-    assert_eq!((cleared.version, cleared.commit.as_deref()), (2, None));
-    // Nobody watches the key.
-    assert!(store.events("b").is_empty());
-    store.restore();
-    assert_eq!(store.one("b", state(KEY), 4), cleared);
-    let prior: Vec<Record> = serde_json::from_str(&saved).unwrap();
-    assert_eq!(prior[0].commit, Some(commit));
-    assert_eq!(prior[0].source.kind, Writer::Webhook);
-}
-
-#[test]
 fn older_stored_statuses_without_a_commit_remain_readable() {
     let mut store = Store::default();
     let original = store.one("a", set("running", None), 1);
@@ -223,6 +201,7 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
                 kind: Kind::Changed,
                 commit: None,
                 told: vec![],
+                messages: vec![],
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -232,37 +211,6 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
     assert!(store.events("b").is_empty());
     assert!(store.events("d").is_empty());
     assert_eq!(store.events("a"), [(18, Kind::Changed)]);
-}
-
-#[test]
-fn webhook_cannot_set_a_reserved_key_or_impersonate_a_session() {
-    let mut store = Store::default();
-    let active = active();
-    let ctx = context(5, &active);
-    let mut reserved = set("passed", None);
-    if let Operation::Set { key, .. } = &mut reserved {
-        *key = "substate/health/main".into();
-    }
-    assert!(store.webhook("a", reserved, None, &ctx).is_err());
-    assert_eq!(store.position(), 0);
-    let result = store
-        .webhook("a", set("passed", Some(0)), None, &ctx)
-        .unwrap();
-    assert_eq!(
-        result[0].source,
-        Source {
-            kind: Writer::Webhook,
-            id: "a".into(),
-            at: 5
-        }
-    );
-    assert!(store.events("a").is_empty());
-    assert!(
-        store
-            .webhook("a", set("stale", Some(0)), None, &context(6, &active))
-            .is_err()
-    );
-    assert_eq!(store.position(), 15);
 }
 
 fn json(value: serde_json::Value, version: Option<u64>) -> Operation {
@@ -283,6 +231,7 @@ fn a_key_holds_any_json_and_tells_its_watchers() {
         "b",
         Operation::Subscribe {
             keys: vec![KEY.into()],
+            once: false,
         },
         1,
     );
@@ -320,21 +269,7 @@ fn null_clears_a_key_and_keeps_its_version() {
 }
 
 #[test]
-fn stores_saved_with_a_status_word_read_as_that_string() {
-    let mut store = Store::default();
-    let original = store.one("a", set("running", None), 1);
-    let mut saved = serde_json::to_value(store).unwrap();
-    let custom = saved["entries"][KEY]["value"]["Custom"]
-        .as_object_mut()
-        .unwrap();
-    let word = custom.remove("value").unwrap();
-    custom.insert("status".into(), word);
-    let mut restored: Store = serde_json::from_value(saved).unwrap();
-    assert_eq!(restored.one("b", state(KEY), 2), original);
-}
-
-#[test]
-fn a_webhook_status_wakes_only_the_one_session_it_was_built_from() {
+fn a_source_status_wakes_only_the_one_session_it_is_about() {
     let head = "ab12".repeat(10);
     let on = |active: &mut BTreeMap<SessionId, WorkingSet>, name: &str, at: &str| {
         active.get_mut(&id(name)).unwrap().git = Some(substate_protocol::github::GitContext {
@@ -347,16 +282,23 @@ fn a_webhook_status_wakes_only_the_one_session_it_was_built_from() {
     // Sessions d and e edit no reported path and watch nothing.
     let woken = |active: &BTreeMap<SessionId, WorkingSet>, built: Option<(&str, &str)>| {
         let mut store = Store::default();
-        store
-            .webhook("ci", set("landed", None), built, &context(1, active))
-            .unwrap();
+        let landed = Reported {
+            about: built.map(|(branch, head)| (branch.to_owned(), head.to_owned())),
+            ..report("landed")
+        };
+        store.reflect_source(
+            "ci",
+            &scopes(&[KEY]),
+            BTreeMap::from([(KEY.to_owned(), landed)]),
+            &context(1, active),
+        );
         (store.events("d"), store.events("e"))
     };
     let built = Some(("fix-login", head.as_str()));
     let mut active = active();
     on(&mut active, "d", &head);
     assert_eq!(woken(&active, built), (vec![(11, Kind::Changed)], vec![]));
-    // Without the sender's branch and commit nobody is told unasked.
+    // Without the branch and commit it's about, nobody is told unasked.
     assert_eq!(woken(&active, None), (vec![], vec![]));
     // Another branch, or a commit the session is not at, is not its work.
     assert_eq!(
@@ -388,6 +330,7 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
     store.one("a", named("deployed", "no"), 2);
     let watch = |keys: &[&str]| Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
+        once: false,
     };
     // A late watcher hears the current value once, at the position it began.
     store.run("b", watch(&["deploy/**"]), 3);
@@ -417,6 +360,96 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
         .map(|n| n.key)
         .collect();
     assert_eq!(told, ["deploy/web", "release/web"]);
+}
+
+fn named(key: &str, value: &str) -> Operation {
+    Operation::Set {
+        key: key.into(),
+        value: value.into(),
+        commit: None,
+        detail: None,
+        link: None,
+        if_version: None,
+    }
+}
+
+fn watch(keys: &[&str], once: bool) -> Operation {
+    Operation::Subscribe {
+        keys: keys.iter().map(|key| (*key).into()).collect(),
+        once,
+    }
+}
+
+fn unwatch(keys: &[&str]) -> Operation {
+    Operation::Unsubscribe {
+        keys: keys.iter().map(|key| (*key).into()).collect(),
+    }
+}
+
+fn told(store: &Store, name: &str, after: u64) -> Vec<String> {
+    store
+        .notices(&id(name), after)
+        .into_iter()
+        .map(|n| n.key)
+        .collect()
+}
+
+#[test]
+fn unwatching_drops_exactly_the_names_given_and_says_which_were_not_watched() {
+    let mut store = Store::default();
+    store.run("b", watch(&["deploy/**", KEY], false), 1);
+    let answer = store.run("b", unwatch(&["deploy/**", "build/**"]), 2);
+    let not_watched: Vec<_> = answer
+        .iter()
+        .map(|r| (r.key.as_str(), r.status.as_str()))
+        .collect();
+    assert_eq!(
+        not_watched,
+        [("build/**", substate_protocol::keys::NOT_WATCHED)]
+    );
+    // The name it still watches wakes it; the one it dropped doesn't.
+    store.one("a", named("deploy/api", "ready"), 3);
+    store.one("a", named(KEY, "ready"), 4);
+    assert_eq!(told(&store, "b", 12), [KEY]);
+    assert!(store.run("b", unwatch(&[KEY]), 5).is_empty());
+    store.one("a", named(KEY, "failed"), 6);
+    assert_eq!(told(&store, "b", 14), Vec::<String>::new());
+    // A watch dropped before it told what the key holds tells nothing.
+    store.run("c", watch(&[KEY], false), 7);
+    store.run("c", unwatch(&[KEY]), 8);
+    assert_eq!(store.events("c"), []);
+    assert!(store.subscriptions.is_empty());
+    let empty = store.rejected("b", unwatch(&[]), 9);
+    assert_eq!(empty, "name a key to stop watching");
+}
+
+#[test]
+fn a_watch_once_ends_with_the_first_change_that_wakes_the_session() {
+    let mut store = Store::default();
+    store.one("a", named(KEY, "deploying"), 1);
+    // Telling what the key holds doesn't end it; the next change does.
+    store.run("b", watch(&[KEY], true), 2);
+    assert_eq!(store.events("b"), [(12, Kind::Changed)]);
+    store.one("a", named(KEY, "deployed"), 3);
+    assert_eq!(told(&store, "b", 12), [KEY]);
+    store.one("a", named(KEY, "deploying"), 4);
+    assert_eq!(told(&store, "b", 13), Vec::<String>::new());
+    // Its own write wakes nobody, so the watch goes on.
+    store.run("b", watch(&["deploy/api"], true), 5);
+    store.one("b", named("deploy/api", "mine"), 6);
+    store.one("a", named("deploy/api", "theirs"), 7);
+    assert_eq!(told(&store, "b", 16), ["deploy/api"]);
+    // The latest watch of a name says how long: a plain one keeps it.
+    store.run("b", watch(&["release/**"], true), 8);
+    store.run("b", watch(&["release/**"], false), 9);
+    store.one("a", named("release/web", "cut"), 10);
+    store.one("a", named("release/api", "cut"), 11);
+    assert_eq!(told(&store, "b", 20), ["release/api"]);
+    assert!(store.once.is_empty());
+    // Unwatching a name watched once forgets it was.
+    store.run("b", watch(&["build/**"], true), 12);
+    store.run("b", unwatch(&["build/**"]), 13);
+    assert!(store.once.is_empty());
 }
 
 const READY: &str = "release/ready";
@@ -551,20 +584,6 @@ fn sessions_are_keys_that_say_where_they_overlap_and_clear_when_they_end() {
 }
 
 #[test]
-fn a_reservation_stored_before_they_were_removed_stays_stored_and_unread() {
-    let old = r#"{"entries":{"lease/build":{"value":{"Lease":{"slots":1,"holders":["a"]}},
-        "version":2,"position":3,"source":{"kind":"session","id":"a","at":1},
-        "changed":[],"handoffs":{"b":[3,"granted"]}}},"subscriptions":{},"position":3}"#;
-    let mut store: Store = serde_json::from_str(old).unwrap();
-    assert!(store.status(LEASE).is_empty());
-    assert!(store.run("a", Operation::State { key: None }, 5).is_empty());
-    assert!(store.notices(&id("b"), 0).is_empty());
-    store.run("a", set("ready", None), 7);
-    let saved = serde_json::to_string(&store).unwrap();
-    assert!(saved.contains(r#""Lease":{"#) && saved.contains(r#""holders":["a"]"#));
-}
-
-#[test]
 fn a_read_ending_in_a_slash_lists_every_key_under_it() {
     let mut store = Store::default();
     store.one("a", set("ready", None), 1);
@@ -610,4 +629,209 @@ fn reflecting_a_family_clears_only_what_substate_wrote() {
     assert_eq!(held(&mut store, "substate/roles/old"), None);
     assert!(held(&mut store, "substate/roles/fixer").is_some());
     assert!(held(&mut store, "substate/roles/fixer/work").is_some());
+}
+
+fn report(value: &str) -> Reported {
+    Reported {
+        value: value.into(),
+        ..Reported::default()
+    }
+}
+
+fn scopes(scopes: &[&str]) -> Vec<String> {
+    scopes.iter().map(|&scope| scope.to_owned()).collect()
+}
+
+fn set_key(key: &str, value: &str) -> Operation {
+    let mut op = set(value, None);
+    if let Operation::Set { key: k, .. } = &mut op {
+        *k = key.into();
+    }
+    op
+}
+
+#[test]
+fn a_source_takes_the_keys_its_grant_names() {
+    let sessions = active();
+    let mut store = Store::default();
+    store.one("a", set_key("issue/linear/1", "mine"), 1);
+    store.one("a", set_key("issue/linear/2", "stale"), 1);
+    store.one("a", set_key("issue/other", "kept"), 1);
+    store.run("a", rule_at("issue/linear/ready"), 1);
+    let current = BTreeMap::from([("issue/linear/1".to_owned(), report("started"))]);
+    store.reflect_source(
+        "linear",
+        &scopes(&["issue/linear/"]),
+        current,
+        &context(2, &sessions),
+    );
+    let one = store.one("a", state("issue/linear/1"), 3);
+    assert_eq!(one.value, Some("started".into()));
+    assert_eq!(
+        (one.source.kind, one.source.id.as_str()),
+        (Writer::Source, "linear")
+    );
+    // What it doesn't report is cleared, and a rule there stops.
+    assert_eq!(store.one("a", state("issue/linear/2"), 3).value, None);
+    assert!(!store.rules.contains_key("issue/linear/ready"));
+    assert_eq!(
+        store.one("a", state("issue/other"), 3).value,
+        Some("kept".into())
+    );
+    // Only the source sets them now.
+    assert_eq!(
+        store.rejected("a", set_key("issue/linear/1", "x"), 4),
+        SOURCE_SETS
+    );
+    assert_eq!(
+        store.rejected("a", set_key("issue/linear/9", "x"), 4),
+        SOURCE_SETS
+    );
+    assert_eq!(
+        store.rejected("a", rule_at("issue/linear/9"), 4),
+        SOURCE_SETS
+    );
+    store.one("a", set_key("issue/other", "free"), 4);
+    // A source that is gone gives its keys up, cleared.
+    store.reflect_source("linear", &[], BTreeMap::new(), &context(5, &sessions));
+    assert_eq!(store.one("a", state("issue/linear/1"), 6).value, None);
+    store.one("a", set_key("issue/linear/1", "free"), 6);
+}
+
+#[test]
+fn a_source_owns_its_scope_before_it_reports() {
+    let sessions = active();
+    let mut store = Store::default();
+    store.one("a", set_key("issue/1", "mine"), 1);
+    store.reflect_source(
+        "linear",
+        &scopes(&["issue/"]),
+        BTreeMap::new(),
+        &context(2, &sessions),
+    );
+    assert_eq!(store.position(), context(2, &sessions).position);
+    assert_eq!(store.one("a", state("issue/1"), 3).value, None);
+    assert_eq!(store.rejected("a", set_key("issue/2", "x"), 3), SOURCE_SETS);
+}
+
+#[test]
+fn a_report_that_changes_nothing_wakes_no_one() {
+    let sessions = active();
+    let mut store = Store::default();
+    store.run("b", subscribe("issue/**"), 1);
+    let current = || BTreeMap::from([("issue/1".to_owned(), report("open"))]);
+    let issue = scopes(&["issue/"]);
+    store.reflect_source("linear", &issue, current(), &context(2, &sessions));
+    let at = store.one("a", state("issue/1"), 3).version;
+    store.reflect_source("linear", &issue, current(), &context(4, &sessions));
+    assert_eq!(store.one("a", state("issue/1"), 5).version, at);
+}
+
+#[test]
+fn a_source_owns_every_key_and_prefix_its_scope_lists() {
+    let sessions = active();
+    let mut store = Store::default();
+    store.one("a", set_key("master", "ok"), 1);
+    store.one("a", set_key("landings", "held"), 1);
+    let landed = Reported {
+        value: "landed".into(),
+        commit: Some("a".repeat(40)),
+        detail: Some("Fix the parser".into()),
+        link: Some("https://ci.example/builds/7".into()),
+        about: None,
+    };
+    let current = BTreeMap::from([
+        ("land/topic".to_owned(), landed),
+        ("master".to_owned(), report("ok")),
+    ]);
+    let ci = scopes(&["land/", "master"]);
+    let landings = store.reflect_source("ci", &ci, current.clone(), &context(2, &sessions));
+    assert_eq!(landings, [("topic".to_owned(), "a".repeat(40))]);
+    // A landing it already reported isn't reported again.
+    assert!(
+        store
+            .reflect_source("ci", &ci, current, &context(3, &sessions))
+            .is_empty()
+    );
+    let land = store.one("a", state("land/topic"), 3);
+    assert_eq!(
+        (land.detail.as_deref(), land.link.as_deref()),
+        (Some("Fix the parser"), Some("https://ci.example/builds/7"))
+    );
+    assert_eq!(
+        store.one("a", state("master"), 3).source.kind,
+        Writer::Source
+    );
+    assert_eq!(
+        store.rejected("a", set_key("land/other", "x"), 3),
+        SOURCE_SETS
+    );
+    // A key the scope doesn't list stays the sessions'.
+    store.one("a", set_key("landings", "free"), 3);
+    // Dropping one entry gives up its keys and keeps the rest.
+    let current = BTreeMap::from([("master".to_owned(), report("ok"))]);
+    store.reflect_source("ci", &scopes(&["master"]), current, &context(4, &sessions));
+    assert_eq!(store.one("a", state("land/topic"), 5).value, None);
+    store.one("a", set_key("land/topic", "mine"), 5);
+    assert_eq!(store.rejected("a", set_key("master", "x"), 5), SOURCE_SETS);
+}
+
+fn rule_at(key: &str) -> Operation {
+    let mut op = rule(&["deploy/*"]);
+    if let Operation::Rule { key: k, .. } = &mut op {
+        *k = key.into();
+    }
+    op
+}
+
+fn tell(to: &str, text: &str) -> Operation {
+    Operation::Tell {
+        to: to.into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn a_session_tells_another_one_line_that_wakes_it_once() {
+    let mut store = Store::default();
+    let record = store.one("a", tell("b", "I push the shared type first"), 1);
+    assert_eq!(
+        (record.key.as_str(), record.status.as_str()),
+        ("substate/sessions/b/messages", "message")
+    );
+    // Only b hears it, and once: past its cursor, nothing is left.
+    let heard = store.notices(&id("b"), 0);
+    let line = Message {
+        position: 11,
+        from: "a".into(),
+        branch: None,
+        text: "I push the shared type first".into(),
+    };
+    assert_eq!(
+        (heard.len(), heard[0].kind, &heard[0].messages),
+        (1, Kind::Changed, &vec![line])
+    );
+    assert!(heard[0].told.is_empty());
+    assert!(store.notices(&id("b"), 11).is_empty());
+    assert!(store.notices(&id("a"), 0).is_empty());
+    // A second line keeps the first, and b hears only the new one.
+    store.run("c", tell("b", "Done with src/ab"), 2);
+    store.restore();
+    let from: Vec<_> = store.notices(&id("b"), 11)[0]
+        .messages
+        .iter()
+        .map(|m| m.from.clone())
+        .collect();
+    assert_eq!(from, ["c"]);
+    for (to, text, reason) in [
+        ("zz", "hello", "no active session has that name"),
+        ("a", "hello", "a session cannot tell itself"),
+        (
+            "b",
+            "two\nlines",
+            "a message is one line of up to 400 characters",
+        ),
+    ] {
+        assert_eq!(store.rejected("a", tell(to, text), 3), reason);
+    }
 }

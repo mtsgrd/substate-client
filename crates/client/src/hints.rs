@@ -33,22 +33,25 @@ fn event_instructions(event: Event, raw: &str) -> io::Result<String> {
 }
 
 pub(super) fn event_text(root: &Path, event: Event, values: Values<'_>) -> Option<String> {
-    let dir = files::config_dir(root, "hints", false).ok()?;
-    let raw = files::read(&dir.join(format!("{}.yaml", event.id))).ok()?;
-    let text = event_instructions(event, &raw).ok()?;
-    Some(
-        expand(&text, values)
-            .ok()?
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    let raw = files::current(root, Hint(event)).ok()??;
+    render(&event_instructions(event, &raw).ok()?, values).ok()
 }
 
-#[derive(Clone, Copy)]
-enum Hint {
-    Event(Event),
+/// Guidance as the agent reads it: the fields filled in, on one line. The
+/// editor previews it the same way.
+fn render(text: &str, values: Values<'_>) -> Result<String, &'static str> {
+    Ok(expand(text, values)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
 }
+
+/// Where a checkout keeps its hints, from its root.
+const DIR: &str = ".substate/hints";
+
+/// The guidance for one event, in a file of its own there.
+#[derive(Clone, Copy)]
+struct Hint(Event);
 
 impl Hint {
     fn parse(id: &str) -> io::Result<Self> {
@@ -56,34 +59,26 @@ impl Hint {
             .iter()
             .find(|e| Some(e.id) == id.strip_prefix("event/"))
             .copied()
-            .map(Self::Event)
+            .map(Self)
             .ok_or_else(|| io::Error::other("Unknown hint"))
     }
-    fn location(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Event(e) => ("hints", e.id),
-        }
+    fn file_name(self) -> String {
+        format!("{}.yaml", self.0.id)
     }
     fn path(self) -> String {
-        let (dir, name) = self.location();
-        format!(".substate/{dir}/{name}.yaml")
+        format!("{DIR}/{}", self.file_name())
     }
-    fn default_yaml(self) -> Option<String> {
-        match self {
-            Self::Event(e) => Some(format!(
-                "event: {}\ninstructions: |\n  {}\n",
-                e.id, e.instructions
-            )),
-        }
+    fn default_yaml(self) -> String {
+        format!(
+            "event: {}\ninstructions: |\n  {}\n",
+            self.0.id, self.0.instructions
+        )
     }
     fn describe(self, raw: &str) -> io::Result<Value> {
-        let (text, fields, trigger) = match self {
-            Self::Event(e) => (
-                event_instructions(e, raw)?,
-                e.fields.to_vec(),
-                e.trigger.to_owned(),
-            ),
-        };
+        let Event {
+            fields, trigger, ..
+        } = self.0;
+        let text = event_instructions(self.0, raw)?;
         let values: Vec<_> = fields.iter().map(|&name| (name, "sample")).collect();
         expand(&text, &values).map_err(io::Error::other)?;
         Ok(json!({"text":text,"fields":fields,"trigger":trigger}))
@@ -91,35 +86,29 @@ impl Hint {
     fn open(self, root: &Path) -> io::Result<Value> {
         let current = files::current(root, self)?;
         let default = self.default_yaml();
-        let raw = current
-            .as_ref()
-            .or(default.as_ref())
-            .ok_or_else(|| io::Error::other("Missing hint"))?;
+        let raw = current.as_ref().unwrap_or(&default);
         let mut info = self.describe(raw)?;
         info["yaml"] = json!(raw);
         info["original"] = json!(current);
         info["path"] = json!(self.path());
-        if let Some(yaml) = default {
-            info["default"] = self.describe(&yaml)?["text"].take();
-        }
+        info["default"] = self.describe(&default)?["text"].take();
         Ok(info)
     }
 }
 
-fn catalog() -> io::Result<Value> {
-    let mut rows = Vec::new();
-    for e in EVENTS {
-        rows.push(json!({"id":format!("event/{}",e.id),"label":e.label}));
-    }
-    Ok(json!(rows))
+fn catalog() -> Value {
+    EVENTS
+        .iter()
+        .map(|e| json!({"id":format!("event/{}",e.id),"label":e.label}))
+        .collect()
 }
 
 pub(super) fn run(args: &[&str]) -> io::Result<()> {
-    let (root, _) = git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+    let (root, _) = git_setup::checkout()?;
     let mut out = io::stdout();
     match args {
         ["edit"] | ["edit", "--no-open"] => server::serve(&root, args.len() == 1),
-        ["list"] => writeln!(out, "{}", catalog()?),
+        ["list"] => writeln!(out, "{}", catalog()),
         ["show", id] => writeln!(out, "{}", Hint::parse(id)?.open(&root)?),
         ["validate", id] => Hint::parse(id)?.open(&root).map(drop),
         ["history", id] => writeln!(out, "{}", files::history(&root, Hint::parse(id)?)?),

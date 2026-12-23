@@ -146,20 +146,14 @@ impl Scan {
         let edited = fingerprints
             .zip(next)
             .is_some_and(|(old, new)| old.replace(new));
-        if !force
-            && !edited
-            && let Some(last) = &self.last
-            && work.base == last.base
-            && work.insertions == last.insertions
-            && work.git == last.git
-            && work.origins == last.origins
-            && work.bases == last.bases
-            && work.rebased == last.rebased
-            && work.pushed == last.pushed
-            && work.branch == last.branch
-            && work.commits == last.commits
-            && work.files == last.files
-        {
+        // Unchanged but for the ID each snapshot draws anew.
+        let unchanged = |last: &WorkingSet| {
+            WorkingSet {
+                report: last.report.clone(),
+                ..work.clone()
+            } == *last
+        };
+        if !force && !edited && self.last.as_ref().is_some_and(unchanged) {
             return Ok(false);
         }
         self.last = Some(work);

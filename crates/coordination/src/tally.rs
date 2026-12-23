@@ -1,6 +1,6 @@
 //! Why pairs of sessions did or did not warn. Numbers only. The caller takes
 //! them after each committed change, and discards what a replay produced.
-use super::{Advice, Coordinator, File, Files, SessionId, Signal};
+use super::{Advice, Coordinator, Encounter, File, Files, SessionId, Signal};
 use std::collections::BTreeSet;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub struct Tally {
     /// Overlapping ranges where a side has no commit of its own for the
     /// path: uncommitted, or a history that names no single commit.
     pub unattributed: u64,
-    /// No common line evidence, so only a possible overlap.
+    /// No common line evidence, so ordered as one stretch.
     pub incomparable: u64,
     /// Recipients given something to act on, at most once each per change.
     pub decisions: u64,
@@ -30,8 +30,8 @@ enum Kind {
 
 impl File {
     fn meeting(&self, peer: &Self) -> Option<Kind> {
-        let advice = self.path_advice(peer);
-        if advice == Some(Advice::Note) {
+        let encounter = self.encounter(peer);
+        if encounter == Encounter::Note {
             return None;
         }
         Some(if self.shared(peer) {
@@ -40,7 +40,7 @@ impl File {
             } else {
                 Kind::Shared
             }
-        } else if advice.is_some() {
+        } else if encounter == Encounter::Whole {
             Kind::Incomparable
         } else if self.origin.is_some() && peer.origin.is_some() {
             Kind::Independent
@@ -94,7 +94,8 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use substate_protocol::{Lines, ReportId, WorkingSet};
+    use crate::testing::{lines, working_set};
+    use substate_protocol::{ReportId, WorkingSet};
 
     const NONE: Tally = Tally {
         shared: 0,
@@ -106,29 +107,14 @@ mod tests {
     };
 
     fn work(base: &str, commit: Option<char>) -> WorkingSet {
-        let lines = Lines {
-            start: 1.try_into().unwrap(),
-            end: 3.try_into().unwrap(),
-        };
+        let files = [("a".to_owned(), Some(vec![lines(1, 3)]))].into();
         WorkingSet {
-            repository_name: None,
-            task_title: None,
-            session_name: None,
-            insertions: Default::default(),
-            git: None,
-            cherry_picks: Default::default(),
-            bases: Default::default(),
-            rebased: Default::default(),
             pushed: true,
-            branch: None,
-            commits: Vec::new(),
             origins: commit
                 .map(|c| ("a".to_owned(), c.to_string().repeat(40)))
                 .into_iter()
                 .collect(),
-            report: ReportId("r".into()),
-            base: base.into(),
-            files: [("a".to_owned(), Some(vec![lines]))].into(),
+            ..working_set("r", base, files)
         }
     }
 

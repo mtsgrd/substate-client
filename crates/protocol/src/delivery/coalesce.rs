@@ -105,6 +105,9 @@ mod tests {
             branch: None,
             repeat: false,
             rebase: false,
+            pushed: false,
+            waiting: false,
+            build_on: None,
         }
     }
 

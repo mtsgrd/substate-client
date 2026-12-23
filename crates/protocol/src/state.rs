@@ -9,6 +9,17 @@ pub const READ: &str = "/v1/state/read";
 pub const WATCH: &str = "/v1/state/watch";
 pub const WRITE: &str = "/v1/state/write";
 pub const BINDINGS: &str = "/v1/state/bindings";
+/// A typed record a source reports one check's result as.
+pub const CHECK: &str = "check/v1";
+/// A typed record a source reports one deploy attempt's outcome as.
+pub const ROLLOUT: &str = "rollout/v1";
+/// A grant's `linkOrigin` that takes a link from any https origin, checked
+/// as a session's link is.
+pub const ANY_ORIGIN: &str = "*";
+/// The most keys and prefixes one grant's scope lists.
+pub const MAX_SCOPES: usize = 16;
+/// The highest attempt a typed record counts to, JSON's largest safe integer.
+pub const MAX_ATTEMPT: u64 = 9_007_199_254_740_991;
 
 pub fn source_id(id: &str) -> bool {
     id.len() <= 64
@@ -16,6 +27,14 @@ pub fn source_id(id: &str) -> bool {
             b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && b"_-".contains(&b))
         })
         && !id.is_empty()
+}
+
+/// A deploy's environment: lowercase letters, digits, `-`, `_` and `.`.
+pub fn valid_environment(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-_.".contains(&c))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,6 +98,10 @@ pub struct Evidence {
     pub link: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The branch's pushed commit the result came from, when `commit` names
+    /// another one, as a landing names the commit it landed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -89,9 +112,26 @@ pub struct Check {
     pub attempt: u64,
 }
 
+/// A `rollout/v1` value: how one attempt to deploy the commit its evidence
+/// names to `environment` ended. Attempts order one key's reports.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rollout {
+    pub status: Outcome,
+    pub environment: String,
+    pub attempt: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Deployed,
+    Failed,
+}
+
 impl Write {
     pub fn check(&self) -> Result<Option<Check>, &'static str> {
-        if self.kind.as_deref() != Some("check/v1") {
+        if self.kind.as_deref() != Some(CHECK) {
             return Ok(None);
         }
         let check: Check =
@@ -101,7 +141,15 @@ impl Write {
             .as_ref()
             .and_then(|e| e.commit.as_deref())
             .ok_or("missing commit")?;
-        if self.key != format!("check/{commit}/{}", check.name)
+        // check/SOURCE/COMMIT/NAME: each source reports under its own scope.
+        let source = self
+            .key
+            .strip_prefix("check/")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(source, _)| source)
+            .filter(|source| source_id(source))
+            .ok_or("invalid check subject")?;
+        if self.key != format!("check/{source}/{commit}/{}", check.name)
             || check.name.is_empty()
             || check.name.contains('/')
             || check.attempt == 0
@@ -109,6 +157,27 @@ impl Write {
             return Err("invalid check subject");
         }
         Ok(Some(check))
+    }
+
+    pub fn rollout(&self) -> Result<Option<Rollout>, &'static str> {
+        if self.kind.as_deref() != Some(ROLLOUT) {
+            return Ok(None);
+        }
+        let rollout: Rollout =
+            serde_json::from_value(self.value.clone()).map_err(|_| "invalid rollout")?;
+        if self
+            .evidence
+            .as_ref()
+            .and_then(|e| e.commit.as_ref())
+            .is_none()
+        {
+            return Err("missing commit");
+        }
+        if !valid_environment(&rollout.environment) || !(1..=MAX_ATTEMPT).contains(&rollout.attempt)
+        {
+            return Err("invalid rollout");
+        }
+        Ok(Some(rollout))
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -138,8 +207,12 @@ impl Write {
             keys::validate_key(kind)?;
         }
         if let Some(e) = &self.evidence {
-            if let Some(commit) = &e.commit {
+            for commit in [&e.commit, &e.head].into_iter().flatten() {
                 checks::validate_commit(commit)?;
+            }
+            // A head is the branch's: it says nothing without one.
+            if e.head.is_some() && e.branch.is_none() {
+                return Err("invalid evidence");
             }
             keys::validate_detail(e.title.as_deref())?;
             keys::validate_detail(e.branch.as_deref())?;
@@ -151,6 +224,7 @@ impl Write {
             return Err("invalid signal");
         }
         self.check()?;
+        self.rollout()?;
         Ok(())
     }
 }
@@ -158,7 +232,10 @@ impl Write {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
-    pub key: String,
+    /// The keys the source alone sets: each one key, or every key under one
+    /// that ends in `/`. A grant stored with one `key` reads as a list of it.
+    #[serde(alias = "key", deserialize_with = "one_or_more")]
+    pub keys: Vec<String>,
     #[serde(default)]
     pub signals: bool,
     #[serde(default)]
@@ -168,13 +245,48 @@ pub struct Policy {
     pub link_origin: Option<String>,
 }
 
+fn one_or_more<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scope {
+        One(String),
+        More(Vec<String>),
+    }
+    Ok(match Scope::deserialize(input)? {
+        Scope::One(key) => vec![key],
+        Scope::More(keys) => keys,
+    })
+}
+
 impl Policy {
     pub fn permits(&self, key: &str) -> bool {
-        if self.key.ends_with('/') {
-            key.starts_with(&self.key)
-        } else {
-            key == self.key
+        self.keys.iter().any(|scope| keys::covers(scope, key))
+    }
+
+    /// Whether this scope and `other` could name the same key.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.keys
+            .iter()
+            .any(|a| other.keys.iter().any(|b| keys::overlaps(a, b)))
+    }
+
+    /// One to [`MAX_SCOPES`] keys and prefixes, none naming another's keys.
+    pub fn validate_scope(&self) -> Result<(), &'static str> {
+        if self.keys.is_empty() || self.keys.len() > MAX_SCOPES {
+            return Err("invalid scope");
         }
+        for (i, scope) in self.keys.iter().enumerate() {
+            let key = scope.strip_suffix('/').unwrap_or(scope);
+            if keys::validate_key(key).is_err()
+                || scope.len() > 200
+                || self.keys[..i]
+                    .iter()
+                    .any(|other| keys::overlaps(other, scope))
+            {
+                return Err("invalid scope");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +340,76 @@ mod tests {
         assert!(!policy.permits("alert/sentry/190/42"));
         assert!(source_id("sentry_login"));
         assert!(!source_id("_other"));
+    }
+
+    #[test]
+    fn a_scope_lists_keys_and_prefixes_that_name_no_key_twice() {
+        let policy: Policy =
+            serde_json::from_value(json!({"keys":["land/","master","master/e2e"]})).unwrap();
+        assert!(policy.validate_scope().is_ok());
+        assert!(policy.permits("land/topic") && policy.permits("master/e2e"));
+        assert!(!policy.permits("master/other") && !policy.permits("landings"));
+        let other: Policy = serde_json::from_value(json!({"keys":["master/e2e"]})).unwrap();
+        assert!(policy.overlaps(&other) && other.overlaps(&policy));
+        let apart: Policy = serde_json::from_value(json!({"keys":["deploy/"]})).unwrap();
+        assert!(!policy.overlaps(&apart));
+        // A grant stored with one key reads, and is written again, as a list.
+        let stored: Policy = serde_json::from_value(json!({"key":"deploy/"})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&stored).unwrap()["keys"],
+            json!(["deploy/"])
+        );
+        for keys in [
+            json!([]),
+            json!(["land/", "land/x"]),
+            json!(["a", "a"]),
+            json!(["/"]),
+        ] {
+            let policy: Policy = serde_json::from_value(json!({ "keys": keys })).unwrap();
+            assert!(policy.validate_scope().is_err(), "{keys}");
+        }
+        let many: Vec<_> = (0..=MAX_SCOPES).map(|n| format!("k{n}")).collect();
+        let policy: Policy = serde_json::from_value(json!({ "keys": many })).unwrap();
+        assert!(policy.validate_scope().is_err());
+        assert!(serde_json::from_value::<Policy>(json!({"key":"a","keys":["b"]})).is_err());
+    }
+
+    #[test]
+    fn a_rollout_names_its_revision_environment_and_attempt() {
+        let write = |value: Value, evidence: Value| {
+            serde_json::from_value::<Write>(json!({"key":"deploy/web","id":"x","ifVersion":0,
+                "type":ROLLOUT,"value":value,"evidence":evidence}))
+            .unwrap()
+            .validate()
+        };
+        let commit = json!({"commit":"a".repeat(40)});
+        let good = json!({"status":"deployed","environment":"production","attempt":3});
+        assert!(write(good.clone(), commit.clone()).is_ok());
+        assert!(write(good, json!({})).is_err());
+        for bad in [
+            json!({"status":"running","environment":"production","attempt":3}),
+            json!({"status":"failed","environment":"Production","attempt":3}),
+            json!({"status":"failed","environment":"production","attempt":0}),
+            json!({"status":"failed","environment":"production","attempt":MAX_ATTEMPT + 1}),
+            json!({"status":"failed","environment":"production","attempt":3,"extra":1}),
+        ] {
+            assert!(write(bad.clone(), commit.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_head_belongs_to_a_branch() {
+        let write = |evidence: Value| {
+            serde_json::from_value::<Write>(
+                json!({"key":"land/x","id":"x","ifVersion":0,"value":"landed","evidence":evidence}),
+            )
+            .unwrap()
+            .validate()
+        };
+        let head = "b".repeat(40);
+        assert!(write(json!({"commit":"a".repeat(40),"branch":"x","head":head})).is_ok());
+        assert!(write(json!({"commit":"a".repeat(40),"head":head})).is_err());
+        assert!(write(json!({"branch":"x","head":"b".repeat(12)})).is_err());
     }
 
     #[test]

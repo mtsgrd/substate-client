@@ -4,12 +4,21 @@ mod graph;
 mod picks;
 pub(super) use picks::Landing;
 
-use super::{Files, git, utf8};
+use super::{Files, utf8};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
+use std::process::Command;
 
 type Origins = BTreeMap<String, String>;
+
+/// Git for history evidence, which only the objects as stored can give: a
+/// replace ref could make one commit stand in for another.
+fn git(root: &Path) -> Command {
+    let mut cmd = super::git(root);
+    cmd.arg("--no-replace-objects");
+    cmd
+}
 
 #[derive(Default)]
 pub(super) struct History {

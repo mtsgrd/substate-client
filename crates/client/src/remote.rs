@@ -15,12 +15,12 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use std::{fs, io::BufReader, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use substate_protocol::{
     Batch, Registration, RepositoryId, Service, SessionId, WorkingSet, checks,
     github::{Operation, Record},
     groups::{OPERATOR, PAIRED as GROUPS_PAIRED},
-    keys, pairing,
+    keys, pairing, validate_session_id,
     wire::{self, Frame, Request, Response},
 };
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
@@ -28,8 +28,20 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 pub const PAIRING_DENIED: &str =
     "machine access denied. To pair again, run substate login with a fresh private SUBSTATE_HOME";
 const HOSTED: &str = "https://substate.dev";
+
+// The home's files. A login publishes PAIRED through PAIRING; an operator's
+// home holds OPERATOR_TOKEN, PORT and CERTIFICATE in its place.
 const PAIRED: &str = "paired.json";
+const PAIRING: &str = "paired.tmp";
 const OPERATOR_TOKEN: &str = "token";
+const PORT: &str = "port";
+const CERTIFICATE: &str = "cert.pem";
+/// The daemon's checkpoint, outside fixture mode.
+pub const CHECKPOINT: &str = "live.json";
+/// Held alone by the home's daemon or a login, and shared by local observers.
+pub const DAEMON_LOCK: &str = "daemon.lock";
+/// Serializes the CLI's cold starts of its daemon.
+pub const STARTUP_LOCK: &str = "startup.lock";
 
 // Only private directories with this exact shape can coexist with a new pairing.
 pub const LOCAL: &str = "l-";
@@ -45,10 +57,10 @@ pub fn configured(home: &Path) -> std::io::Result<bool> {
     for file in [
         PAIRED,
         OPERATOR_TOKEN,
-        "paired.tmp",
-        "port",
-        "cert.pem",
-        "live.json",
+        PAIRING,
+        PORT,
+        CERTIFICATE,
+        CHECKPOINT,
     ] {
         match home.join(file).symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -175,7 +187,7 @@ impl Transport {
         endpoint: &str,
         request: &impl serde::Serialize,
         token: Option<&str>,
-        stream: bool,
+        stream: Option<&str>,
     ) -> Result<ureq::http::Response<ureq::Body>, &'static str> {
         if self.denied.load(Ordering::Relaxed) {
             return Err(PAIRING_DENIED);
@@ -198,21 +210,14 @@ impl Transport {
                 | pairing::SNAPSHOTS
                 | GROUPS_PAIRED
         ) {
-            request = request.header("X-Substate", "1");
+            request = request.header(wire::GUARD.0, wire::GUARD.1);
         }
-        if stream {
+        if let Some(accept) = stream {
             // Keep the handshake bounded but allow an indefinite response.
             // A silent socket misses several server keepalives before retry.
             let setup = Some(Duration::from_secs(3));
             request = request
-                .header(
-                    "Accept",
-                    if matches!(endpoint, pairing::SNAPSHOTS | wire::SNAPSHOTS) {
-                        wire::NDJSON
-                    } else {
-                        "text/event-stream"
-                    },
-                )
+                .header("Accept", accept)
                 .config()
                 .timeout_global(None)
                 .timeout_resolve(setup)
@@ -232,7 +237,7 @@ impl Transport {
         request: &impl serde::Serialize,
         token: Option<&str>,
     ) -> Result<Option<T>, &'static str> {
-        let mut reply = self.send(endpoint, request, token, false)?;
+        let mut reply = self.send(endpoint, request, token, None)?;
         if endpoint == pairing::POLL && reply.status() == 202 {
             return Ok(None);
         }
@@ -248,6 +253,26 @@ impl Transport {
         serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|_| "invalid service response")
+    }
+
+    /// Open a stream of the media type `accept`, or none when the service
+    /// answers with anything but a 200 response of that type.
+    fn stream(
+        &self,
+        endpoint: &str,
+        request: &impl serde::Serialize,
+        token: &str,
+        accept: &str,
+    ) -> Result<Option<BufReader<ureq::BodyReader<'static>>>, &'static str> {
+        let response = self.send(endpoint, request, Some(token), Some(accept))?;
+        let streams = response.status() == 200
+            && response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                == Some(accept);
+        Ok(streams.then(|| BufReader::new(response.into_body().into_reader())))
     }
 }
 
@@ -265,13 +290,16 @@ fn validate_token(token: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether only this user may use what `meta` describes: it is theirs, and
+/// its group and others have no access.
+pub fn owner_only(meta: &fs::Metadata) -> bool {
+    meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
+}
+
 fn private_file(home: &Path, name: &str) -> Result<String, &'static str> {
     let path = home.join(name);
     let meta = fs::symlink_metadata(&path).map_err(|_| "missing service configuration")?;
-    if !meta.is_file()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-    {
+    if !meta.is_file() || !owner_only(&meta) {
         return Err("expected private service configuration files");
     }
     fs::read_to_string(path).map_err(|_| "cannot read service configuration")
@@ -303,12 +331,12 @@ impl Remote {
         let (endpoint, token, repository) = match paired(home)? {
             Some(machine) => (machine.endpoint, machine.token, Some(machine.repository)),
             None => {
-                let port = private_file(home, "port")?
+                let port = private_file(home, PORT)?
                     .trim()
                     .parse()
                     .map_err(|_| "invalid port")?;
                 (
-                    Endpoint::local(port, private_file(home, "cert.pem")?.as_bytes())?,
+                    Endpoint::local(port, private_file(home, CERTIFICATE)?.as_bytes())?,
                     private_file(home, OPERATOR_TOKEN)?.trim().to_owned(),
                     None,
                 )
@@ -342,15 +370,7 @@ impl Remote {
 
     fn exchange(&self, id: &SessionId, request: Request) -> Result<Response, &'static str> {
         let session = &id.0;
-        if session.is_empty()
-            || session.len() > 128
-            || matches!(session.as_str(), "." | "..")
-            || !session
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        {
-            return Err("invalid session id");
-        }
+        validate_session_id(session)?;
         let frame = Frame::V1(request);
         let Frame::V1(response) = if self.repository.is_some() {
             self.post(

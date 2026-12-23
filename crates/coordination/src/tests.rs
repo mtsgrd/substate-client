@@ -1,17 +1,11 @@
 mod reconnect;
 
 use super::*;
+use crate::testing::{lines, working_set};
 use Advice::*;
 
 fn id(name: &str) -> SessionId {
     SessionId(name.into())
-}
-
-fn lines(start: u32, end: u32) -> Lines {
-    Lines {
-        start: start.try_into().unwrap(),
-        end: end.try_into().unwrap(),
-    }
 }
 
 type Event = (SessionId, Advice, Option<Lines>);
@@ -22,6 +16,115 @@ fn on(name: &str, advice: Advice, start: u32, end: u32) -> Event {
 
 fn pair(advice: Advice) -> [Event; 2] {
     [(id("a"), advice, None), (id("b"), advice, None)]
+}
+
+/// A goes first on the whole file, and B waits for it.
+fn file_order() -> [Event; 2] {
+    [(id("a"), Continue, None), (id("b"), Yield, None)]
+}
+
+/// B's advice on each report: what, where, and whether it waits already.
+fn for_b(events: &[(SessionId, Signal)]) -> Vec<(Advice, &str, bool)> {
+    let b = id("b");
+    events
+        .iter()
+        .filter(|(to, signal)| *to == b && !signal.repeat)
+        .map(|(_, signal)| (signal.advice, signal.path.as_str(), signal.waiting))
+        .collect()
+}
+
+#[test]
+fn a_session_already_waiting_hears_more_waiting_with_its_next_wake() {
+    let mut coordinator = Coordinator::default();
+    let mut position = 0;
+    let mut report = |coordinator: &mut Coordinator, name: &str, paths: &[&str]| {
+        position += 1;
+        let files = paths
+            .iter()
+            .map(|path| ((*path).to_owned(), Some(vec![lines(1, 5)])))
+            .collect();
+        // The others are pushed: b, still editing, waits for them.
+        let work = WorkingSet {
+            pushed: name != "b",
+            ..working_set(&position.to_string(), "main", files)
+        };
+        coordinator.apply(&id(name), position, work)
+    };
+    report(&mut coordinator, "a", &["p.rs"]);
+    report(&mut coordinator, "c", &["q.rs"]);
+    // Told to wait for the first time, b wakes.
+    let first = report(&mut coordinator, "b", &["p.rs"]);
+    assert_eq!(for_b(&first), [(Yield, "p.rs", false)]);
+    // Waiting for a already, it is not woken to wait for c as well.
+    let more = report(&mut coordinator, "b", &["p.rs", "q.rs"]);
+    assert_eq!(for_b(&more), [(Yield, "q.rs", true)]);
+    // Freed of a while c still holds it, b hears of it with the next wake.
+    let freed = coordinator.expire(&id("a"), 10, ReportId("10".into()));
+    assert_eq!(for_b(&freed), [(Resume, "p.rs", true)]);
+    // That wake comes once nothing holds it.
+    let last = coordinator.expire(&id("c"), 11, ReportId("11".into()));
+    assert_eq!(for_b(&last), [(Resume, "q.rs", false)]);
+}
+
+/// B's yields to pushed branches: whose, and which branch to build on.
+fn builds(events: &[(SessionId, Signal)]) -> Vec<(String, Option<BuildOn>)> {
+    events
+        .iter()
+        .filter(|(to, signal)| *to == id("b") && signal.advice == Yield && signal.pushed)
+        .map(|(_, signal)| (signal.branch.clone().unwrap(), signal.build_on.clone()))
+        .collect()
+}
+
+/// B edits where C's branch and D's, both pushed, are ahead of it.
+fn behind_two_pushed(d_holds_c: bool) -> Vec<(String, Option<BuildOn>)> {
+    let mut coordinator = Coordinator::default();
+    let mut position = 0;
+    let mut report = |name: &str, paths: &[&str], commits: Vec<String>| {
+        position += 1;
+        let files = paths
+            .iter()
+            .map(|path| ((*path).to_owned(), Some(vec![lines(1, 5)])))
+            .collect();
+        let work = WorkingSet {
+            pushed: name != "b",
+            branch: Some(format!("{name}/work")),
+            commits,
+            ..working_set(&position.to_string(), "main", files)
+        };
+        coordinator.apply(&id(name), position, work)
+    };
+    let c = "c".repeat(40);
+    report("c", &["p.rs"], vec![c.clone()]);
+    let mut d = vec!["d".repeat(40)];
+    if d_holds_c {
+        d.push(c);
+    }
+    report("d", &["q.rs"], d);
+    builds(&report("b", &["p.rs", "q.rs"], Vec::new()))
+}
+
+#[test]
+fn of_several_pushed_branches_ahead_advice_names_the_one_holding_the_rest() {
+    // D is built on C: build on D, which holds it.
+    let held = behind_two_pushed(true);
+    let on_d = BuildOn::Other("d/work".into());
+    assert_eq!(
+        held,
+        [
+            ("c/work".into(), Some(on_d)),
+            ("d/work".into(), Some(BuildOn::This))
+        ]
+    );
+    // Neither holds the other: build on neither yet.
+    let apart = behind_two_pushed(false);
+    let neither = Some(BuildOn::Neither);
+    assert_eq!(
+        apart,
+        [
+            ("c/work".into(), neither.clone()),
+            ("d/work".into(), neither)
+        ]
+    );
 }
 
 /// Send complete snapshots in service order. Check the source of every
@@ -38,6 +141,8 @@ struct Scenario {
     rebased: Option<(&'static str, Vec<(u32, u32)>)>,
     /// Reports come from branches still being edited, not yet pushed.
     editing: bool,
+    /// The last report's deliveries, whole.
+    last: Vec<(SessionId, Signal)>,
 }
 
 impl Default for Scenario {
@@ -50,6 +155,7 @@ impl Default for Scenario {
             file_base: None,
             rebased: None,
             editing: false,
+            last: Vec::new(),
         }
     }
 }
@@ -82,11 +188,6 @@ impl Scenario {
             files.insert(self.path.into(), ranges);
         }
         let work = WorkingSet {
-            repository_name: None,
-            task_title: None,
-            session_name: None,
-            insertions: Default::default(),
-            cherry_picks: Default::default(),
             bases: self
                 .file_base
                 .filter(|_| files.values().any(Option::is_some))
@@ -105,19 +206,15 @@ impl Scenario {
                 .into_iter()
                 .collect(),
             pushed: !self.editing,
-            branch: None,
-            commits: Vec::new(),
             origins: origin
                 .into_iter()
                 .map(|sha| (self.path.into(), sha.into()))
                 .collect(),
-            git: None,
-            report: ReportId(self.position.to_string()),
-            base: self.base.into(),
-            files,
+            ..working_set(&self.position.to_string(), self.base, files)
         };
         work.validate().unwrap();
         let events = self.coordinator.apply(&id(name), self.position, work);
+        self.last.clone_from(&events);
         self.check(events)
     }
 
@@ -168,8 +265,10 @@ fn adding_lines_does_not_inherit_the_age_of_the_path() {
         s.edit("b", &[(1, 10)]),
         [on("a", Continue, 1, 5), on("b", Yield, 1, 5)]
     );
-    // Dropping a follower and a leader on adjacent lines only frees the latter.
-    assert_eq!(s.edit("a", &[(1, 3), (9, 10)]), [on("b", Resume, 4, 5)]);
+    // Dropping lines while a still changes the file keeps b in line.
+    assert!(s.edit("a", &[(1, 3), (9, 10)]).is_empty());
+    // Lines a adds back are newer: b goes first on them, still behind a
+    // on 1–3.
     assert_eq!(
         s.edit("a", &[(1, 10)]),
         [on("a", Yield, 4, 8), on("b", Continue, 4, 8)]
@@ -254,9 +353,10 @@ fn a_shared_file_base_compares_ranges_across_different_bases() {
         [on("a", Continue, 5, 8), on("b", Yield, 5, 8)]
     );
 
-    // The later base changed the file, so its lines no longer line up.
+    // The later base changed the file, so its lines no longer line up:
+    // a, pushed first, goes first on all of it.
     s.file_base = Some("b");
-    assert_eq!(s.edit("b", &[(5, 8)]), pair(Possible));
+    assert_eq!(s.edit("b", &[(5, 8)]), file_order());
 }
 
 #[test]
@@ -279,7 +379,7 @@ fn ranges_rebased_onto_a_later_base_compare_and_keep_their_age() {
 
     // Once b's branch moves on, lines no longer line up until a maps them.
     s.file_base = Some("c");
-    assert_eq!(s.edit("b", &[(23, 23)]), pair(Possible));
+    assert_eq!(s.edit("b", &[(23, 23)]), file_order());
     s.base = "main";
     s.file_base = Some("a");
     s.rebased = Some(("c", vec![(22, 24)]));
@@ -291,7 +391,7 @@ fn ranges_rebased_onto_a_later_base_compare_and_keep_their_age() {
 }
 
 #[test]
-fn a_session_told_to_wait_keeps_its_place_while_it_rebases() {
+fn a_session_told_to_wait_keeps_its_place_among_those_yet_to_push() {
     let mut s = Scenario::default();
     s.edit("a", &[(1, 10)]);
     // b pushes after a, so it waits, and its place is the moment it began.
@@ -299,20 +399,92 @@ fn a_session_told_to_wait_keeps_its_place_while_it_rebases() {
         s.edit("b", &[(5, 8)]),
         [on("a", Continue, 5, 8), on("b", Yield, 5, 8)]
     );
-    // a lands and leaves the file: b goes on.
-    assert_eq!(s.snapshot("a", Some(vec![])), [on("b", Resume, 5, 8)]);
-    // b rebases onto main with a in it, editing again, while c pushes on
-    // that main too: b keeps its place.
-    s.base = "main with a";
+    // c, still editing, waits too, behind b.
     s.editing = true;
-    assert_eq!(s.edit("b", &[(5, 8)]), []);
-    s.editing = false;
+    assert_eq!(s.edit("c", &[(6, 7)]), [on("c", Yield, 6, 7)]);
+    // a lands and leaves the file: b goes on, and c waits for b.
+    assert_eq!(
+        s.snapshot("a", Some(vec![])),
+        [on("b", Resume, 5, 8), on("c", Yield, 6, 7)]
+    );
+    // b rebases onto main with a in it, editing again: until c rebases
+    // too, their lines can't be compared, so b, which began waiting
+    // first, goes first on the whole file.
+    s.base = "main with a";
+    assert_eq!(
+        s.edit("b", &[(5, 8)]),
+        [(id("b"), Continue, None), (id("c"), Yield, None)]
+    );
+    // Once they compare again, neither has pushed, so b keeps its place.
     assert_eq!(
         s.edit("c", &[(6, 7)]),
         [on("b", Continue, 6, 7), on("c", Yield, 6, 7)]
     );
-    // Its place holds until its work leaves the file.
-    assert_eq!(s.snapshot("b", Some(vec![])), [on("c", Resume, 6, 7)]);
+}
+
+#[test]
+fn a_waiter_is_woken_to_build_on_the_branch_ahead_once_it_is_pushed() {
+    let mut s = Scenario::default();
+    s.edit("a", &[(1, 10)]);
+    s.editing = true;
+    s.edit("b", &[(5, 8)]);
+    s.edit("c", &[(6, 7)]);
+    // a lands: c waits for b, which hasn't pushed.
+    s.snapshot("a", Some(vec![]));
+    let told = |s: &Scenario, to: &str| {
+        s.last
+            .iter()
+            .find(|(id, _)| id.0 == to)
+            .map(|(_, signal)| signal.clone())
+    };
+    assert!(!told(&s, "c").unwrap().pushed);
+    // b pushes: c is woken to build on it, though it waits for b already.
+    s.editing = false;
+    assert_eq!(s.edit("b", &[(5, 8)]), [on("c", Yield, 6, 7)]);
+    let signal = told(&s, "c").unwrap();
+    assert!(signal.pushed && !signal.repeat, "{signal:?}");
+}
+
+#[test]
+fn finished_work_pushed_from_behind_an_unpushed_branch_goes_first() {
+    let mut s = Scenario::default();
+    s.edit("a", &[(1, 10)]);
+    s.editing = true;
+    s.edit("b", &[(5, 8)]);
+    s.edit("c", &[(6, 7)]);
+    // a lands: b goes on, still unpushed, and c waits for it.
+    s.snapshot("a", Some(vec![]));
+    // c pushes first: it goes on, and b is woken to build on it.
+    s.editing = false;
+    assert_eq!(
+        s.edit("c", &[(6, 7)]),
+        [on("b", Yield, 6, 7), on("c", Resume, 6, 7)]
+    );
+    let (_, told) = s.last.iter().find(|(to, _)| to.0 == "b").unwrap();
+    assert!(told.pushed && !told.waiting && !told.repeat, "{told:?}");
+}
+
+#[test]
+fn a_pushed_branch_goes_ahead_of_a_session_that_waited_elsewhere_in_the_file() {
+    let mut s = Scenario::default();
+    s.edit("a", &[(1, 4)]);
+    // b, still editing, waits behind a on lines 3–4 and also has 20–21.
+    s.editing = true;
+    assert_eq!(
+        s.edit("b", &[(3, 4), (20, 21)]),
+        [on("a", Continue, 3, 4), on("b", Yield, 3, 4)]
+    );
+    // c pushes on 20–21 while b still waits: CI lands c first, so c leads.
+    s.editing = false;
+    assert_eq!(
+        s.edit("c", &[(20, 21)]),
+        [
+            (id("a"), Note, None),
+            on("b", Yield, 20, 21),
+            (id("c"), Note, None),
+            on("c", Continue, 20, 21)
+        ]
+    );
 }
 
 #[test]
@@ -341,7 +513,7 @@ fn the_first_to_push_goes_first_and_editing_alone_orders_no_one() {
 }
 
 #[test]
-fn uncertainty_neither_clears_an_overlap_nor_preserves_priority() {
+fn uncertain_lines_order_the_whole_file_until_they_line_up_again() {
     for unavailable in [true, false] {
         let mut s = Scenario::default();
         s.edit("a", &[(1, 10)]);
@@ -352,14 +524,43 @@ fn uncertainty_neither_clears_an_overlap_nor_preserves_priority() {
             s.base = "other";
             Some(vec![lines(1, 10)])
         };
-        assert_eq!(s.snapshot("a", uncertain.clone()), pair(Possible));
+        // Unknown lines keep a's place on the whole file. On another base
+        // its lines are new, so b, pushed before them, goes on.
+        let order = if unavailable {
+            file_order().to_vec()
+        } else {
+            vec![(id("a"), Yield, None), on("b", Resume, 1, 10)]
+        };
+        assert_eq!(s.snapshot("a", uncertain.clone()), order);
         assert!(s.snapshot("a", uncertain).is_empty());
         s.base = "main";
+        // a's lines are new here too. b goes first, woken if it waited.
+        let b = if unavailable { Resume } else { Continue };
         assert_eq!(
             s.edit("a", &[(1, 10)]),
-            [on("a", Yield, 1, 10), on("b", Continue, 1, 10)]
+            [on("a", Yield, 1, 10), on("b", b, 1, 10)]
         );
     }
+}
+
+#[test]
+fn lines_that_cannot_be_compared_put_the_whole_file_in_line() {
+    let mut s = Scenario {
+        editing: true,
+        ..Scenario::default()
+    };
+    s.snapshot("a", None);
+    // Neither has pushed: both carry on, and the first to push goes first.
+    assert_eq!(s.snapshot("b", None), pair(Note));
+    s.editing = false;
+    assert_eq!(
+        s.snapshot("b", None),
+        [(id("a"), Yield, None), (id("b"), Continue, None)]
+    );
+    assert_eq!(s.current("a"), [(id("a"), Yield, None)]);
+    // b lands and leaves the file: a goes on.
+    assert_eq!(s.expire("b"), [(id("a"), Resume, None)]);
+    assert!(s.current("a").is_empty());
 }
 
 #[test]
@@ -408,15 +609,37 @@ fn adjacent_ranges_with_different_leaders_clear_independently() {
 }
 
 #[test]
-fn moving_off_the_disputed_lines_resumes_only_the_waiter() {
+fn moving_off_the_disputed_lines_keeps_the_waiter_in_line() {
     let mut s = Scenario::default();
     s.edit("a", &[(1, 5)]);
     s.edit("b", &[(4, 10)]);
-    assert_eq!(s.edit("a", &[(1, 3)]), [on("b", Resume, 4, 5)]);
+    // a still changes the file: b keeps its place, told nothing.
+    assert!(s.edit("a", &[(1, 3)]).is_empty());
+    // Lines a adds back are newer than b's: b goes first, and is woken to.
     assert_eq!(
         s.edit("a", &[(1, 5)]),
-        [on("a", Yield, 4, 5), on("b", Continue, 4, 5)]
+        [on("a", Yield, 4, 5), on("b", Resume, 4, 10)]
     );
+}
+
+#[test]
+fn a_waiter_keeps_its_place_until_the_one_ahead_leaves_the_file() {
+    let mut s = Scenario::default();
+    s.edit("a", &[(1, 5)]);
+    s.editing = true;
+    s.edit("b", &[(4, 10)]);
+    s.editing = false;
+    assert!(s.edit("a", &[(1, 3)]).is_empty());
+    // a's pushed branch comes back onto b's lines: b waited for it already.
+    s.edit("a", &[(1, 5)]);
+    let told: Vec<_> = s.last.iter().filter(|(to, _)| to.0 == "b").collect();
+    assert!(told.iter().all(|(_, signal)| signal.repeat), "{told:?}");
+    // a lands and leaves the file: b goes on.
+    assert_eq!(s.snapshot("a", Some(vec![])), [on("b", Resume, 4, 5)]);
+    s.edit("a", &[(1, 5)]);
+    assert!(s.edit("a", &[(1, 3)]).is_empty());
+    // Leaving from elsewhere in the file frees b just the same.
+    assert_eq!(s.snapshot("a", Some(vec![])), [on("b", Resume, 4, 10)]);
 }
 
 #[test]
@@ -426,39 +649,29 @@ fn a_base_change_can_leave_one_group_and_join_another() {
     s.edit("b", &[(1, 5)]);
     s.base = "other";
     s.edit("c", &[(1, 5)]);
+    // On the other base a's lines are new: b, pushed before them, goes
+    // first on the whole file, and c on lines 1–5.
     assert_eq!(
         s.edit("a", &[(1, 5)]),
         [
-            (id("a"), Possible, None),
+            (id("a"), Yield, None),
             on("a", Yield, 1, 5),
-            (id("b"), Possible, None),
-            on("c", Continue, 1, 5),
+            (id("c"), Yield, None),
+            on("b", Resume, 1, 5),
         ]
     );
-    assert!(s.expire("b").is_empty());
+    assert_eq!(s.expire("b"), [on("a", Yield, 1, 5), on("c", Resume, 1, 5)]);
     assert_eq!(s.expire("c"), [on("a", Resume, 1, 5)]);
 }
 
 fn snapshot(report: &str, paths: &[&str]) -> WorkingSet {
+    let files = paths
+        .iter()
+        .map(|p| ((*p).into(), Some(vec![lines(1, 5)])))
+        .collect();
     WorkingSet {
-        repository_name: None,
-        task_title: None,
-        session_name: None,
-        insertions: Default::default(),
-        cherry_picks: Default::default(),
-        bases: BTreeMap::new(),
-        rebased: Default::default(),
         pushed: true,
-        branch: None,
-        commits: Vec::new(),
-        origins: BTreeMap::new(),
-        git: None,
-        report: ReportId(report.into()),
-        base: "main".into(),
-        files: paths
-            .iter()
-            .map(|p| ((*p).into(), Some(vec![lines(1, 5)])))
-            .collect(),
+        ..working_set(report, "main", files)
     }
 }
 
@@ -490,11 +703,12 @@ fn replay_preserves_reversed_order_through_expiry_and_return() {
             Some((2, 2)),
             vec![on("a", Yield, 2, 2), on("z", Continue, 2, 2)],
         ),
-        ("z", Some((5, 5)), vec![on("a", Resume, 2, 2)]),
+        // z moves off a's line but stays in the file: a keeps waiting.
+        ("z", Some((5, 5)), vec![]),
         (
             "z",
             Some((2, 5)),
-            vec![on("a", Continue, 2, 2), on("z", Yield, 2, 2)],
+            vec![on("z", Yield, 2, 2), on("a", Resume, 2, 2)],
         ),
         ("a", Some((2, 2)), vec![]),
         ("a", None, vec![on("z", Resume, 2, 2)]),
@@ -537,10 +751,15 @@ fn copies_are_silent_even_for_unknown_disjoint_or_generated_coverage() {
         }
         s.base = "other";
         assert!(s.committed("b", X, Some(lines(1, 3))).is_empty());
-        let advice = if path == "Cargo.lock" { Note } else { Possible };
-        assert_eq!(s.committed("b", Y, Some(lines(1, 3))), pair(advice));
-        assert_eq!(s.current("a"), [(id("a"), advice, None)]);
-        assert!(s.committed("b", X, None).is_empty());
+        // A copy again, b no longer waits for a.
+        let (met, first, copied) = if path == "Cargo.lock" {
+            (pair(Note), Note, vec![])
+        } else {
+            (file_order(), Continue, vec![(id("b"), Resume, None)])
+        };
+        assert_eq!(s.committed("b", Y, Some(lines(1, 3))), met);
+        assert_eq!(s.current("a"), [(id("a"), first, None)]);
+        assert_eq!(s.committed("b", X, None), copied);
         assert!(s.current("a").is_empty());
     }
 }
@@ -566,24 +785,24 @@ fn losing_and_regaining_provenance_recalculates_unchanged_lines() {
 }
 
 #[test]
-fn shared_unknown_ranges_never_hide_an_independent_warning() {
+fn shared_unknown_ranges_never_hide_an_independent_order() {
     let mut s = Scenario::default();
     s.committed("a", X, None);
     assert!(s.committed("b", X, None).is_empty());
     assert_eq!(
         s.snapshot("c", None),
         [
-            (id("a"), Possible, None),
-            (id("b"), Possible, None),
-            (id("c"), Possible, None)
+            (id("a"), Continue, None),
+            (id("b"), Continue, None),
+            (id("c"), Yield, None)
         ]
     );
-    assert_eq!(s.current("b"), [(id("b"), Possible, None)]);
+    assert_eq!(s.current("b"), [(id("b"), Continue, None)]);
     assert!(s.expire("c").is_empty());
     assert!(s.current("a").is_empty());
-    assert_eq!(s.snapshot("b", None), pair(Possible));
+    assert_eq!(s.snapshot("b", None), file_order());
     assert!(s.snapshot("a", None).is_empty());
-    assert_eq!(s.current("b"), [(id("b"), Possible, None)]);
+    assert_eq!(s.current("b"), [(id("b"), Yield, None)]);
 }
 
 #[test]

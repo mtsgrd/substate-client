@@ -1,7 +1,11 @@
 //! One replaceable machine connection. Cursors stay in State, so a ready
 //! notification closes both the initial subscribe race and a reconnect gap.
 use super::{Connection, Peer, State};
-use crate::{live::Live, trace::Trace};
+use crate::{
+    live::{Binding, Live},
+    state::Session,
+    trace::Trace,
+};
 use std::io::{self, Read};
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -31,9 +35,7 @@ impl Events {
         let members = state
             .sessions
             .values()
-            .filter(|s| s.active(now))
-            .filter_map(|s| s.binding.as_ref())
-            .filter(|b| b.ready() && !b.ending())
+            .filter_map(|s| member(s, now))
             .map(|b| b.actor.session.clone())
             .collect::<Vec<_>>();
         if members != self.members {
@@ -119,14 +121,18 @@ pub(super) fn invalidate(peers: &mut [Peer]) {
     }
 }
 
+/// The registration of a session the stream carries: active, reported and
+/// not ending. Only these hear that the stream dropped or came back.
+fn member(session: &Session, now: Duration) -> Option<&Binding> {
+    session
+        .binding
+        .as_ref()
+        .filter(|b| session.active(now) && b.ready() && !b.ending())
+}
+
 fn signal(state: &State, trace: &mut Trace, now: Duration, event: Event) {
     for (id, session) in &state.sessions {
-        if session.active(now)
-            && session
-                .binding
-                .as_ref()
-                .is_some_and(|b| b.ready() && !b.ending())
-        {
+        if member(session, now).is_some() {
             trace.event(event, now, Some(id), 0);
         }
     }

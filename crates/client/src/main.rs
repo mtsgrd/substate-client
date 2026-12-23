@@ -283,8 +283,7 @@ fn login(words: &[&str]) -> io::Result<()> {
     if fixture_mode()? {
         return Err(io::Error::other("login requires a live worktree"));
     }
-    let (root, repository) =
-        git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+    let (root, repository) = git_setup::checkout()?;
     let home = Home::base()?;
     if home.path().canonicalize()?.starts_with(&root) {
         return Err(io::Error::other(
@@ -292,7 +291,7 @@ fn login(words: &[&str]) -> io::Result<()> {
         ));
     }
     let home = home.for_repository(&repository)?;
-    let lock = home.lock_file("daemon.lock")?;
+    let lock = home.lock_file(substate_client::remote::DAEMON_LOCK)?;
     lock.try_lock()
         .map_err(|_| io::Error::other("another login or daemon is using this home. Run substate daemon stop in each active local repository before login"))?;
     let mut out = io::stdout().lock();
@@ -307,8 +306,7 @@ fn login(words: &[&str]) -> io::Result<()> {
 fn watch_command(args: &[&str]) -> io::Result<()> {
     match args {
         ["watch-file", path, "--json"] => watch::file(path, &identity::default_session()?.0),
-        ["watch-file", path, "--session", name, "--json"]
-        | ["watch-file", path, "--json", "--session", name] => watch::file(path, name),
+        ["watch-file", path, "--session", name, "--json"] => watch::file(path, name),
         _ => Err(io::Error::other(
             "usage: substate watch-file RELPATH [--session NAME] --json",
         )),
@@ -340,13 +338,12 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["report", files @ ..] => return report(files),
         ["track"] => return tracking::track(),
         ["ignore"] => return tracking::ignore(),
-        ["read", key, "--session", name, "--json"] | ["read", key, "--json", "--session", name] => {
-            return watch::read(key, name);
-        }
+        ["read", key, "--session", name, "--json"] => return watch::read(key, name),
         [words @ .., "--session", name, "--json"] if words.first() == Some(&"set") => {
             return watch::set(words, name);
         }
         ["watch-file", ..] => return watch_command(args),
+        ["mcp"] => return mcp::serve(&identity::default_session()?.0),
         ["mcp", "--session", name] => return mcp::serve(name),
         ["watch", sessions @ ..]
             if sessions.len() > 2
@@ -375,6 +372,13 @@ fn run(args: &[&str]) -> io::Result<()> {
 /// A session command's request, as the command line sends it.
 fn session_request(args: &[&str], json: bool) -> io::Result<Request> {
     let (action, id) = args::session(args)?;
+    request_for(id, action, json, false)
+}
+
+/// What the command line sends for session `id`, from this directory: in
+/// the fixture, for one of its actors. `labelled` names the session in each
+/// wake, for one listener of several sessions.
+fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io::Result<Request> {
     let fixture = fixture_mode()?;
     if action.starts() && !fixture {
         tracking::check()?;
@@ -389,7 +393,7 @@ fn session_request(args: &[&str], json: bool) -> io::Result<Request> {
         id,
         dir: std::env::current_dir()?,
         json,
-        labelled: false,
+        labelled,
     })
 }
 
@@ -402,50 +406,45 @@ fn session_command(args: &[&str], json: bool, out: impl Write) -> io::Result<()>
 /// with the first wake for any of them, as a watch of one does. A wake that
 /// arrives as it ends is never printed, so it comes again.
 fn watch_sessions<'a>(names: impl Iterator<Item = &'a str>) -> io::Result<()> {
-    static PRINTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    /// Takes the right to print at its first write and keeps it.
-    struct Held(Option<std::sync::MutexGuard<'static, ()>>);
+    static PRINTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
+    /// Takes the right to print at its first whole wake and keeps it.
+    #[derive(Default)]
+    struct Held {
+        wake: Vec<u8>,
+        printed: Option<std::sync::MutexGuard<'static, Vec<String>>>,
+    }
     impl Write for Held {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.0.is_none() {
-                self.0 = Some(
-                    PRINTING
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-            }
-            io::stdout().write(buf)
+            self.wake.write(buf)
         }
         fn flush(&mut self) -> io::Result<()> {
+            if self.wake.is_empty() {
+                return Ok(());
+            }
+            let printed = self.printed.get_or_insert_with(|| {
+                PRINTING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            });
+            let wake = std::mem::take(&mut self.wake);
+            if substate_client::output::news(&String::from_utf8_lossy(&wake), printed) {
+                io::stdout().write_all(&wake)?;
+            }
             io::stdout().flush()
         }
     }
     let home = std::sync::Arc::new(Home::select(false)?);
-    let fixture = fixture_mode()?;
-    let dir = std::env::current_dir()?;
     let (done, ended) = std::sync::mpsc::channel();
     let mut waiting = 0;
     for name in names {
         waiting += 1;
-        let id = SessionId(name.into());
-        if fixture {
-            Scenario::login().actor(&id).map_err(io::Error::other)?;
-        }
-        let request = Request::Session {
-            guard: None,
-            fixture,
-            action: Action::Wait,
-            id,
-            dir: dir.clone(),
-            json: false,
-            labelled: true,
-        };
+        let request = request_for(SessionId(name.into()), Action::Wait, false, true)?;
         let stream = home
             .client(true)?
             .ok_or_else(|| io::Error::other("daemon stopped"))?;
         let (home, done, name) = (home.clone(), done.clone(), name.to_owned());
         std::thread::spawn(move || {
-            let out = paint::Lines::new(Held(None), paint::wanted());
+            let out = paint::Lines::new(Held::default(), paint::wanted());
             let _ = done.send((name, communicate(stream, request, Some(&home), out)));
         });
     }
@@ -471,8 +470,9 @@ fn taken_over() -> std::sync::MutexGuard<'static, Vec<String>> {
 fn send_request(args: &[&str], request: Request, out: impl Write) -> io::Result<()> {
     let bare = args == ["start"];
     let home = Home::select(bare)?;
-    let checkout_command = matches!(args, ["watch" | "end"] | ["watch", "--now"])
-        || matches!(args, ["set", ..]) && !args.contains(&"--session");
+    // Commands that act as the checkout's own session need it begun; a bare
+    // start may begin it.
+    let checkout_command = !bare && args::own_session(args);
     if checkout_command && !home.is_embedded() && !substate_client::remote::configured(home.path())?
     {
         return Err(io::Error::other(
@@ -497,6 +497,8 @@ fn send_request(args: &[&str], request: Request, out: impl Write) -> io::Result<
     };
     let client = if args == ["daemon", "restart"] {
         home.restart()?
+    } else if args == ["daemon", "stop"] {
+        home.stop()?
     } else {
         home.client(start && !(checkout_command && home.is_embedded()))?
     };
@@ -549,8 +551,7 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
         out,
         "Run substate watch to listen, or substate end to finish."
     )?;
-    if let Ok(dir) = std::env::current_dir()
-        && let Ok((root, _)) = git_setup::discover(&dir)
+    if let Ok((root, _)) = git_setup::checkout()
         && let Some(suggestion) = discovery::suggestion(&root)
     {
         writeln!(out, "{suggestion}")?;
@@ -607,7 +608,12 @@ fn dispatch() -> io::Result<i32> {
     if let ["watch", "--follow", rest @ ..] = words.as_slice() {
         return follow(rest);
     }
-    run(&words)?;
+    if let Err(e) = run(&words) {
+        if words.first() == Some(&"watch") && listen_again(&e, &words) {
+            return Ok(1);
+        }
+        return Err(e);
+    }
     if let Some(line) = moved(&words) {
         eprintln!("{}", paint::warning(&line));
     }
@@ -616,6 +622,18 @@ fn dispatch() -> io::Result<i32> {
         eprintln!("{line}");
     }
     Ok(0)
+}
+
+/// After `daemon stop`, say how to listen again with `command`, and
+/// whether this was that. Not a rearm line: listening again would start the
+/// daemon again.
+fn listen_again(error: &io::Error, command: &[&str]) -> bool {
+    if !listener::stopped(error) {
+        return false;
+    }
+    let line = format!("{error}. Listen again with: substate {}", command.join(" "));
+    eprintln!("{}", paint::error(&line));
+    true
 }
 
 /// `watch --follow`: one watch after another, each wake printed whole as it
@@ -627,7 +645,14 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
     let mut told_moved = None;
     loop {
         let began = std::time::Instant::now();
-        run(&words)?;
+        if let Err(e) = run(&words) {
+            let mut again = vec!["watch", "--follow"];
+            again.extend(&words[1..]);
+            if listen_again(&e, &again) {
+                return Ok(1);
+            }
+            return Err(e);
+        }
         let moved = moved(&words);
         if moved.is_some() && moved != told_moved {
             println!("{}", moved.as_deref().unwrap_or_default());
@@ -638,14 +663,13 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
         // rest, and stop once none is left.
         let taken = taken_over().clone();
         if !taken.is_empty() {
-            let (named, kept) = without_sessions(&words, &taken);
-            if named == 0 || !kept.contains(&"--session") {
+            let Some(kept) = without_sessions(&words, &taken) else {
                 println!(
                     "A newer listener now waits for {}. This one has stopped.",
                     taken.join(", ")
                 );
                 return Ok(0);
-            }
+            };
             words = kept;
             taken_over().clear();
         }
@@ -656,25 +680,23 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
     }
 }
 
-/// `words` without the sessions in `taken`, and how many it named at all.
-fn without_sessions<'a>(words: &[&'a str], taken: &[String]) -> (usize, Vec<&'a str>) {
-    let (mut named, mut kept, mut iter) = (0, Vec::new(), words.iter());
+/// `words` without the sessions a newer listener took over (`taken`): run
+/// with them, a watch would take them back. `None` once it took them all.
+fn without_sessions<'a>(words: &[&'a str], taken: &[String]) -> Option<Vec<&'a str>> {
+    let mut kept = Vec::with_capacity(words.len());
+    let mut iter = words.iter();
     while let Some(&word) = iter.next() {
-        if word == "--session" {
-            let Some(&name) = iter.next() else { break };
-            named += 1;
-            if !taken.iter().any(|t| t == name) {
-                kept.extend(["--session", name]);
-            }
-        } else {
+        if word != "--session" {
             kept.push(word);
+        } else if let Some(&name) = iter.next()
+            && !taken.iter().any(|t| t == name)
+        {
+            kept.extend(["--session", name]);
         }
     }
-    (named, kept)
+    (taken.is_empty() || kept.contains(&"--session")).then_some(kept)
 }
 
-/// What a watch that just exited says last: the same command, to run again
-/// in the background. `watch --now` and `watch-file` don't listen.
 /// After a session starts or a watch ends, whether the default branch has
 /// moved past this checkout. `watch --now` is for scripts, and says nothing.
 fn moved(words: &[&str]) -> Option<String> {
@@ -689,27 +711,20 @@ fn moved(words: &[&str]) -> Option<String> {
 }
 
 /// A command line clap refused, or its help or version, as clap says it:
-/// painted where a terminal reads it, as zirc's.
+/// painted where a terminal reads it.
 fn refused(e: &clap::Error) -> i32 {
     use clap::error::ErrorKind;
     let shown = e.render();
     if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
-        let text = if paint::wanted() {
-            paint::help(&shown.ansi().to_string())
-        } else {
-            shown.to_string()
-        };
-        print!("{text}");
+        print!("{}", paint::help(&shown));
         return 0;
     }
-    if paint::wanted_on_stderr() {
-        eprint!("{}", shown.ansi());
-    } else {
-        eprint!("{shown}");
-    }
+    eprint!("{}", paint::clap(&shown, paint::wanted_on_stderr()));
     e.exit_code()
 }
 
+/// What a watch that just exited says last: the same command, to run again
+/// in the background. `watch --now` and `watch-file` don't listen.
 fn rearm(words: &[&str]) -> Option<String> {
     let ["watch", rest @ ..] = words else {
         return None;
@@ -717,37 +732,31 @@ fn rearm(words: &[&str]) -> Option<String> {
     if rest.first() == Some(&"--now") {
         return None;
     }
-    rearm_without(words, &taken_over())
+    // A watch of names only until they change rearms as a plain listener,
+    // or naming them again would keep them watched.
+    if rest.first() == Some(&"--once") {
+        let mut plain = vec!["watch"];
+        for pair in rest.windows(2).filter(|pair| pair[0] == "--session") {
+            plain.extend(pair);
+        }
+        return Some(rearm_without(&plain, &taken_over()));
+    }
+    Some(rearm_without(words, &taken_over()))
 }
 
-/// The rearm line, leaving out sessions a newer listener took over: run
-/// again with them, it would take them back. With none left, say so.
-fn rearm_without(words: &[&str], taken: &[String]) -> Option<String> {
-    let mut kept = Vec::with_capacity(words.len());
-    let mut sessions = 0;
-    let mut iter = words.iter();
-    while let Some(&word) = iter.next() {
-        if word == "--session" {
-            let name = iter.next()?;
-            if taken.iter().any(|t| t == name) {
-                continue;
-            }
-            sessions += 1;
-            kept.extend(["--session", name]);
-        } else {
-            kept.push(word);
-        }
-    }
-    if !taken.is_empty() && sessions == 0 {
-        return Some(format!(
+/// The rearm line, leaving out sessions a newer listener took over. With
+/// none left, say so.
+fn rearm_without(words: &[&str], taken: &[String]) -> String {
+    match without_sessions(words, taken) {
+        Some(kept) => format!(
+            "This watch has ended. Act on it, then rearm it in the background: substate {}",
+            kept.join(" ")
+        ),
+        None => format!(
             "A newer listener now waits for {}. Don't rearm this one.",
             taken.join(", ")
-        ));
+        ),
     }
-    Some(format!(
-        "This watch has ended. Act on it, then rearm it in the background: substate {}",
-        kept.join(" ")
-    ))
 }
 
 fn main() -> ExitCode {
@@ -767,20 +776,24 @@ mod tests {
         let line = super::rearm(&["watch", "--role", "fixer", "--session", "a"]).unwrap();
         assert!(line.ends_with("substate watch --role fixer --session a"));
         assert!(super::rearm(&["watch", "--now", "--session", "a"]).is_none());
+        let once = super::rearm(&["watch", "--once", "deploy/web", "--session", "a"]).unwrap();
+        assert!(once.ends_with("substate watch --session a"), "{once}");
         assert!(super::rearm(&["watch-file", "src/a.rs", "--json"]).is_none());
     }
 
     #[test]
     fn a_watch_a_newer_listener_took_over_rearms_only_what_it_kept() {
         let words = ["watch", "--session", "a", "--session", "b"];
-        let line = super::rearm_without(&words, &["a".into()]).unwrap();
+        let line = super::rearm_without(&words, &["a".into()]);
         assert!(line.ends_with("substate watch --session b"), "{line}");
-        let line = super::rearm_without(&words, &["a".into(), "b".into()]).unwrap();
+        let line = super::rearm_without(&words, &["a".into(), "b".into()]);
         assert_eq!(
             line,
             "A newer listener now waits for a, b. Don't rearm this one."
         );
-        let line = super::rearm_without(&["watch"], &["a".into()]).unwrap();
+        let line = super::rearm_without(&["watch"], &["a".into()]);
         assert!(line.starts_with("A newer listener"), "{line}");
+        let line = super::rearm_without(&["watch"], &[]);
+        assert!(line.ends_with("background: substate watch"), "{line}");
     }
 }

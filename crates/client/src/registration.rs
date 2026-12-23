@@ -12,8 +12,7 @@ pub(super) fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
         stream,
         Request::Registration {
             id: SessionId(name.to_owned()),
-            checkout: crate::git_setup::discover(&std::env::current_dir()?)
-                .map_err(io::Error::other)?,
+            checkout: crate::git_setup::checkout()?,
         },
         &mut id,
     )?;

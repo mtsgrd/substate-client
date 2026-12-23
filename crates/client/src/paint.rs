@@ -1,11 +1,11 @@
-//! Colour for what a person reads at a terminal, by zirc's rules (its
-//! `zirc_core::ansi`, which Substate can't depend on): the terminal's own
-//! sixteen colours, so each follows its theme, and a colour says one thing
-//! wherever it shows. Only where a terminal reads it and nothing asked for
-//! none (`NO_COLOR`, `TERM=dumb`, `--color never`). Piped, as agents and
-//! scripts read it, every byte is what it was: commands write as before, and
-//! what they write is painted a line at a time on its way out ([`Lines`]).
+//! Colour for what a person reads at a terminal: the terminal's own sixteen
+//! colours, so each follows its theme, and a colour says one thing wherever
+//! it shows. Only where a terminal reads it and nothing asked for none
+//! (`NO_COLOR`, `TERM=dumb`, `--color never`). Piped, as agents and scripts
+//! read it, every byte is what it was: commands write as before, and what
+//! they write is painted a line at a time on its way out ([`Lines`]).
 use crate::cli::Color;
+use clap::builder::StyledStr;
 use std::io::{self, IsTerminal as _, Write};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -104,9 +104,27 @@ pub fn warning(message: &str) -> String {
     }
 }
 
-/// Help as clap renders it, with the command lists painted as clap paints
-/// its own: headings bold, commands in cyan.
-pub fn help(text: &str) -> String {
+/// Text clap styled: with its styles where `on`, plain otherwise.
+pub fn clap(text: &StyledStr, on: bool) -> String {
+    if on {
+        text.ansi().to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Help clap renders, on standard output. Where a terminal reads it, it keeps
+/// clap's styles and the command lists are painted as clap paints its own:
+/// headings bold, commands in cyan.
+pub fn help(text: &StyledStr) -> String {
+    if wanted() {
+        lists(&clap(text, true))
+    } else {
+        clap(text, false)
+    }
+}
+
+fn lists(text: &str) -> String {
     text.split_inclusive('\n')
         .map(|line| {
             let (body, end) = line

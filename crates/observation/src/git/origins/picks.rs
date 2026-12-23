@@ -29,14 +29,7 @@ fn commits(rows: &[u8]) -> Option<Vec<Commit<'_>>> {
 
 fn log(root: &Path, format: &str) -> std::process::Command {
     let mut cmd = git(root);
-    cmd.args([
-        "--no-replace-objects",
-        "log",
-        "--no-show-signature",
-        "--no-notes",
-        "-z",
-        format,
-    ]);
+    cmd.args(["log", "--no-show-signature", "--no-notes", "-z", format]);
     cmd
 }
 
@@ -75,14 +68,7 @@ fn discover(root: &Path, head: &str, changes: &[Commit<'_>]) -> Option<Origins> 
         return None;
     }
     let actions = graph::bounded(
-        git(root).args([
-            "--no-replace-objects",
-            "reflog",
-            "show",
-            "-n128",
-            "--format=%H %gs",
-            "HEAD",
-        ]),
+        git(root).args(["reflog", "show", "-n128", "--format=%H %gs", "HEAD"]),
         "",
     )?;
     let picked: BTreeSet<_> = utf8(&actions)

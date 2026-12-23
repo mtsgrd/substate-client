@@ -1,7 +1,7 @@
 //! Local evidence for a review, never proof that a job ran. Only retain
 //! locations, recognized kinds and resolved keys, never arguments or values.
 mod loops;
-mod zirc;
+mod ops;
 
 use super::{commands, scan::git_bounded};
 use crate::watch::validate_key;
@@ -46,7 +46,9 @@ fn eligible(path: &str) -> bool {
 }
 
 fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
-    let webhook = path.ends_with(".sh") && body.contains("SUBSTATE_WEBHOOK_URL");
+    // A script that sends statuses: to a signed webhook, or as an integration source.
+    let publisher = path.ends_with(".sh")
+        && (body.contains("SUBSTATE_WEBHOOK_URL") || body.contains("/v1/state/write"));
     for (index, raw) in body.lines().enumerate() {
         let line = raw.trim();
         if line.starts_with('#') || line.is_empty() {
@@ -71,15 +73,17 @@ fn inspect(path: &str, body: &str, result: &mut Vec<Candidate>) {
             }
             continue;
         }
-        if webhook && line.starts_with("--data ") && line.contains("${SUBSTATE_WEBHOOK_URL") {
+        if publisher && line.starts_with("--data ") && line.contains("${SUBSTATE_WEBHOOK_URL") {
             add("webhook", None);
-        } else if webhook && line.contains("status \"land/$") {
+        } else if publisher && line.contains("/v1/state/write\"") {
+            add("source", None);
+        } else if publisher && line.contains("status \"land/$") {
             add("landing", None);
-        } else if webhook && line.starts_with("status \"deploy/$") {
+        } else if publisher && line.starts_with("status \"deploy/$") {
             add("deployment", None);
         } else if let Some(args) = line
             .strip_prefix("ops/say.sh state ")
-            .or_else(|| line.strip_prefix("status ").filter(|_| webhook))
+            .or_else(|| line.strip_prefix("status ").filter(|_| publisher))
         {
             let key = args
                 .split_ascii_whitespace()
@@ -160,16 +164,12 @@ pub(super) fn scan(root: &Path, revision: &str) -> io::Result<Vec<Candidate>> {
         }
     }
     // Prefer direct evidence for duplicate keys and for limited dashboard slots.
-    result.extend(resolved(
-        "ops/land.sh",
-        "status",
-        zirc::outages(&land, &say),
-    ));
+    result.extend(resolved("ops/land.sh", "status", ops::outages(&land, &say)));
     result.extend(generated);
     result.extend(resolved(
         "ops/lib.sh",
         "deployment",
-        zirc::deployments(&lib, &say),
+        ops::deployments(&lib, &say),
     ));
     if result.len() > 128 {
         return Err(unavailable());
@@ -214,6 +214,19 @@ mod tests {
         assert_eq!(found[0].key.as_deref(), Some("ci"));
         assert!(found[1].key.is_none());
         assert_eq!(found[2].key.as_deref(), Some("deploy/web"));
+    }
+
+    #[test]
+    fn a_script_that_writes_as_a_source_publishes_its_statuses() {
+        let mut found = Vec::new();
+        inspect(
+            "ops/say.sh",
+            "    \"$base/v1/state/write\" >/dev/null && return 0\nstatus \"deploy/$app\" \"$how\"\nstatus master ok",
+            &mut found,
+        );
+        let kinds: Vec<_> = found.iter().map(|c| (c.line, c.kind.as_str())).collect();
+        assert_eq!(kinds, [(1, "source"), (2, "deployment"), (3, "status")]);
+        assert_eq!(found[2].key.as_deref(), Some("master"));
     }
 
     #[test]

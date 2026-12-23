@@ -1,18 +1,46 @@
 //! One local daemon per pairing. Only a lock holder may replace a stale socket.
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use substate_client::remote::{LOCAL, PREFIX_LEN, configured, paired_repository, valid_prefix};
+use substate_client::remote::{
+    CHECKPOINT, DAEMON_LOCK, LOCAL, PREFIX_LEN, STARTUP_LOCK, configured, owner_only,
+    paired_repository, valid_prefix,
+};
 use substate_protocol::RepositoryId;
 
 pub struct Home(PathBuf, bool);
 
 const ROUTE: &str = "r-";
+/// Left by `daemon stop` until a daemon starts again.
+const STOPPED: &str = "stopped";
+
+/// What a listener that lost its daemon found.
+pub(super) enum Revival {
+    Running(UnixStream),
+    Started(UnixStream),
+    Stopped,
+    Down,
+}
+
+/// The installed executable, for the daemon to run. After an update has
+/// replaced this process's file, Linux names it "PATH (deleted)": the
+/// path then holds the update, as on macOS.
+fn installed() -> io::Result<PathBuf> {
+    let path = env::current_exe()?;
+    Ok(
+        match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            Some(path) => PathBuf::from(OsStr::from_bytes(path)),
+            None => path,
+        },
+    )
+}
 
 fn prefix(current: &RepositoryId) -> io::Result<&str> {
     current
@@ -75,7 +103,7 @@ impl Home {
                 .ok_or_else(|| io::Error::other("missing base"))?
                 .to_owned(),
         )?;
-        let file = base.lock_file("daemon.lock")?;
+        let file = base.lock_file(DAEMON_LOCK)?;
         file.try_lock_shared()?;
         if configured(base.path())? {
             return Err(io::Error::other("service configuration changed"));
@@ -161,10 +189,7 @@ impl Home {
             _ => {}
         }
         let meta = path.symlink_metadata()?;
-        if !meta.is_dir()
-            || meta.uid() != rustix::process::geteuid().as_raw()
-            || meta.mode() & 0o077 != 0
-        {
+        if !meta.is_dir() || !owner_only(&meta) {
             return Err(io::Error::other(
                 "Substate home must be a private directory owned by you (0700)",
             ));
@@ -186,8 +211,7 @@ impl Home {
     }
 
     pub fn checkpoint(&self, fixture: bool) -> PathBuf {
-        self.0
-            .join(if fixture { "login.json" } else { "live.json" })
+        self.0.join(if fixture { "login.json" } else { CHECKPOINT })
     }
 
     fn socket(&self) -> PathBuf {
@@ -214,8 +238,37 @@ impl Home {
         self.open_client(true, true)
     }
 
+    /// The daemon `daemon stop` asks to stop. It leaves a mark first, so its
+    /// listeners exit rather than start it again; the next daemon clears it.
+    pub fn stop(&self) -> io::Result<Option<UnixStream>> {
+        let startup = self.lock_file(STARTUP_LOCK)?;
+        startup.lock()?;
+        let stream = self.connect()?;
+        if stream.is_some() && !self.is_embedded() {
+            self.lock_file(STOPPED)?;
+        }
+        Ok(stream)
+    }
+
+    /// For a listener whose daemon went: the one a restart or another
+    /// listener started, or one it starts itself if `start`.
+    pub(super) fn revive(&self, start: bool) -> io::Result<Revival> {
+        let startup = self.lock_file(STARTUP_LOCK)?;
+        startup.lock()?;
+        if let Some(stream) = self.connect()? {
+            return Ok(Revival::Running(stream));
+        }
+        if self.0.join(STOPPED).try_exists()? {
+            return Ok(Revival::Stopped);
+        }
+        if !start {
+            return Ok(Revival::Down);
+        }
+        self.launch().map(Revival::Started)
+    }
+
     fn open_client(&self, start: bool, restart: bool) -> io::Result<Option<UnixStream>> {
-        let startup = self.lock_file("startup.lock")?;
+        let startup = self.lock_file(STARTUP_LOCK)?;
         startup.lock()?;
         // Keep the lock across both halves of a restart. Disconnected
         // listeners wait here for the new socket without starting a daemon
@@ -229,10 +282,15 @@ impl Home {
         if !start {
             return Ok(None);
         }
+        self.launch().map(Some)
+    }
+
+    // Start the daemon, with the startup lock held.
+    fn launch(&self) -> io::Result<UnixStream> {
         if !self.is_embedded() && !crate::fixture_mode()? {
             substate_client::remote::require_machine(self.path())?;
         }
-        let mut child = Command::new(env::current_exe()?)
+        let mut child = Command::new(installed()?)
             .arg(if self.is_embedded() {
                 "--serve-local"
             } else {
@@ -253,7 +311,7 @@ impl Home {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Some(stream) = self.connect()? {
-                return Ok(Some(stream));
+                return Ok(stream);
             }
             if child.try_wait()?.is_some() {
                 return Err(io::Error::other(
@@ -271,7 +329,7 @@ impl Home {
     }
 
     pub fn bind(&self) -> io::Result<Bound> {
-        let owner = self.lock_file("daemon.lock")?;
+        let owner = self.lock_file(DAEMON_LOCK)?;
         owner.try_lock()?;
         let path = self.socket();
         match path.symlink_metadata() {
@@ -289,6 +347,10 @@ impl Home {
         };
         fs::set_permissions(&bound.path, Permissions::from_mode(0o600))?;
         bound.listener.set_nonblocking(true)?;
+        match fs::remove_file(self.0.join(STOPPED)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         Ok(bound)
     }
 }

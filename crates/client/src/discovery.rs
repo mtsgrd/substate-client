@@ -122,8 +122,7 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
         args,
         ["--propose" | "--review" | "--preview" | "--publish", ..]
     ) {
-        let (root, _) =
-            crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+        let (root, _) = crate::git_setup::checkout()?;
         return config::run(&root, args, json);
     }
     let (path, args) = match args {
@@ -151,8 +150,7 @@ pub(super) fn run(args: &[&str]) -> io::Result<()> {
             )));
         }
     };
-    let (root, _) =
-        crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+    let (root, _) = crate::git_setup::checkout()?;
     if let Some(path) = path {
         return bazel_impact(&root, path, args, json);
     }
@@ -313,7 +311,6 @@ fn render(report: &Report, mut out: impl Write) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::process::Command;
 
     const WORKFLOW: &str = r#"name: Preview
 on: push
@@ -365,12 +362,8 @@ jobs:
 
     fn command(root: &Path, args: &[&str]) {
         assert!(
-            Command::new("git")
-                .current_dir(root)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            substate_observation::isolated_git(root)
+                .unwrap()
                 .args([
                     "-c",
                     "user.name=Test",

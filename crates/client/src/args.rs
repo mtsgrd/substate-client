@@ -30,13 +30,18 @@ pub(super) fn session(words: &[&str]) -> io::Result<(Action, SessionId)> {
     session_with(words, crate::identity::default_session)
 }
 
+/// Whether a command names no session and so acts as the one this checkout
+/// started.
+pub(super) fn own_session(words: &[&str]) -> bool {
+    matches!(words, ["start" | "end" | "watch"] | ["watch", "--now"])
+        || matches!(words, ["set", ..]) && !words.contains(&"--session")
+}
+
 fn session_with(
     words: &[&str],
     default: impl FnOnce() -> io::Result<SessionId>,
 ) -> io::Result<(Action, SessionId)> {
-    if matches!(words, ["start" | "end" | "watch"] | ["watch", "--now"])
-        || matches!(words, ["set", ..]) && !words.contains(&"--session")
-    {
+    if own_session(words) {
         return Ok((Action::parse(words)?, default()?));
     }
     if let ["start", options @ ..] = words {
@@ -83,8 +88,16 @@ impl Action {
             ["watch"] => return Ok(Self::Wait),
             // For scripts and checks: print waiting wakes now, or nothing.
             ["watch", "--now"] => return Ok(Self::Read),
+            ["watch", "--once", keys @ ..] if !keys.is_empty() => Operation::Subscribe {
+                keys: patterns(keys)?,
+                once: true,
+            },
             [_, key, ..] if key.starts_with("--") => return Err(io::Error::other(HELP)),
             ["watch", keys @ ..] => Operation::Subscribe {
+                keys: patterns(keys)?,
+                once: false,
+            },
+            ["unwatch", keys @ ..] => Operation::Unsubscribe {
                 keys: patterns(keys)?,
             },
             ["end"] => return Ok(Self::End),
@@ -102,6 +115,10 @@ impl Action {
                 key: Some((*key).into()),
             },
             ["set", key, status, flags @ ..] => set(key, status, flags)?,
+            ["tell", to, text] => Operation::Tell {
+                to: (*to).into(),
+                text: (*text).into(),
+            },
             ["rule", key, "--remove"] => Operation::Rule {
                 key: (*key).into(),
                 all: vec![],
@@ -130,6 +147,16 @@ impl Action {
         matches!(self, Self::Start | Self::StartWith(_))
     }
 
+    /// Whether a session may do this from another worktree of its repository:
+    /// a listener waits for several, and a message says nothing of files.
+    pub fn anywhere(&self) -> bool {
+        self.waits()
+            || matches!(
+                self,
+                Self::Keys(Operation::Tell { .. } | Operation::Unsubscribe { .. })
+            )
+    }
+
     pub fn waits(&self) -> bool {
         matches!(
             self,
@@ -138,8 +165,8 @@ impl Action {
     }
 }
 
-/// Names in the one pattern grammar. The server still takes a trailing `/`
-/// from clients before 0.5.0; this one says what to write instead.
+/// Names in the one pattern grammar. A trailing `/`, as clients before 0.5.0
+/// wrote one, is refused with what to write instead.
 fn patterns(names: &[&str]) -> io::Result<Vec<String>> {
     names
         .iter()
@@ -220,7 +247,20 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
             && l == "https://example.test"
     ));
     assert!(matches!(Action::parse(&["watch","deploy/web","build/**"]),
-        Ok(Action::Keys(Operation::Subscribe{keys})) if keys==["deploy/web","build/**"]));
+        Ok(Action::Keys(Operation::Subscribe{keys, once: false})) if keys==["deploy/web","build/**"]));
+    assert!(matches!(Action::parse(&["watch","--once","deploy/web"]),
+        Ok(Action::Keys(Operation::Subscribe{keys, once: true})) if keys==["deploy/web"]));
+    assert!(
+        matches!(Action::parse(&["unwatch","deploy/web","build/**"]),
+        Ok(Action::Keys(Operation::Unsubscribe{keys})) if keys==["deploy/web","build/**"])
+    );
+    for words in [
+        &["watch", "--once"][..],
+        &["unwatch"],
+        &["unwatch", "build/"],
+    ] {
+        assert!(Action::parse(words).is_err(), "{words:?}");
+    }
     // A trailing slash is how clients before 0.5.0 wrote it; this one says so.
     let old = Action::parse(&["watch", "build/"])
         .err()

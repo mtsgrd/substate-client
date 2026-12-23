@@ -10,6 +10,11 @@ pub(super) fn discover(dir: &Path) -> Result<(PathBuf, RepositoryId), &'static s
     })
 }
 
+/// The checkout a command runs in: its current directory's worktree.
+pub(super) fn checkout() -> io::Result<(PathBuf, RepositoryId)> {
+    discover(&std::env::current_dir()?).map_err(io::Error::other)
+}
+
 pub(super) fn watch_error(error: &io::Error) -> &'static str {
     match setup_issue(error) {
         Some(SetupIssue::RemoteChoice) => {

@@ -15,10 +15,6 @@ pub(super) struct Local {
 }
 
 impl Connection for Local {
-    fn pairing_denied(&self) -> bool {
-        false
-    }
-
     fn notify_viewers(&mut self, peers: &[Peer]) {
         if std::mem::take(&mut self.status_changed) {
             for peer in peers.iter().filter(|p| p.viewer.is_some()) {

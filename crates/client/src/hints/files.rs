@@ -1,4 +1,4 @@
-use super::Hint;
+use super::{DIR, Hint};
 use crate::discovery::git_bounded;
 use serde_json::{Value, json};
 use std::{
@@ -8,9 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// The largest hint file, in bytes.
+const MAX_BYTES: usize = 16 * 1024;
+
 pub(super) fn current(root: &Path, hint: Hint) -> io::Result<Option<String>> {
-    let (kind, name) = hint.location();
-    let raw = config_dir(root, kind, false).and_then(|dir| read(&dir.join(format!("{name}.yaml"))));
+    let raw = config_dir(root, false).and_then(|dir| read(&dir.join(hint.file_name())));
     match raw {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -41,7 +43,7 @@ pub(super) fn history(root: &Path, hint: Hint) -> io::Result<Value> {
         let Some(raw) = git_bounded(
             root,
             &["cat-file", "blob", &format!("{hash}:{path}")],
-            16384,
+            MAX_BYTES as u64,
         ) else {
             continue;
         };
@@ -89,7 +91,7 @@ pub(super) fn revised(hint: Hint, raw: &str, text: &str) -> io::Result<String> {
         &raw[..start],
         &rest[end..]
     );
-    if yaml.len() > 16384 {
+    if yaml.len() > MAX_BYTES {
         return Err(io::Error::other("File exceeds 16 KiB"));
     }
     let changed = hint.describe(&yaml)?;
@@ -100,9 +102,8 @@ pub(super) fn revised(hint: Hint, raw: &str, text: &str) -> io::Result<String> {
 }
 
 pub(super) fn save(root: &Path, hint: Hint, expected: Option<&str>, yaml: &str) -> io::Result<()> {
-    let (kind, name) = hint.location();
-    let dir = config_dir(root, kind, true)?;
-    let path = dir.join(format!("{name}.yaml"));
+    let dir = config_dir(root, true)?;
+    let path = dir.join(hint.file_name());
     let tmp = dir.join(format!(
         ".hint-{}",
         crate::live::unique_id().map_err(io::Error::other)?
@@ -129,9 +130,9 @@ pub(super) fn save(root: &Path, hint: Hint, expected: Option<&str>, yaml: &str) 
     result
 }
 
-pub(super) fn config_dir(root: &Path, kind: &str, create: bool) -> io::Result<PathBuf> {
+pub(super) fn config_dir(root: &Path, create: bool) -> io::Result<PathBuf> {
     let mut dir = root.to_owned();
-    for part in [".substate", kind] {
+    for part in DIR.split('/') {
         dir.push(part);
         if create
             && let Err(e) = fs::create_dir(&dir)
@@ -146,7 +147,7 @@ pub(super) fn config_dir(root: &Path, kind: &str, create: bool) -> io::Result<Pa
     Ok(dir)
 }
 
-pub(super) fn read(path: &Path) -> io::Result<String> {
+fn read(path: &Path) -> io::Result<String> {
     if !path.symlink_metadata()?.is_file() {
         return Err(io::Error::other("expected a regular file"));
     }
@@ -159,9 +160,9 @@ pub(super) fn read(path: &Path) -> io::Result<String> {
             | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )?)
-    .take(16385)
+    .take(MAX_BYTES as u64 + 1)
     .read_to_string(&mut text)?;
-    if text.len() > 16384 {
+    if text.len() > MAX_BYTES {
         return Err(io::Error::other("file exceeds 16 KiB"));
     }
     Ok(text)

@@ -694,7 +694,6 @@ impl Display for Report {
         for (mode, section) in self.modes.iter().rev() {
             let title = match mode {
                 Mode::SubstateOnly => "Development, Substate only",
-                Mode::ZircAssisted => "Development, with Zirc",
                 Mode::Hosted => "Hosted service",
                 Mode::HostedSmoke => "Hosted smoke tests, not real use",
                 Mode::Fixture => "Fixtures and automated checks, not real use",

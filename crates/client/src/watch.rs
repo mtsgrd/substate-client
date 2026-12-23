@@ -75,8 +75,7 @@ impl Reader {
         }
         let home = Home::private()?;
         let session = registration::registration(&home, name)?;
-        let checkout =
-            crate::git_setup::discover(&std::env::current_dir()?).map_err(io::Error::other)?;
+        let checkout = crate::git_setup::checkout()?;
         let remote = if home.is_embedded() {
             None
         } else {
@@ -226,8 +225,7 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     let request = crate::Request::FileView {
         id: SessionId(name.to_owned()),
         guard: registration::registration(&home, name)?,
-        checkout: crate::git_setup::discover(&std::env::current_dir()?)
-            .map_err(io::Error::other)?,
+        checkout: crate::git_setup::checkout()?,
         path: path.into(),
     };
     let stdout = io::stdout();
@@ -236,9 +234,7 @@ pub(super) fn file(path: &str, name: &str) -> io::Result<()> {
     loop {
         let view = snapshot(&home, &request)?;
         if last.as_ref() != Some(&view) {
-            serde_json::to_writer(&mut out, &view)?;
-            writeln!(out)?;
-            out.flush()?;
+            emit_json(&view, &mut out)?;
             last = Some(view);
         }
         if !connected(&stdout, caller, 1)? {

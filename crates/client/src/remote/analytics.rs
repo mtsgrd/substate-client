@@ -12,6 +12,7 @@ use std::os::unix::{
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use substate_protocol::analytics::{ACCOUNT, Account, Completion, Lookup, PATH};
+use substate_protocol::wire;
 
 pub(super) fn analytics_enabled() -> bool {
     enabled(|key| std::env::var_os(key))
@@ -35,7 +36,7 @@ impl Transport {
             let _ = self
                 .agent
                 .post(format!("{HOSTED}{PATH}"))
-                .header("X-Substate", "1")
+                .header(wire::GUARD.0, wire::GUARD.1)
                 .content_type("application/json")
                 .config()
                 .timeout_global(Some(Duration::from_millis(400)))

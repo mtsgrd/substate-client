@@ -1,5 +1,8 @@
 //! Only a listener for a known registration may follow a daemon restart.
 //! Never resend a write, a lease request, or advice already sent to stdout.
+//! A listener whose daemon went without `daemon stop` starts it again,
+//! once: if that one goes too, the listener ends with the error.
+use crate::runtime::Revival;
 use crate::{Home, Reply, Request, exchange, read_reply, send};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufReader, ErrorKind};
@@ -17,6 +20,10 @@ pub(super) fn status(home: &Home, session: &str) -> io::Result<Option<Status>> {
     let Some(stream) = home.client(false)? else {
         return Ok(None);
     };
+    status_from(stream, session)
+}
+
+fn status_from(stream: UnixStream, session: &str) -> io::Result<Option<Status>> {
     let mut body = Vec::new();
     exchange(
         stream,
@@ -29,7 +36,25 @@ pub(super) fn status(home: &Home, session: &str) -> io::Result<Option<Status>> {
 pub(super) struct Replies<'a> {
     reader: BufReader<UnixStream>,
     resume: Option<(&'a Home, Request)>,
+    // Whether this listener has started a daemon.
+    started: bool,
     pub blocking: bool,
+}
+
+/// How a listener ends after `daemon stop`.
+#[derive(Debug)]
+pub(super) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the daemon was stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+pub(super) fn stopped(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Stopped>())
 }
 
 impl<'a> Replies<'a> {
@@ -60,6 +85,7 @@ impl<'a> Replies<'a> {
         let mut replies = Self {
             reader: BufReader::new(stream),
             resume: resume.map(|home| (home, request)),
+            started: false,
             blocking,
         };
         if let Err(error) = result {
@@ -92,12 +118,25 @@ impl<'a> Replies<'a> {
     }
 
     fn reconnect(&mut self, error: io::Error) -> io::Result<()> {
-        if let Some((home, request @ Request::Session { id, guard, .. })) = &self.resume
-            && matches!(
-                error.kind(),
-                ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-            )
-            && let Some(status) = status(home, &id.0)?
+        let Some((home, request @ Request::Session { id, guard, .. })) = &self.resume else {
+            return Err(error);
+        };
+        if !matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+        ) {
+            return Err(error);
+        }
+        let stream = match home.revive(!self.started)? {
+            Revival::Running(stream) => stream,
+            Revival::Started(stream) => {
+                self.started = true;
+                stream
+            }
+            Revival::Stopped => return Err(io::Error::other(Stopped)),
+            Revival::Down => return Err(error),
+        };
+        if let Some(status) = status_from(stream, &id.0)?
             && guard.as_ref() == Some(&status.registration)
             && let Some(stream) = home.client(false)?
         {

@@ -2,7 +2,7 @@
 //! and cancellation independently of the daemon's advice stream.
 use super::{EventStream, Remote, checks, keys, pairing, wire};
 use serde::Deserialize;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, Read};
 
 pub enum Update {
     Status(Option<Box<keys::Record>>),
@@ -73,20 +73,10 @@ impl Remote {
         } else {
             wire::SNAPSHOTS
         };
-        let response = self
+        let mut input = self
             .transport
-            .send(endpoint, viewer, Some(&self.token), true)?;
-        if response.status() != 200
-            || response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(';').next())
-                != Some(wire::NDJSON)
-        {
-            return Err("stream_unsupported");
-        }
-        let mut input = BufReader::new(response.into_body().into_reader());
+            .stream(endpoint, viewer, &self.token, wire::NDJSON)?
+            .ok_or("stream_unsupported")?;
         let mut frame = Vec::new();
         loop {
             frame.clear();

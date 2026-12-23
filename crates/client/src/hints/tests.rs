@@ -6,7 +6,7 @@ use substate_client::output::hints::STATUS;
 fn event_guidance_is_local_and_single_pass() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
-    let dir = files::config_dir(a.path(), "hints", true).unwrap();
+    let dir = files::config_dir(a.path(), true).unwrap();
     let path = dir.join("status.yaml");
     fs::write(
         &path,
@@ -23,14 +23,14 @@ fn event_guidance_is_local_and_single_pass() {
     assert!(event_text(a.path(), STATUS, values).is_none());
     fs::remove_file(&path).unwrap();
     symlink("/dev/null", &path).unwrap();
-    assert!(files::current(a.path(), Hint::Event(STATUS)).is_err());
+    assert!(files::current(a.path(), Hint(STATUS)).is_err());
     assert!(Hint::parse("role/fixer").is_err());
 }
 
 #[test]
 fn save_preserves_trigger_and_refuses_a_stale_draft() {
     let root = tempfile::tempdir().unwrap();
-    let hint = Hint::Event(STATUS);
+    let hint = Hint(STATUS);
     let original = "event: status\ninstructions: | # guidance\n  Inspect\n# keep\n";
     files::save(root.path(), hint, None, original).unwrap();
     let yaml = files::revised(hint, original, "Check {{key}}").unwrap();
@@ -44,8 +44,8 @@ fn save_preserves_trigger_and_refuses_a_stale_draft() {
 
 #[test]
 fn invalid_event_edits_are_rejected() {
-    let hint = Hint::Event(STATUS);
-    let yaml = hint.default_yaml().unwrap();
+    let hint = Hint(STATUS);
+    let yaml = hint.default_yaml();
     for invalid in [
         "",
         "{{commit}}",
