@@ -60,6 +60,7 @@ fn set_at(status: &str, version: Option<u64>, commit: Option<String>) -> Operati
 fn subscribe(key: &str) -> Operation {
     Operation::Subscribe {
         keys: vec![key.into()],
+        heard: vec![],
         once: false,
     }
 }
@@ -232,6 +233,7 @@ fn a_key_holds_any_json_and_tells_its_watchers() {
         "b",
         Operation::Subscribe {
             keys: vec![KEY.into()],
+            heard: vec![],
             once: false,
         },
         1,
@@ -331,6 +333,7 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
     store.one("a", named("deployed", "no"), 2);
     let watch = |keys: &[&str]| Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
+        heard: vec![],
         once: false,
     };
     // A late watcher hears the current value once, at the position it began.
@@ -377,6 +380,7 @@ fn named(key: &str, value: &str) -> Operation {
 fn watch(keys: &[&str], once: bool) -> Operation {
     Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
+        heard: vec![],
         once,
     }
 }
@@ -451,6 +455,49 @@ fn a_watch_once_ends_with_the_first_change_that_wakes_the_session() {
     store.run("b", watch(&["build/**"], true), 12);
     store.run("b", unwatch(&["build/**"]), 13);
     assert!(store.once.is_empty());
+}
+
+/// What a client's next watch sends once the session was told of `heard`.
+fn rearm(keys: &[&str], heard: &[&str]) -> Operation {
+    Operation::Subscribe {
+        keys: keys.iter().map(|key| (*key).into()).collect(),
+        heard: heard.iter().map(|key| (*key).into()).collect(),
+        once: false,
+    }
+}
+
+#[test]
+fn a_heard_key_is_no_longer_watched_unless_named_again() {
+    let mut store = Store::default();
+    store.run("b", watch(&[KEY, "checks/**", "release/web"], false), 1);
+    store.one("a", named("checks/unit", "running"), 2);
+    // Until the client says what it told, no change is missed.
+    store.one("a", named("checks/unit", "passed"), 3);
+    assert_eq!(told(&store, "b", 11), ["checks/unit"]);
+    // The pattern that covered it goes; what it hasn't heard stays.
+    store.run("b", rearm(&[], &["checks/unit"]), 4);
+    store.one("a", named("checks/unit", "failed"), 5);
+    store.one("a", named(KEY, "ready"), 6);
+    assert_eq!(told(&store, "b", 13), [KEY]);
+    // Named again, it waits for the next change, not the one it heard.
+    store.one("a", named(KEY, "failed"), 7);
+    store.run("b", rearm(&[KEY], &[KEY]), 8);
+    assert_eq!(told(&store, "b", 16), [KEY]);
+    assert_eq!(told(&store, "b", 17), Vec::<String>::new());
+    store.one("a", named(KEY, "ready"), 9);
+    assert_eq!(told(&store, "b", 18), [KEY]);
+    // Naming a key it heard under another name repeats nothing.
+    store.run("b", rearm(&["deploy/*"], &[KEY]), 10);
+    assert_eq!(told(&store, "b", 19), Vec::<String>::new());
+    // With nothing left to end, a watch that names no key changes nothing.
+    store.run("b", rearm(&[], &[KEY, "release/web"]), 10);
+    assert!(!store.subscriptions.contains_key(&SessionId("b".into())));
+    let position = store.position();
+    store.run("b", rearm(&[], &[KEY]), 10);
+    assert_eq!(store.position(), position);
+    // A change it was never told is said when it watches again.
+    store.run("b", rearm(&["checks/*"], &[]), 11);
+    assert_eq!(told(&store, "b", 19), ["checks/unit"]);
 }
 
 const READY: &str = "release/ready";

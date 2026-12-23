@@ -198,13 +198,13 @@ enum Command {
     /// Wait for a change to keys, or a wake, then exit
     #[command(
         long_about = "Wait for a change to any key this session watches, or a wake, and exit\n\
-            after one. Each key named is added and stays watched until the session ends\n\
-            or unwatches it, or with --once until a change to it wakes the session.\n\
-            In a name, * stands for one part and a last ** for one part or more:\n\
-            checks/** covers every key under checks/. The first watch of a key says\n\
-            what it holds; a change made between watches is told by the next. Run it\n\
-            again to keep watching: it prints the command to rearm. A watch that loses\n\
-            the daemon starts it again and goes on, except after substate daemon stop.\n\
+            after one. A key named is watched until its change wakes the session: name\n\
+            it again to hear the next. In a name, * stands for one part and a last **\n\
+            for one part or more: checks/** covers every key under checks/. The first\n\
+            watch of a key says what it holds; a change made between watches is told by\n\
+            the next. Run it again to keep listening: it prints the command to rearm.\n\
+            A watch that loses the daemon starts it again and goes on, except after\n\
+            substate daemon stop.\n\
             \n\
             In Codex Desktop it queues one reminder in the thread after a turn instead."
     )]
@@ -212,8 +212,8 @@ enum Command {
         /// Keys to watch. Naming keys needs --session.
         #[arg(value_name = "KEY")]
         keys: Vec<String>,
-        /// Watch the keys named only until a change to one wakes the session.
-        #[arg(long, requires = "keys", conflicts_with_all = ["now", "follow", "role"])]
+        /// What every named watch does now, for older scripts.
+        #[arg(long, hide = true, requires = "keys", conflicts_with_all = ["now", "follow", "role"])]
         once: bool,
         /// Print waiting wakes and exit at once, silently if none.
         #[arg(long, conflicts_with_all = ["keys", "role"])]
@@ -235,7 +235,8 @@ enum Command {
         #[arg(long, requires = "role")]
         release: bool,
         /// The session to act as. Without it, the session this checkout
-        /// started. Name several to wake on the first wake for any of them.
+        /// started. Name several to wake on the first wake for any of them;
+        /// keys are watched by the first.
         #[arg(long, value_name = "NAME")]
         session: Vec<String>,
         /// Print each changed key as a JSON line, and anything else as a wake.

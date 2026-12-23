@@ -1,6 +1,6 @@
 use crate::live::Binding;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,6 +22,10 @@ pub struct Session {
     // live is not said again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub live: BTreeMap<String, String>,
+    // The keys whose changes were printed since the service last heard which,
+    // for the next watch to end theirs.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub heard: BTreeSet<String>,
     // A socket is evidence only for the process that owns it.
     #[serde(skip)]
     pub waiting: bool,

@@ -430,10 +430,16 @@ impl Store {
                 Ok(Vec::new())
             }
             _ if !ctx.active.contains_key(actor) => Err("inactive session"),
-            // A watch adds to what the session watches, until it ends or
-            // unwatches, or with `once` until a change wakes it. The latest
-            // watch of a name says which.
-            Operation::Subscribe { keys, once } => {
+            // A watch adds to what the session watches. A name stays until
+            // the session has heard a change under it, or unwatches or ends.
+            Operation::Subscribe { keys, heard, once } => {
+                let finished = self.finish(actor, &keys, &heard);
+                if keys.is_empty() {
+                    if finished {
+                        self.position = ctx.position;
+                    }
+                    return Ok(Vec::new());
+                }
                 let marked = self.once.entry(actor.clone()).or_default();
                 for key in &keys {
                     if once {
@@ -454,9 +460,9 @@ impl Store {
                     for (key, entry) in &mut self.entries {
                         let own =
                             entry.source.kind == Writer::Session && entry.source.id == actor.0;
-                        let cleared =
-                            matches!(&entry.value, Value::Custom { value, .. } if value.is_null());
-                        if watches(pattern, key) && !own && !cleared {
+                        let told =
+                            entry.changed.contains(actor) || entry.introduced.contains_key(actor);
+                        if watches(pattern, key) && !own && !told && !entry.cleared() {
                             entry.introduced.insert(actor.clone(), ctx.position);
                         }
                     }
@@ -473,6 +479,25 @@ impl Store {
             Operation::Rule { ref key, .. } if self.owned(key) => Err(SOURCE_SETS),
             Operation::Rule { key, all, is } => self.rule(key, all, is, ctx),
         }
+    }
+
+    /// End the watches that told the session of the keys it `heard`, but for
+    /// the names it watches again. A change since is still told: the entry
+    /// says who it is for. Returns whether any watch ended.
+    fn finish(&mut self, actor: &SessionId, again: &[String], heard: &[String]) -> bool {
+        let Some(watched) = self.subscriptions.get_mut(actor) else {
+            return false;
+        };
+        let before = watched.len();
+        watched.retain(|name| again.contains(name) || !heard.iter().any(|key| watches(name, key)));
+        if let Some(marked) = self.once.get_mut(actor) {
+            marked.retain(|name| watched.contains(name));
+        }
+        let ended = watched.len() < before;
+        if watched.is_empty() {
+            self.subscriptions.remove(actor);
+        }
+        ended
     }
 
     /// Drops exactly the names given, and what a dropped watch had still to

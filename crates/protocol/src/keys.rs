@@ -28,10 +28,16 @@ pub enum Operation {
         #[serde(default)]
         is: serde_json::Value,
     },
-    /// Watch `keys` until the session ends, or with `once` only until a
-    /// change to one of them wakes the session.
+    /// Watch `keys`, each until the session is told of a change to it.
+    /// `heard` are the keys it has been told of since its last watch, whose
+    /// watches end unless `keys` names them again. Only the client knows
+    /// what it told, and it says so here so that no change falls between.
     Subscribe {
         keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heard: Vec<String>,
+        /// How older clients, which never send `heard`, end a watch: as the
+        /// key changes, told or not. Goes once none is left.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         once: bool,
     },
@@ -467,9 +473,11 @@ impl Operation {
                 validate_value(is)
             }
             Self::Unsubscribe { keys } if keys.is_empty() => Err("name a key to stop watching"),
-            Self::Subscribe { keys, .. } | Self::Unsubscribe { keys } => {
-                keys.iter().try_for_each(|key| validate_pattern(key))
-            }
+            Self::Subscribe { keys, heard, .. } => keys
+                .iter()
+                .chain(heard)
+                .try_for_each(|key| validate_pattern(key)),
+            Self::Unsubscribe { keys } => keys.iter().try_for_each(|key| validate_pattern(key)),
             Self::End | Self::State { key: None } => Ok(()),
         }
     }

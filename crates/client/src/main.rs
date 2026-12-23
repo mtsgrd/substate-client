@@ -345,16 +345,13 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["watch-file", ..] => return watch_command(args),
         ["mcp"] => return mcp::serve(&identity::default_session()?.0),
         ["mcp", "--session", name] => return mcp::serve(name),
-        ["watch", sessions @ ..]
-            if sessions.len() > 2
-                && sessions
-                    .chunks(2)
-                    .all(|p| p[0] == "--session" && p.len() == 2) =>
-        {
+        ["watch", rest @ ..] if several(rest).is_some() => {
             if json {
                 return Err(io::Error::other("watch --json takes one session"));
             }
-            return watch_sessions(sessions.iter().skip(1).step_by(2).copied());
+            let (keys, sessions) = several(rest).expect("just matched");
+            let action = Action::parse(&[&["watch"], keys].concat())?;
+            return watch_sessions(action, sessions.iter().skip(1).step_by(2).copied());
         }
         ["start" | "set", ..] | ["watch" | "end"] | ["watch", "--now"] | [.., "--session", _] => {
             session_request(args, json)?
@@ -402,10 +399,22 @@ fn session_command(args: &[&str], json: bool, out: impl Write) -> io::Result<()>
     send_request(args, session_request(args, json)?, out)
 }
 
-/// One listener for several sessions, each in its own checkout. It ends
+/// The keys and the `--session NAME` pairs of a watch of several sessions.
+fn several<'a, 'b>(rest: &'a [&'b str]) -> Option<(&'a [&'b str], &'a [&'b str])> {
+    let at = rest.iter().position(|word| *word == "--session")?;
+    let (keys, sessions) = rest.split_at(at);
+    let paired = sessions
+        .chunks(2)
+        .all(|p| p[0] == "--session" && p.len() == 2);
+    let named = keys.first() == Some(&"--once") || !keys.iter().any(|k| k.starts_with("--"));
+    (sessions.len() > 2 && paired && named).then_some((keys, sessions))
+}
+
+/// One listener for several sessions, each in its own checkout. The first
+/// does `first`, which may name keys, and the rest only listen. It ends
 /// with the first wake for any of them, as a watch of one does. A wake that
 /// arrives as it ends is never printed, so it comes again.
-fn watch_sessions<'a>(names: impl Iterator<Item = &'a str>) -> io::Result<()> {
+fn watch_sessions<'a>(first: Action, names: impl Iterator<Item = &'a str>) -> io::Result<()> {
     static PRINTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
     /// Takes the right to print at its first whole wake and keeps it.
     #[derive(Default)]
@@ -436,9 +445,11 @@ fn watch_sessions<'a>(names: impl Iterator<Item = &'a str>) -> io::Result<()> {
     let home = std::sync::Arc::new(Home::select(false)?);
     let (done, ended) = std::sync::mpsc::channel();
     let mut waiting = 0;
+    let mut first = Some(first);
     for name in names {
         waiting += 1;
-        let request = request_for(SessionId(name.into()), Action::Wait, false, true)?;
+        let action = first.take().unwrap_or(Action::Wait);
+        let request = request_for(SessionId(name.into()), action, false, true)?;
         let stream = home
             .client(true)?
             .ok_or_else(|| io::Error::other("daemon stopped"))?;
@@ -732,14 +743,15 @@ fn rearm(words: &[&str]) -> Option<String> {
     if rest.first() == Some(&"--now") {
         return None;
     }
-    // A watch of names only until they change rearms as a plain listener,
-    // or naming them again would keep them watched.
-    if rest.first() == Some(&"--once") {
-        let mut plain = vec!["watch"];
-        for pair in rest.windows(2).filter(|pair| pair[0] == "--session") {
-            plain.extend(pair);
-        }
-        return Some(rearm_without(&plain, &taken_over()));
+    // A key's watch ends with its wake, so naming it again is a choice.
+    let rest = rest.strip_prefix(&["--once"]).unwrap_or(rest);
+    let named = rest.iter().take_while(|w| !w.starts_with("--")).count();
+    if named > 0 {
+        let plain = [&["watch"], &rest[named..]].concat();
+        let line = rearm_without(&plain, &taken_over());
+        return Some(format!(
+            "{line}\nThe wake ended the watch of each key it names. To hear the next change too, name the key again."
+        ));
     }
     Some(rearm_without(words, &taken_over()))
 }
@@ -776,8 +788,12 @@ mod tests {
         let line = super::rearm(&["watch", "--role", "fixer", "--session", "a"]).unwrap();
         assert!(line.ends_with("substate watch --role fixer --session a"));
         assert!(super::rearm(&["watch", "--now", "--session", "a"]).is_none());
-        let once = super::rearm(&["watch", "--once", "deploy/web", "--session", "a"]).unwrap();
-        assert!(once.ends_with("substate watch --session a"), "{once}");
+        for named in [&["deploy/web", "ci/*"][..], &["--once", "deploy/web"]] {
+            let words = [&["watch"], named, &["--session", "a"]].concat();
+            let line = super::rearm(&words).unwrap();
+            assert!(line.contains("substate watch --session a\n"), "{line}");
+            assert!(line.ends_with("name the key again."), "{line}");
+        }
         assert!(super::rearm(&["watch-file", "src/a.rs", "--json"]).is_none());
     }
 

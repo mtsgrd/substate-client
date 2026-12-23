@@ -48,8 +48,8 @@ pub(crate) trait Keys: Send + Sync + 'static {
     /// Set a key and return it as saved.
     fn set(&self, key: &str, value: &Value) -> io::Result<Value>;
     /// Wait for the next change, as `watch --json` prints it: one value per
-    /// key. The first call also starts the session's watch of every key.
-    fn changes(&self, first: bool) -> io::Result<Vec<Value>>;
+    /// key. Each call watches every key; the first says what each holds.
+    fn changes(&self) -> io::Result<Vec<Value>>;
 }
 
 struct Session {
@@ -67,12 +67,9 @@ impl Keys for Session {
         crate::watch::saved(key, value, &self.name)
     }
 
-    fn changes(&self, first: bool) -> io::Result<Vec<Value>> {
-        let mut words = vec!["watch"];
-        if first {
-            words.push("**");
-        }
-        words.extend(["--session", &self.name]);
+    fn changes(&self) -> io::Result<Vec<Value>> {
+        // A watch ends with its wake, so each names every key again.
+        let words = ["watch", "**", "--session", &self.name];
         let mut out = vec![];
         crate::session_command(&words, true, &mut out)?;
         let mut changes = vec![];
@@ -363,9 +360,8 @@ impl<K: Keys, W: Write + Send + 'static> Server<K, W> {
         drop(feed);
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
-            let mut first = true;
             loop {
-                match shared.keys.changes(first) {
+                match shared.keys.changes() {
                     Ok(records) => shared.heard(records),
                     Err(error) => {
                         let mut feed = lock(&shared.feed);
@@ -375,7 +371,6 @@ impl<K: Keys, W: Write + Send + 'static> Server<K, W> {
                         return;
                     }
                 }
-                first = false;
             }
         });
         Ok(())

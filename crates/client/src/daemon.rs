@@ -62,6 +62,8 @@ struct Subscription {
     first: bool,
     invalidated: bool,
     subscribed: bool,
+    // The heard keys its subscription, under way, tells the service.
+    telling: BTreeSet<String>,
     announced: Option<u64>,
     json: bool,
     labelled: bool,
@@ -115,7 +117,45 @@ impl Peer {
     }
 }
 
+/// The keys a printed wake told the session of, which ends its watches of
+/// them. Advice and messages come without a watch, and a note rides along.
+fn heard(batch: &Batch) -> impl Iterator<Item = String> {
+    batch
+        .keys
+        .iter()
+        .filter(|n| {
+            n.kind == substate_protocol::keys::Kind::Changed
+                && n.told.is_empty()
+                && n.messages.is_empty()
+                && substate_protocol::keys::validate_key(&n.key).is_ok()
+        })
+        .map(|n| n.key.clone())
+}
+
 impl Subscription {
+    /// What this peer has still to ask of the service before it waits: its
+    /// own key command, and for a listener, to end the watches of what the
+    /// session `heard`.
+    fn operation(&self, heard: &BTreeSet<String>) -> Option<Operation> {
+        let tells = self.action.waits() && !heard.is_empty();
+        match &self.action {
+            Action::Keys(Operation::Subscribe { keys, once, .. }) if tells || !self.subscribed => {
+                Some(Operation::Subscribe {
+                    keys: keys.clone(),
+                    heard: heard.iter().cloned().collect(),
+                    once: *once,
+                })
+            }
+            Action::Keys(op) if !self.subscribed => Some(op.clone()),
+            Action::Wait | Action::Codex if tells => Some(Operation::Subscribe {
+                keys: vec![],
+                heard: heard.iter().cloned().collect(),
+                once: false,
+            }),
+            _ => None,
+        }
+    }
+
     fn closed(&self, live: &Live, stream: &UnixStream) {
         if let Some(error) = live.rejection(&self.id) {
             let _ = send(stream, &Reply::Error(error.into()));
@@ -291,6 +331,7 @@ impl<S: Connection> Daemon<'_, S> {
         session.cursor = batch.position;
         session.unconfirmed = false;
         deploys::printed(batch, &mut session.live);
+        session.heard.extend(heard(batch));
         self.names.printed(&sub.id, sub.names.clone());
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
@@ -385,6 +426,7 @@ impl<S: Connection> Daemon<'_, S> {
                 first: true,
                 invalidated: true,
                 subscribed: false,
+                telling: BTreeSet::new(),
                 announced: None,
                 json: false,
                 labelled: false,
@@ -686,14 +728,13 @@ impl<S: Connection> Daemon<'_, S> {
         }
         // Keep explicit keys until this waiter exits. A new registration
         // after server expiry needs its subscription installed again.
-        if !sub.subscribed
-            && let Action::Keys(op) = &sub.action
-        {
+        if let Some(op) = sub.operation(&session.heard) {
             if self.calls.busy(&actor) {
                 sub.invalidated = true;
                 return Ok(true);
             }
-            let (op, number) = (op.clone(), peer.id);
+            sub.telling.clone_from(&session.heard);
+            let number = peer.id;
             let records = self.calls.start(
                 &mut self.service,
                 &actor,
@@ -720,11 +761,18 @@ impl<S: Connection> Daemon<'_, S> {
             return Ok(false);
         };
         let actor = registration(self.scenario, session, &sub.id)?;
-        let Action::Keys(op) = &sub.action else {
-            unreachable!("expected a state command")
+        // A plain watch only told the service what the session heard.
+        let shown = |records: Vec<Record>| match &sub.action {
+            Action::Keys(op) => shared::shown(op, &records, &actor.session),
+            _ => None,
         };
-        match records.map(|records| shared::shown(op, &records, &actor.session)) {
-            Ok(None) => sub.subscribed = true,
+        match records.map(shown) {
+            Ok(None) => {
+                sub.subscribed = true;
+                let told = std::mem::take(&mut sub.telling);
+                session.heard.retain(|key| !told.contains(key));
+                self.save()?;
+            }
             Ok(Some(text)) => {
                 let _ = send(&peer.stream, &Reply::Text(text));
                 return Ok(false);

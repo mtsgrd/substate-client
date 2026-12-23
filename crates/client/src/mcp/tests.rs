@@ -4,7 +4,6 @@ use std::sync::mpsc;
 /// Stands in for the daemon: a test sends each batch a watch would hear.
 struct Fake {
     changes: Mutex<mpsc::Receiver<io::Result<Vec<Value>>>>,
-    firsts: Mutex<Vec<bool>>,
 }
 
 impl Keys for Fake {
@@ -21,8 +20,7 @@ impl Keys for Fake {
         Ok(saved)
     }
 
-    fn changes(&self, first: bool) -> io::Result<Vec<Value>> {
-        lock(&self.firsts).push(first);
+    fn changes(&self) -> io::Result<Vec<Value>> {
         lock(&self.changes)
             .recv()
             .unwrap_or_else(|_| Err(io::Error::other("watch ended")))
@@ -97,7 +95,6 @@ fn server() -> (Server<Fake, Out>, Out, mpsc::Sender<io::Result<Vec<Value>>>) {
     let out = Out::default();
     let keys = Fake {
         changes: Mutex::new(receive),
-        firsts: Mutex::default(),
     };
     (Server::new(keys, out.clone()), out, send)
 }
@@ -235,7 +232,6 @@ fn polls_page_through_changes_as_events() {
     changes.send(Ok(batch)).unwrap();
     feed(&server, |f| f.head == 2);
     // The subscription started the session's watch of every key.
-    assert!(lock(&server.shared.keys.firsts)[0]);
     let page = json!({"name": EVENT, "cursor": "0", "maxEvents": 1});
     request(&server, 2, "events/poll", page);
     let page = out.answer(2)["result"].clone();

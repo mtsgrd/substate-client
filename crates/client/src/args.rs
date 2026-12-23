@@ -88,13 +88,15 @@ impl Action {
             ["watch"] => return Ok(Self::Wait),
             // For scripts and checks: print waiting wakes now, or nothing.
             ["watch", "--now"] => return Ok(Self::Read),
-            ["watch", "--once", keys @ ..] if !keys.is_empty() => Operation::Subscribe {
-                keys: patterns(keys)?,
-                once: true,
-            },
+            // Every named watch ends with its wake. Older scripts and
+            // checkouts still ask for that.
+            ["watch", "--once", keys @ ..] if !keys.is_empty() => {
+                return Self::parse(&[&["watch"], keys].concat());
+            }
             [_, key, ..] if key.starts_with("--") => return Err(io::Error::other(HELP)),
             ["watch", keys @ ..] => Operation::Subscribe {
                 keys: patterns(keys)?,
+                heard: vec![],
                 once: false,
             },
             ["unwatch", keys @ ..] => Operation::Unsubscribe {
@@ -247,9 +249,9 @@ fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
             && l == "https://example.test"
     ));
     assert!(matches!(Action::parse(&["watch","deploy/web","build/**"]),
-        Ok(Action::Keys(Operation::Subscribe{keys, once: false})) if keys==["deploy/web","build/**"]));
+        Ok(Action::Keys(Operation::Subscribe{keys, ..})) if keys==["deploy/web","build/**"]));
     assert!(matches!(Action::parse(&["watch","--once","deploy/web"]),
-        Ok(Action::Keys(Operation::Subscribe{keys, once: true})) if keys==["deploy/web"]));
+        Ok(Action::Keys(Operation::Subscribe{keys, once: false, ..})) if keys==["deploy/web"]));
     assert!(
         matches!(Action::parse(&["unwatch","deploy/web","build/**"]),
         Ok(Action::Keys(Operation::Unsubscribe{keys})) if keys==["deploy/web","build/**"])

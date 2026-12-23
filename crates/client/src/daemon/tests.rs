@@ -762,6 +762,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         first: true,
         invalidated: true,
         subscribed: false,
+        telling: BTreeSet::new(),
         announced: None,
         json: false,
         labelled: false,
@@ -1361,6 +1362,7 @@ fn expired_members_are_reported_with_new_ids_before_resubscribing() {
 fn watch(keys: &[&str]) -> keys::Operation {
     keys::Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
+        heard: vec![],
         once: false,
     }
 }

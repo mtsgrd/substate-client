@@ -105,7 +105,14 @@ fn a_status_wakes_its_subscriber_and_a_read_takes_no_position() {
     service.report(&b, separate_lines()).unwrap();
     let keys = vec![KEY.to_string()];
     service
-        .keys(&b, Operation::Subscribe { keys, once: false })
+        .keys(
+            &b,
+            Operation::Subscribe {
+                keys,
+                heard: vec![],
+                once: false,
+            },
+        )
         .unwrap();
 
     let records = service.keys(&a, set("ready")).unwrap();
@@ -175,7 +182,14 @@ fn advice_is_a_key_of_the_sessions_own_that_only_it_is_told() {
     // what was said.
     let keys = vec!["substate/sessions/*/advice".to_string()];
     service
-        .keys(&a, Operation::Subscribe { keys, once: false })
+        .keys(
+            &a,
+            Operation::Subscribe {
+                keys,
+                heard: vec![],
+                once: false,
+            },
+        )
         .unwrap();
     service.report(&b, work("again")).unwrap();
     let mine = service.wait(&b, 0).unwrap().unwrap();
