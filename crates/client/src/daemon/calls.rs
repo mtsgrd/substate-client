@@ -10,6 +10,7 @@ use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use substate_protocol::comments::{Comment, Operation as Near};
 use substate_protocol::{Batch, Registration, Service, SessionId, keys::Record};
 
 /// What the service answered, for the serving thread to act on.
@@ -21,9 +22,15 @@ pub(super) enum Answer {
 }
 
 pub(super) enum ForPeer {
-    Batch(Result<Option<Batch>, &'static str>),
+    /// What waits, and the comments where the session works.
+    Batch(Woken),
     Records(Result<Vec<Record>, &'static str>),
 }
+
+pub(super) type Woken = (
+    Result<Option<Batch>, &'static str>,
+    (Near, Result<Vec<Comment>, &'static str>),
+);
 
 pub(super) struct Done {
     pub registration: SessionId,

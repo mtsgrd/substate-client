@@ -1,6 +1,7 @@
 //! The opaque id of a session started in this worktree, from its daemon.
 use crate::{Home, Request, exchange};
 use std::io;
+use substate_client::remote::Remote;
 use substate_protocol::SessionId;
 
 pub(super) fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
@@ -21,4 +22,17 @@ pub(super) fn registration(home: &Home, name: &str) -> io::Result<SessionId> {
         return Err(io::Error::other("missing registration"));
     }
     Ok(SessionId(id))
+}
+
+/// The service and the session to ask it as, for a command that needs a
+/// workspace: `what` names it to a session that has none.
+pub(super) fn connect(session: &str, what: &str) -> io::Result<(Remote, SessionId)> {
+    let home = Home::private()?;
+    if home.is_embedded() {
+        return Err(io::Error::other(format!(
+            "{what} require a configured personal workspace"
+        )));
+    }
+    let id = registration(&home, session)?;
+    Ok((Remote::open(home.path()).map_err(io::Error::other)?, id))
 }

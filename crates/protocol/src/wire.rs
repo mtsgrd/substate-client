@@ -99,24 +99,54 @@ pub enum Frame<T> {
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Routing { operation: routing::Operation },
-    Checks { commit: String },
-    Keys { operation: crate::keys::Operation },
-    Repository { operation: crate::github::Operation },
-    Report { work: Box<WorkingSet> },
-    Wait { after: u64 },
+    Routing {
+        operation: routing::Operation,
+    },
+    Checks {
+        commit: String,
+    },
+    Keys {
+        operation: crate::keys::Operation,
+    },
+    Comments {
+        operation: crate::comments::Operation,
+    },
+    Repository {
+        operation: crate::github::Operation,
+    },
+    Report {
+        work: Box<WorkingSet>,
+    },
+    Wait {
+        after: u64,
+    },
 }
 
 // Responses tolerate new fields within the same version.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Response {
-    Routing { preferences: routing::Preferences },
-    Checks { snapshot: crate::checks::Snapshot },
-    Keys { records: Vec<crate::keys::Record> },
-    Repository { records: Vec<crate::github::Record> },
-    Report { position: u64 },
-    Wait { batch: Option<Batch> },
+    Routing {
+        preferences: routing::Preferences,
+    },
+    Checks {
+        snapshot: crate::checks::Snapshot,
+    },
+    Keys {
+        records: Vec<crate::keys::Record>,
+    },
+    Comments {
+        comments: Vec<crate::comments::Comment>,
+    },
+    Repository {
+        records: Vec<crate::github::Record>,
+    },
+    Report {
+        position: u64,
+    },
+    Wait {
+        batch: Option<Batch>,
+    },
 }
 
 impl Frame<Request> {
@@ -151,6 +181,15 @@ impl Frame<Request> {
                 operation.validate()?;
                 Response::Keys {
                     records: service.keys(authenticated, operation)?,
+                }
+            }
+            Request::Comments { operation } => {
+                operation.validate()?;
+                if !matches!(authenticated.scope.audience, crate::Audience::Personal(_)) {
+                    return Err("comments require a personal audience");
+                }
+                Response::Comments {
+                    comments: service.comments(authenticated, operation)?,
                 }
             }
             Request::Repository { operation } => Response::Repository {

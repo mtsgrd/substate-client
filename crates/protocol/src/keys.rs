@@ -382,7 +382,7 @@ pub(crate) fn validate_detail(detail: Option<&str>) -> Result<(), &'static str> 
     Ok(())
 }
 
-fn one_line(s: &str, max: usize) -> bool {
+pub(crate) fn one_line(s: &str, max: usize) -> bool {
     s.chars().count() <= max
         && !s.contains(['\u{2028}', '\u{2029}'])
         && !s.contains(char::is_control)

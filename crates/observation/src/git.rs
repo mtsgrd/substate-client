@@ -1,8 +1,11 @@
 mod bases;
 mod context;
 mod origins;
+mod places;
 pub(crate) use context::Comparison;
+pub(crate) use context::default_base;
 pub use context::{SetupIssue, default_branch, repository_name, setup_issue};
+pub use places::{Place, anchor, follow, place};
 
 use crate::Fingerprints;
 use std::collections::BTreeMap;
@@ -42,6 +45,13 @@ impl std::fmt::Display for Moved {
 }
 
 impl std::error::Error for Moved {}
+
+/// The last commit of `base..head` verified to have landed in `tip` under
+/// other IDs, as a rebased landing does, with every commit before it.
+pub fn landed(root: &Path, base: &str, head: &str, tip: &str) -> Option<String> {
+    let mut landing = origins::Landing::default();
+    landing.resolve(root, base, head, tip).end.clone()
+}
 
 #[derive(PartialEq, Eq)]
 struct CheckoutState {

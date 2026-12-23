@@ -1,7 +1,7 @@
 //! A role is a key in the store: `substate set substate/roles/NAME` defines
 //! it and `substate watch --role` waits for its work. Instructions stay with
 //! the agent.
-use crate::{Home, registration};
+use crate::registration::connect;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use substate_client::remote::{EventStream, Remote};
@@ -15,17 +15,6 @@ use substate_protocol::{
 pub(super) fn release(name: &str, session: &str) -> io::Result<()> {
     ask(name, Action::Release, session)?;
     writeln!(io::stdout(), "released {name}")
-}
-
-fn connect(session: &str) -> io::Result<(Remote, SessionId)> {
-    let home = Home::private()?;
-    if home.is_embedded() {
-        return Err(io::Error::other(
-            "roles require a configured personal workspace",
-        ));
-    }
-    let id = registration::registration(&home, session)?;
-    Ok((Remote::open(home.path()).map_err(io::Error::other)?, id))
 }
 
 fn request(remote: &Remote, id: &SessionId, name: &str, action: Action) -> io::Result<Reply> {
@@ -44,7 +33,7 @@ fn request(remote: &Remote, id: &SessionId, name: &str, action: Action) -> io::R
 
 fn ask(name: &str, action: Action, session: &str) -> io::Result<Reply> {
     action.validate(name).map_err(io::Error::other)?;
-    let (remote, id) = connect(session)?;
+    let (remote, id) = connect(session, "roles")?;
     request(&remote, &id, name, action)
 }
 
@@ -52,7 +41,7 @@ fn ask(name: &str, action: Action, session: &str) -> io::Result<Reply> {
 /// some. The server wakes it when the role's key changes. Nothing asks on a clock.
 pub(super) fn watch(name: &str, session: &str) -> io::Result<()> {
     Action::Watch.validate(name).map_err(io::Error::other)?;
-    let (remote, id) = connect(session)?;
+    let (remote, id) = connect(session, "roles")?;
     // Listen before asking, so work that appears in between still wakes it.
     let (mut reader, writer) = UnixStream::pair()?;
     let _stream = remote.subscribe(vec![id.clone()], writer)?;

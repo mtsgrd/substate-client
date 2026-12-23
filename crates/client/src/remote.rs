@@ -25,6 +25,9 @@ use substate_protocol::{
 };
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
+/// What a write the service refused for what it holds now says.
+pub const CONFLICT: &str =
+    "key conflict. Check the current version with substate read KEY --session NAME --json";
 pub const PAIRING_DENIED: &str =
     "machine access denied. To pair again, run substate login with a fresh private SUBSTATE_HOME";
 const HOSTED: &str = "https://substate.dev";
@@ -175,9 +178,7 @@ impl Transport {
             ureq::Error::StatusCode(409) if matches!(endpoint, wire::STREAM | pairing::STREAM) => {
                 events::STALE
             }
-            ureq::Error::StatusCode(409) => {
-                "key conflict. Check the current version with substate read KEY --session NAME --json"
-            }
+            ureq::Error::StatusCode(409) => CONFLICT,
             _ => "service unavailable",
         }
     }
@@ -398,6 +399,18 @@ impl Remote {
         }
     }
 
+    pub fn comments(
+        &self,
+        id: &SessionId,
+        operation: substate_protocol::comments::Operation,
+    ) -> Result<Vec<substate_protocol::comments::Comment>, &'static str> {
+        operation.validate()?;
+        match self.exchange(id, Request::Comments { operation })? {
+            Response::Comments { comments } => Ok(comments),
+            _ => Err("invalid comments response"),
+        }
+    }
+
     /// A check result can only describe the exact commit requested.
     pub fn check_snapshot(
         &self,
@@ -489,6 +502,14 @@ impl Service for Remote {
         operation: keys::Operation,
     ) -> Result<Vec<keys::Record>, &'static str> {
         self.key_request(&actor.session, operation)
+    }
+
+    fn comments(
+        &mut self,
+        actor: &Registration,
+        operation: substate_protocol::comments::Operation,
+    ) -> Result<Vec<substate_protocol::comments::Comment>, &'static str> {
+        Self::comments(self, &actor.session, operation)
     }
 
     fn repository(

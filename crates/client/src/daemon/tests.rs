@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Instant;
+use substate_protocol::comments::{self as notes, Anchor, Comment, Mine};
 use substate_protocol::github::{Kind, Notice, Operation, Record, Status};
 use substate_protocol::{
     Advice, Registration, Signal, Told, WorkingSet, diagnostics::Diagnostic, keys,
@@ -24,6 +25,7 @@ struct TestService {
     operations: Arc<Mutex<Vec<(SessionId, Operation)>>>,
     key_calls: Arc<Mutex<Vec<(SessionId, keys::Operation)>>>,
     record: Arc<Mutex<Option<keys::Record>>>,
+    comments: Arc<Mutex<Vec<Comment>>>,
     no_app: Arc<AtomicBool>,
     offline: Arc<AtomicBool>,
     reject_wait: bool,
@@ -153,6 +155,7 @@ impl TestService {
                 operations: Arc::default(),
                 key_calls: Arc::default(),
                 record: Arc::default(),
+                comments: Arc::default(),
                 no_app: Arc::default(),
                 offline: Arc::default(),
                 reject_wait: false,
@@ -257,6 +260,32 @@ impl Service for TestService {
             Operation::State { key: None } => {}
         }
         Ok(vec![record])
+    }
+
+    // One session's view: what it heard is what it was told and confirmed.
+    fn comments(
+        &mut self,
+        _: &Registration,
+        op: notes::Operation,
+    ) -> Result<Vec<Comment>, &'static str> {
+        op.validate()?;
+        let notes::Operation::Near { paths, heard } = op else {
+            return Err("unexpected comment operation");
+        };
+        let mut comments = self.comments.lock().unwrap();
+        for h in heard {
+            let comment = comments.iter_mut().find(|c| c.id == h.id).unwrap();
+            let mine = comment.mine.get_or_insert(Mine {
+                lines: false,
+                asked: false,
+                verdict: None,
+                settled: false,
+            });
+            mine.lines |= h.lines;
+            mine.asked |= h.asked;
+        }
+        let near = |c: &&Comment| paths.iter().any(|path| c.covers(path));
+        Ok(comments.iter().filter(near).cloned().collect())
     }
 
     fn report(&mut self, actor: &Registration, work: WorkingSet) -> Result<u64, &'static str> {
@@ -730,6 +759,11 @@ fn a_stop_waits_for_the_calls_out() {
     });
 }
 
+fn nothing_near() -> (notes::Operation, Result<Vec<Comment>, &'static str>) {
+    let (paths, heard) = (vec![], vec![]);
+    (notes::Operation::Near { paths, heard }, Ok(vec![]))
+}
+
 #[test]
 fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -741,6 +775,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         live: Live::default(),
         service: service.clone(),
         names: Names::new(calls.waker()),
+        comments: Comments::default(),
         deploys: Deploys::default(),
         calls,
         state: State::load(&dir.path().join("live.json"), None, Duration::ZERO).unwrap(),
@@ -759,6 +794,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         action: Action::Start,
         offered: None,
         names: BTreeSet::new(),
+        comments: vec![],
         first: true,
         invalidated: true,
         subscribed: false,
@@ -775,7 +811,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
     );
     let (started, go) = service.hold("wait");
     let wait = |service: &mut dyn Service, actor: &Registration| service.wait(actor, 0);
-    let answer = |batch| Answer::Peer(1, ForPeer::Batch(batch));
+    let answer = |batch| Answer::Peer(1, ForPeer::Batch((batch, nothing_near())));
     let call = daemon
         .calls
         .start(&mut daemon.service, &actor, wait, answer);
@@ -1987,4 +2023,134 @@ fn embedded_readers_do_not_schedule_another_delivery_pass() {
     local.keys(&actor, keys::Operation::End).unwrap();
     assert!(local.take_changes());
     assert!(!local.take_changes());
+}
+
+/// A comment another session wrote on `path`, on these lines at `commit`.
+fn comment(id: u64, path: &str, lines: Option<(u32, u32)>, commit: &str, text: &str) -> Comment {
+    Comment {
+        id,
+        version: 1,
+        path: path.into(),
+        anchor: lines.map(|(start, end)| Anchor {
+            lines: substate_protocol::Lines {
+                start: start.try_into().unwrap(),
+                end: end.try_into().unwrap(),
+            },
+            commit: commit.into(),
+        }),
+        text: text.into(),
+        by: Some("author".into()),
+        own: false,
+        at: 0,
+        until: notes::Until::Deleted,
+        heard: 0,
+        helped: 0,
+        unneeded: 0,
+        disputed: None,
+        mine: None,
+    }
+}
+
+// The file's and the directory's ride along or are read before a push; the
+// one on lines wakes once the session changes those lines, and only then.
+#[test]
+fn a_comment_wakes_the_session_that_changes_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let repo = Repo::new();
+    let (service, reports) = TestService::new();
+    *service.comments.lock().unwrap() = vec![
+        comment(1, "src/", None, &repo.base, "No default exports."),
+        comment(2, FILE, None, &repo.base, "Generated by gen.ts."),
+        comment(3, FILE, Some((6, 6)), &repo.base, "Six must stay last."),
+        comment(4, "docs/", None, &repo.base, "Plain words."),
+    ];
+    let server = Server::start(home.path(), &home, service.clone());
+    let edit = |from: &str, to: &str| {
+        fs::write(repo.main.join(FILE), ORIGINAL.replace(from, to)).unwrap();
+    };
+    edit("one", "edited");
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| server.session(Action::Wait, "a", &repo.main));
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        while !server.send(Request::Status).unwrap().contains("waits=1") {
+            assert!(Instant::now() < deadline, "wait did not register");
+            thread::yield_now();
+        }
+        // Elsewhere in the file it only listens on.
+        edit("two", "edited");
+        reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        assert!(!waiter.is_finished());
+        edit("six", "edited");
+        let woken = waiter.join().unwrap().unwrap();
+        let lines: Vec<&str> = woken.lines().collect();
+        assert_eq!(lines.len(), 3, "{woken}");
+        assert!(
+            lines[0].contains("c3 on src/file with spaces line 6, which you are changing: Six")
+        );
+        assert!(lines[1].contains("c2 on src/file with spaces: Generated"));
+        assert!(lines[2].contains("c1 on src/: No default"));
+    });
+}
+
+#[test]
+fn what_became_of_a_heard_comment_is_asked_once_before_a_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let repo = Repo::new();
+    let (service, reports) = TestService::new();
+    *service.comments.lock().unwrap() = vec![
+        comment(1, "src/", None, &repo.base, "No default exports."),
+        comment(3, FILE, Some((6, 6)), &repo.base, "Six must stay last."),
+    ];
+    let server = Server::start(home.path(), &home, service.clone());
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("six", "edited")).unwrap();
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    let read = || server.session(Action::Read, "a", &repo.main).unwrap();
+    assert!(read().contains("Six must stay last."));
+    let asked = read();
+    assert!(!asked.contains("Six must"), "{asked}");
+    assert!(asked.contains("You heard c1 and c3."), "{asked}");
+    assert!(asked.contains("changed the lines c3 is about"), "{asked}");
+    assert_eq!(read(), "");
+    drop(server);
+    let server = Server::start(home.path(), &home, service);
+    let again = server.session(Action::Read, "a", &repo.main).unwrap();
+    assert_eq!(again, "", "a restart repeats nothing");
+}
+
+#[test]
+fn a_disputed_comment_is_shown_and_wakes_no_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let repo = Repo::new();
+    let (service, reports) = TestService::new();
+    let mut disputed = comment(1, FILE, Some((2, 2)), &repo.base, "It never retries.");
+    disputed.disputed = Some("It retries twice.".into());
+    let mut mine = comment(2, FILE, Some((2, 2)), &repo.base, "Mine.");
+    mine.own = true;
+    *service.comments.lock().unwrap() = vec![disputed, mine];
+    let server = Server::start(home.path(), &home, service.clone());
+    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "edited")).unwrap();
+    server.session(Action::Start, "a", &repo.main).unwrap();
+    let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| server.session(Action::Wait, "a", &repo.main));
+        while !server.send(Request::Status).unwrap().contains("waits=1") {
+            thread::yield_now();
+        }
+        // It rides along with a wake that comes for another reason.
+        service.publish(&actor, 5);
+        service.invalidate();
+        let woken = waiter.join().unwrap().unwrap();
+        assert!(woken.starts_with("test/stream changed"), "{woken}");
+        assert!(woken.contains("It never retries. Disputed, another session says: It retries"));
+        assert!(
+            !woken.contains("Mine."),
+            "an author hears nothing of its own"
+        );
+    });
 }

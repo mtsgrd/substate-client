@@ -5,7 +5,8 @@
 use std::path::Path;
 
 /// What to tell session `name` if the default branch has commits its
-/// checkout lacks, naming the files both sides changed.
+/// checkout lacks, naming the files both sides changed. Nothing once all its
+/// work has landed: there is none left to rebase.
 pub(crate) fn moved(name: &str) -> Option<String> {
     let (root, _) = crate::git_setup::discover(&std::env::current_dir().ok()?).ok()?;
     let branch = substate_observation::default_branch(&root)?;
@@ -30,9 +31,17 @@ fn warning(root: &Path, branch: &str, head: &str) -> Option<String> {
     let base = git(root, &["merge-base", "HEAD", head]).1;
     let theirs = git(root, &["diff", "--name-only", &base, head]).1;
     let theirs = lines(&theirs);
+    // Work that has landed is no longer the session's to rebase, though its
+    // commits here have other IDs than the ones that landed.
+    let own = git(root, &["rev-parse", "HEAD"]).1;
+    let landed = substate_observation::landed(root, &base, &own, head);
     // The working tree too: edits not yet committed are the ones at risk.
-    let ours = git(root, &["diff", "--name-only", &base]).1;
-    let ours = lines(&ours);
+    let since = landed.as_deref().unwrap_or(&base);
+    let ours = git(root, &["diff", "--name-only", since]);
+    if landed.is_some() && ours.0 && ours.1.is_empty() {
+        return None;
+    }
+    let ours = lines(&ours.1);
     let both: Vec<&str> = theirs
         .iter()
         .copied()
@@ -123,5 +132,41 @@ mod tests {
                 .unwrap()
                 .contains("hasn't fetched")
         );
+    }
+
+    /// A checkout of `topic`, whose one commit to a.rs landed on main under
+    /// another ID between two others, with main's head before and after.
+    fn landed() -> (tempfile::TempDir, String, String) {
+        let dir = repo();
+        let root = dir.path();
+        let run = |args: &[&str]| assert!(git(root, args).0, "{args:?}");
+        commit(root, "a.rs", "1");
+        run(&["switch", "-qc", "topic"]);
+        let own = commit(root, "a.rs", "2");
+        run(&["switch", "-q", "main"]);
+        let before = commit(root, "b.rs", "1");
+        run(&["cherry-pick", &own]);
+        let after = commit(root, "c.rs", "1");
+        run(&["switch", "-q", "topic"]);
+        (dir, before, after)
+    }
+
+    #[test]
+    fn a_session_whose_work_all_landed_has_nothing_to_rebase() {
+        let (dir, before, after) = landed();
+        assert!(warning(dir.path(), "main", &before).is_some());
+        assert_eq!(warning(dir.path(), "main", &after), None);
+    }
+
+    #[test]
+    fn only_work_begun_since_a_landing_is_named() {
+        let (dir, _, head) = landed();
+        let root = dir.path();
+        let said = || warning(root, "main", &head).unwrap();
+        std::fs::write(root.join("a.rs"), "3").unwrap();
+        assert!(said().ends_with("you changed: a.rs."));
+        assert!(git(root, &["checkout", "--", "a.rs"]).0);
+        commit(root, "c.rs", "mine");
+        assert!(said().ends_with("you changed: c.rs."));
     }
 }

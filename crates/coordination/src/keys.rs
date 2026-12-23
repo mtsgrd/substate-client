@@ -1,5 +1,6 @@
 //! Shared keys for one authorised stream. The service supplies the time,
 //! active sessions and next position under its stream lock.
+pub mod rows;
 pub mod sessions;
 mod upgrade;
 
@@ -21,7 +22,7 @@ const TOLD: usize = 20;
 const LANDED: usize = 20;
 
 /// Where CI reports each branch's landing.
-const LANDINGS: &str = "land/";
+pub const LANDINGS: &str = "land/";
 
 /// The watch of every key, which hears every deploy.
 const EVERYTHING: &str = "**";
@@ -128,10 +129,11 @@ struct Entry {
     version: u64,
     position: u64,
     source: Source,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     changed: BTreeSet<SessionId>,
     // A session that starts watching is told what the key already holds,
     // once, at the position where it began.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     introduced: BTreeMap<SessionId, u64>,
     // Sessions this change rides along with, at their next wake.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

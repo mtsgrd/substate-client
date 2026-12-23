@@ -2,6 +2,7 @@
 //! never from the working-set body. IDs are opaque and distinct on purpose.
 pub mod analytics;
 pub mod checks;
+pub mod comments;
 pub mod dashboard;
 pub mod delivery;
 pub mod diagnostics;
@@ -406,6 +407,13 @@ pub trait Service {
         _operation: keys::Operation,
     ) -> Result<Vec<keys::Record>, &'static str> {
         Err("key service unavailable")
+    }
+    fn comments(
+        &mut self,
+        _actor: &Registration,
+        _operation: comments::Operation,
+    ) -> Result<Vec<comments::Comment>, &'static str> {
+        Err("comments unavailable")
     }
     fn repository(
         &mut self,

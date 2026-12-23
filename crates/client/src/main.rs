@@ -3,6 +3,7 @@ mod args;
 mod base;
 mod cli;
 mod codex;
+mod comments;
 mod daemon;
 mod discovery;
 mod git_setup;
@@ -331,6 +332,8 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["watch", "--role", name, "--release", "--session", session] => {
             return roles::release(name, session);
         }
+        ["comment", words @ .., "--session", name] => return comments::comment(words, name),
+        ["comments", words @ .., "--session", name] => return comments::list(words, name),
         ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
         ["skills", words @ ..] => return skills::run(words),

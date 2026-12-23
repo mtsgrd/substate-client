@@ -1,4 +1,5 @@
 //! Terminal output shared by direct CLI reads and tool delivery.
+pub mod comments;
 pub mod hints;
 use hints::{Lookup, guidance};
 

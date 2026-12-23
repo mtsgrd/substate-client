@@ -68,7 +68,7 @@ pub(super) fn rebased(
         .filter(|&(path, commit)| bases.get(path).is_some_and(|old| old != commit))
         .filter_map(|(path, commit)| {
             let ranges = files.get(path)?.as_ref()?;
-            let changes = changes(root, base, tip, path)?;
+            let changes = changes(root, base, Some(tip), path)?;
             Some((
                 path.clone(),
                 Rebased {
@@ -81,14 +81,17 @@ pub(super) fn rebased(
 }
 
 /// A change to a file: old start and count, new start and count.
-type Hunk = (u32, u32, u32, u32);
+pub(super) type Hunk = (u32, u32, u32, u32);
 
-/// What the branch changed in one path. None is a failed diff.
-fn changes(root: &Path, base: &str, tip: &str, path: &str) -> Option<Vec<Hunk>> {
+/// What changed in one path from `base` to `tip`, or to the worktree when
+/// None. None back is a failed diff.
+pub(super) fn changes(root: &Path, base: &str, tip: Option<&str>, path: &str) -> Option<Vec<Hunk>> {
     let result = git(root)
         .args(["--literal-pathspecs", "diff"])
         .args(HUNKS)
-        .args([base, tip, "--", path])
+        .arg(base)
+        .args(tip)
+        .args(["--", path])
         .output()
         .ok()?;
     if !result.status.success() {
@@ -111,7 +114,7 @@ fn hunk(header: &str) -> Option<Hunk> {
 
 /// Base lines onto the branch's head: shifted by what the branch added
 /// above them, and widened over any change the branch made inside them.
-fn map(lines: Lines, hunks: &[Hunk]) -> Lines {
+pub(super) fn map(lines: Lines, hunks: &[Hunk]) -> Lines {
     let point = |line: u32, end: bool| -> u32 {
         let mut shift = 0i64;
         for &(a, b, c, d) in hunks {
@@ -135,7 +138,7 @@ fn map(lines: Lines, hunks: &[Hunk]) -> Lines {
 }
 
 /// The outer None is a failed walk.
-fn last_change(root: &Path, base: &str, path: &str) -> Option<Option<String>> {
+pub(super) fn last_change(root: &Path, base: &str, path: &str) -> Option<Option<String>> {
     let result = git(root)
         .args(["--literal-pathspecs", "rev-list", "-1", base, "--", path])
         .output()

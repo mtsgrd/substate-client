@@ -186,7 +186,7 @@ fn an_edit_already_in_the_parent_does_not_prove_the_whole_patch_landed() {
 }
 
 #[test]
-fn a_branch_counts_as_pushed_only_while_its_upstream_holds_it_as_it_stands() {
+fn a_branch_counts_as_pushed_only_while_the_remote_holds_it_as_it_stands() {
     let repo = Repo::new();
     let mut observer = repo.observe();
     // With no remote there is nothing to push to: edits count as they come.
@@ -198,13 +198,20 @@ fn a_branch_counts_as_pushed_only_while_its_upstream_holds_it_as_it_stands() {
     repo.git(&["commit", "-qam", "work"]);
     assert!(!observer.rescan().unwrap().pushed);
     let head = repo.git(&["rev-parse", "HEAD"]);
+    // Another branch at this commit says nothing of this one.
+    repo.git(&["update-ref", "refs/remotes/origin/other", &head]);
+    assert!(!observer.rescan().unwrap().pushed);
+    // Pushed with or without `-u`, and under another name with it.
+    repo.git(&["branch", "--set-upstream-to", "origin/other"]);
+    assert!(observer.rescan().unwrap().pushed);
+    repo.git(&["branch", "--unset-upstream"]);
+    assert!(!observer.rescan().unwrap().pushed);
     repo.git(&["update-ref", "refs/remotes/origin/topic", &head]);
-    repo.git(&["branch", "--set-upstream-to", "origin/topic"]);
     let pushed = observer.rescan().unwrap();
     assert!(pushed.pushed);
     assert_eq!(pushed.branch.as_deref(), Some("topic"));
 
-    // An edit after the push, or a commit the upstream lacks, unpushes it.
+    // An edit after the push, or a commit the remote lacks, unpushes it.
     repo.write(FILE, "edited again\n");
     assert!(!observer.rescan().unwrap().pushed);
     repo.git(&["commit", "-qam", "more"]);

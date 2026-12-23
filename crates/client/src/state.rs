@@ -26,6 +26,9 @@ pub struct Session {
     // for the next watch to end theirs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub heard: BTreeSet<String>,
+    // The comments printed since the service last heard which.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<substate_protocol::comments::Heard>,
     // A socket is evidence only for the process that owns it.
     #[serde(skip)]
     pub waiting: bool,

@@ -1,4 +1,5 @@
 mod calls;
+mod comments;
 mod deploys;
 mod embedded;
 mod events;
@@ -11,7 +12,8 @@ use crate::{
     state::{Session, State},
     trace::Trace,
 };
-use calls::{Answer, Asker, Calls, ForPeer};
+use calls::{Answer, Asker, Calls, ForPeer, Woken};
+use comments::Comments;
 use deploys::Deploys;
 use events::Events;
 use names::Names;
@@ -29,6 +31,7 @@ use substate_client::{
 use substate_observation::Clash;
 use substate_protocol::{
     Batch, Clock, Registration, Service, SessionId,
+    comments::Heard,
     diagnostics::{Event, Mode},
     keys::{Operation, Record},
 };
@@ -59,6 +62,8 @@ struct Subscription {
     offered: Option<Batch>,
     // Removed names the offered wake tells of.
     names: BTreeSet<Clash>,
+    // And the comments it shows.
+    comments: Vec<Heard>,
     first: bool,
     invalidated: bool,
     subscribed: bool,
@@ -179,7 +184,9 @@ impl Subscription {
                 .filter(named)
                 .map(|n| n.key.clone())
                 .collect();
-            let other = keys.len() < batch.keys.len() || !self.names.is_empty();
+            let other = keys.len() < batch.keys.len()
+                || !self.names.is_empty()
+                || !self.comments.is_empty();
             Reply::Changed { keys, other, text }
         } else {
             Reply::Wake(text)
@@ -220,6 +227,7 @@ struct Daemon<'a, S> {
     service: S,
     calls: Calls,
     names: Names,
+    comments: Comments,
     deploys: Deploys,
     state: State,
     path: Option<PathBuf>,
@@ -333,6 +341,7 @@ impl<S: Connection> Daemon<'_, S> {
         deploys::printed(batch, &mut session.live);
         session.heard.extend(heard(batch));
         self.names.printed(&sub.id, sub.names.clone());
+        comments::printed(session, sub.comments.clone());
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
@@ -423,6 +432,7 @@ impl<S: Connection> Daemon<'_, S> {
                 action,
                 offered: None,
                 names: BTreeSet::new(),
+                comments: vec![],
                 first: true,
                 invalidated: true,
                 subscribed: false,
@@ -819,14 +829,18 @@ impl<S: Connection> Daemon<'_, S> {
             return Ok(true);
         }
         let (after, number) = (session.cursor, peer.id);
-        let batch = self.calls.start(
+        let near = Comments::ask(&self.live, session);
+        let woken = self.calls.start(
             &mut self.service,
             actor,
-            move |service, actor| service.wait(actor, after),
-            move |batch| Answer::Peer(number, ForPeer::Batch(batch)),
+            move |service, actor| {
+                let answer = service.comments(actor, near.clone());
+                (service.wait(actor, after), (near, answer))
+            },
+            move |woken| Answer::Peer(number, ForPeer::Batch(woken)),
         );
-        match batch {
-            Some(batch) => self.woken(peer, batch, clock),
+        match woken {
+            Some(woken) => self.woken(peer, woken, clock),
             None => Ok(true),
         }
     }
@@ -834,7 +848,7 @@ impl<S: Connection> Daemon<'_, S> {
     fn woken(
         &mut self,
         peer: &mut Peer,
-        result: Result<Option<Batch>, &'static str>,
+        (result, (asked, answer)): Woken,
         clock: &mut impl FnMut() -> Duration,
     ) -> io::Result<bool> {
         let sub = peer.subscription.as_mut().expect("registered subscriber");
@@ -848,6 +862,7 @@ impl<S: Connection> Daemon<'_, S> {
         if let Some(b) = &mut session.binding {
             b.connection(result.is_ok(), now, &mut self.trace, id);
         }
+        self.comments.answered(id, session, asked, answer);
         let batch = match result {
             Ok(batch) => batch,
             Err(_) if sub.action.waits() => {
@@ -880,18 +895,12 @@ impl<S: Connection> Daemon<'_, S> {
         sub.names = root
             .filter(|_| sub.action != Action::Codex)
             .map_or_else(BTreeSet::new, |root| self.names.news(id, &root));
+        let news = self.comments.told(sub, &self.live, session);
+        let alone = !sub.names.is_empty() || news.wakes || (read && !news.text.is_empty());
         // On its own the news confirms nothing the service told.
         let said = said.or_else(|| {
-            let position = session.cursor;
-            (!sub.names.is_empty()).then(|| {
-                (
-                    String::new(),
-                    Batch {
-                        keys: vec![],
-                        position,
-                    },
-                )
-            })
+            let (keys, position) = (vec![], session.cursor);
+            alone.then(|| (String::new(), Batch { position, keys }))
         });
         let Some((mut text, batch)) = said else {
             if read {
@@ -904,6 +913,8 @@ impl<S: Connection> Daemon<'_, S> {
         };
         let session = &self.state.sessions[id];
         text.push_str(&names::said(&sub.names, &self.live, &self.state));
+        text.push_str(&news.text);
+        sub.comments = news.heard;
         if sub.labelled {
             // One listener for several sessions says which work each wake is for.
             let branch = session
@@ -1031,6 +1042,7 @@ fn restore<'a, S: Service>(
         scenario,
         service,
         names: Names::new(calls.waker()),
+        comments: Comments::default(),
         deploys: Deploys::default(),
         calls,
         state,
@@ -1195,6 +1207,7 @@ fn tick(
     if daemon.names.tick(&daemon.live, &daemon.state) {
         events::invalidate(peers);
     }
+    daemon.comments.moved(&daemon.live, &daemon.state, peers);
     // Graph viewers must rediscover after HEAD moves even when no
     // publisher changes a status. Reuse this registration's Git observer.
     for peer in peers.iter() {
@@ -1239,7 +1252,7 @@ fn answered(
         };
         let peer = &mut peers[index];
         let keep = match answer {
-            ForPeer::Batch(batch) => daemon.woken(peer, batch, clock)?,
+            ForPeer::Batch(woken) => daemon.woken(peer, woken, clock)?,
             ForPeer::Records(records) => daemon.executed(peer, records, clock)?,
         };
         if !keep {

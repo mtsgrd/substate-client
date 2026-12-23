@@ -131,6 +131,13 @@ pub fn default_branch(dir: &Path) -> Option<String> {
     Comparison::Automatic.resolve(dir).ok()?.branch
 }
 
+/// Where the checked-out branch left the default branch.
+pub(crate) fn default_base(dir: &Path) -> Option<String> {
+    let tip = Comparison::Automatic.resolve(dir).ok()?.base;
+    let base = optional_output(dir, &["merge-base", "HEAD", "--", &tip]).ok()??;
+    Some(utf8(&base).ok()?.trim_end().to_owned())
+}
+
 fn selected_remote(dir: &Path) -> io::Result<Option<String>> {
     let names = output(dir, &["remote"])?;
     let mut names = utf8(&names)?.lines();
@@ -153,18 +160,23 @@ impl Selection {
         Ok((utf8(&base)?.trim_end().to_owned(), tip))
     }
 
-    /// Whether the checked-out branch is on its upstream as it stands:
-    /// pushed, with nothing committed since. None without a remote.
+    /// Whether the checked-out branch is on the remote as it stands: pushed,
+    /// with nothing committed since. None without a remote. A push without
+    /// `-u` sets no upstream, so the remote's branch of the same name counts
+    /// too.
     pub(super) fn pushed(&self, dir: &Path, state: &CheckoutState) -> io::Result<Option<bool>> {
         let Some(remote) = &self.remote else {
             return Ok(None);
         };
         let reference = utf8(&state.reference)?;
-        if !reference.starts_with("refs/heads/") {
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
             return Ok(Some(false));
-        }
-        let upstream = tracking_head(dir, remote, reference)?;
-        Ok(Some(upstream.as_deref() == Some(state.head.as_str())))
+        };
+        let here = |head: Option<String>| head.as_deref() == Some(state.head.as_str());
+        Ok(Some(
+            here(tracking_head(dir, remote, reference)?)
+                || here(commit_at(dir, &format!("refs/remotes/{remote}/{branch}"))?),
+        ))
     }
 
     pub(super) fn context(

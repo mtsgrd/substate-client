@@ -354,9 +354,14 @@ impl Live {
         (worktrees.collect(), changed)
     }
 
+    /// What the worktree at `root` last reported.
+    pub fn work(&self, root: &Path) -> Option<&WorkingSet> {
+        self.trees.get(root)?.last.as_ref()
+    }
+
     /// The branch the worktree at `root` last reported.
     pub fn branch(&self, root: &std::path::Path) -> Option<&str> {
-        self.trees.get(root)?.last.as_ref()?.branch.as_deref()
+        self.work(root)?.branch.as_deref()
     }
 }
 

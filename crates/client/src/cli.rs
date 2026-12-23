@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 const PROGRAM: &str = "substate";
 
 /// The commands under their headings, in the order `substate --help` lists them.
-const GROUPS: [(&str, &[&str]); 4] = [
+const GROUPS: [(&str, &[&str]); 5] = [
     ("Set up", &["track", "ignore", "login", "start", "end"]),
     (
         "Shared state",
@@ -19,6 +19,7 @@ const GROUPS: [(&str, &[&str]); 4] = [
             "set", "read", "keys", "watch", "unwatch", "tell", "rule", "mcp",
         ],
     ),
+    ("Comments on code", &["comment", "comments"]),
     ("Take turns", &["run"]),
     ("This machine", &["update", "skills", "daemon"]),
 ];
@@ -83,6 +84,30 @@ struct Named {
     /// The session to act as.
     #[arg(long, value_name = "NAME")]
     session: String,
+}
+
+/// What to say of a comment there is: one thing at a time.
+#[derive(Args)]
+#[group(multiple = false, conflicts_with = "text")]
+struct Judged {
+    /// You did something differently because of it.
+    #[arg(long, value_name = "WHY")]
+    helped: Option<String>,
+    /// It is true and was no use to you.
+    #[arg(long)]
+    unneeded: bool,
+    /// It isn't true, or no longer.
+    #[arg(long, value_name = "TRUTH")]
+    wrong: Option<String>,
+    /// It still holds after your change to its lines.
+    #[arg(long)]
+    keep: bool,
+    /// Say this instead.
+    #[arg(long, value_name = "TEXT")]
+    rewrite: Option<String>,
+    /// Delete it.
+    #[arg(long)]
+    delete: bool,
 }
 
 #[derive(Subcommand)]
@@ -270,6 +295,49 @@ enum Command {
         /// What to say.
         #[arg(value_name = "TEXT", required = true, num_args = 1..)]
         text: Vec<String>,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Leave a comment on code for whoever works there next
+    #[command(
+        long_about = "Leave one line, of up to 400 characters, on a file, some of its lines or a\n\
+            directory: what you learned there that the code doesn't say. Sessions that\n\
+            work there later hear it once. One that changes those lines is woken by it.\n\
+            \n\
+            \x20 substate comment src/auth.ts:30-60 \"TEXT\"   on lines, or a file or src/\n\
+            \x20 substate comment c41 --helped \"why\"        say what it was worth to you\n\
+            \x20 substate comment c41 --rewrite \"TEXT\"     when what it says has changed\n\
+            \n\
+            What you say of a comment on code your branch changes takes effect when the\n\
+            branch lands. A comment is information, never permission."
+    )]
+    Comment {
+        /// PATH, PATH:START-END or DIR/ to write on, or a comment, such as c41.
+        #[arg(value_name = "TARGET")]
+        target: String,
+        /// What to say.
+        #[arg(value_name = "TEXT", num_args = 0..)]
+        text: Vec<String>,
+        /// Until your branch lands, or for days: landed or 7d. Otherwise it stays.
+        #[arg(long, value_name = "WHEN", requires = "text")]
+        until: Option<String>,
+        #[command(flatten)]
+        said: Judged,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// List the comments on a path, or every one
+    #[command(
+        long_about = "List the comments on PATH, on what is inside it and on the directories above\n\
+            it, or every comment. Those listed count as heard. --review lists the ones\n\
+            worth a look: disputed, about code that changed, or never said to help."
+    )]
+    Comments {
+        #[arg(value_name = "PATH")]
+        path: Option<String>,
+        /// List only those worth rewriting or deleting.
+        #[arg(long, conflicts_with = "path")]
+        review: bool,
         #[command(flatten)]
         session: Named,
     },
@@ -518,6 +586,8 @@ impl Cli {
             | Command::Unwatch { .. }
             | Command::Rule { .. }
             | Command::Tell { .. }
+            | Command::Comment { .. }
+            | Command::Comments { .. }
             | Command::Mcp { .. }) => state(command, &mut word),
             Command::Run {
                 queue,
@@ -552,6 +622,53 @@ impl Cli {
             command => more(command, &mut word),
         }
         Parsed::Words(words, run)
+    }
+}
+
+/// The words of the commands for comments on code.
+fn comments(command: Command, mut word: &mut dyn FnMut(&str)) {
+    match command {
+        Command::Comment {
+            target,
+            text,
+            until,
+            said,
+            session,
+        } => {
+            word("comment");
+            word(&target);
+            let text = (!text.is_empty()).then(|| text.join(" "));
+            flag(&mut word, "--write", text.as_deref());
+            flag(&mut word, "--until", until.as_deref());
+            flag(&mut word, "--helped", said.helped.as_deref());
+            flag(&mut word, "--wrong", said.wrong.as_deref());
+            flag(&mut word, "--rewrite", said.rewrite.as_deref());
+            for (set, name) in [
+                (said.unneeded, "--unneeded"),
+                (said.keep, "--keep"),
+                (said.delete, "--delete"),
+            ] {
+                if set {
+                    word(name);
+                }
+            }
+            flag(&mut word, "--session", Some(&session.session));
+        }
+        Command::Comments {
+            path,
+            review,
+            session,
+        } => {
+            word("comments");
+            if let Some(path) = &path {
+                word(path);
+            }
+            if review {
+                word("--review");
+            }
+            flag(&mut word, "--session", Some(&session.session));
+        }
+        _ => unreachable!("not a comment command"),
     }
 }
 
@@ -628,6 +745,9 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
         Command::Mcp { session } => {
             word("mcp");
             flag(&mut word, "--session", session.session.as_deref());
+        }
+        command @ (Command::Comment { .. } | Command::Comments { .. }) => {
+            comments(command, &mut word);
         }
         Command::Tell { to, text, session } => {
             for part in ["tell", &to, &text.join(" "), "--session", &session.session] {
@@ -908,6 +1028,44 @@ mod tests {
             Cli::try_parse_from([PROGRAM, "read", "k"]).is_err(),
             "read needs a session"
         );
+    }
+
+    #[test]
+    fn a_comment_is_written_or_judged_never_both() {
+        assert_eq!(
+            words(&[
+                "comment",
+                "src/a.ts:3-9",
+                "Order",
+                "matters.",
+                "--until",
+                "7d",
+                "--session",
+                "s"
+            ]),
+            [
+                "comment",
+                "src/a.ts:3-9",
+                "--write",
+                "Order matters.",
+                "--until",
+                "7d",
+                "--session",
+                "s"
+            ]
+        );
+        assert_eq!(
+            words(&["comment", "c41", "--helped", "It did.", "--session", "s"]),
+            ["comment", "c41", "--helped", "It did.", "--session", "s"]
+        );
+        for line in [
+            &["comment", "c41", "Text", "--keep", "--session", "s"][..],
+            &["comment", "c41", "--keep", "--delete", "--session", "s"],
+            &["comments", "src/", "--review", "--session", "s"],
+        ] {
+            let line = std::iter::once(PROGRAM).chain(line.iter().copied());
+            assert!(Cli::try_parse_from(line).is_err());
+        }
     }
 
     #[test]
