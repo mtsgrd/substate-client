@@ -382,6 +382,7 @@ impl<'a> Server<'a> {
             fixture: false,
             json: false,
             labelled: false,
+            joins: false,
         })
     }
 }
@@ -548,6 +549,7 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
                 action,
                 json: false,
                 labelled: false,
+                joins: false,
             })
             .unwrap()
     };
@@ -585,6 +587,7 @@ fn losing_the_print_confirmation_does_not_repeat_a_listener() {
         guard: None,
         json: false,
         labelled: false,
+        joins: false,
     };
     // Drop the reply socket just after Printed, with the original
     // registration still available for an accidental second subscription.
@@ -622,6 +625,7 @@ fn a_confirmation_arriving_after_a_slow_tick_is_not_dropped() {
         dir: repo.main.clone(),
         json: false,
         labelled: false,
+        joins: false,
     };
     send(&stream, &wait).unwrap();
     assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
@@ -671,6 +675,7 @@ fn a_wake_sent_after_a_stall_still_has_its_time_to_confirm() {
         dir: repo.main.clone(),
         json: false,
         labelled: false,
+        joins: false,
     };
     send(&stream, &wait).unwrap();
     // Saving before a wake leaves can stall past a listener's whole time
@@ -781,6 +786,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         state: State::load(&dir.path().join("live.json"), None, Duration::ZERO).unwrap(),
         path: None,
         trace: Trace::new(Mode::SubstateOnly, Duration::ZERO),
+        added: false,
     };
     let id = SessionId("a".into());
     let (live, state) = (&mut daemon.live, &mut daemon.state);
@@ -802,6 +808,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         announced: None,
         json: false,
         labelled: false,
+        adds: false,
     });
     let peers = std::slice::from_ref(&peer);
     let late = REQUEST_TIMEOUT * 2;
@@ -840,6 +847,7 @@ fn a_disconnected_terminal_cannot_follow_a_reused_name() {
         guard: None,
         json: false,
         labelled: false,
+        joins: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
@@ -1004,6 +1012,7 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         dir: repo.main.clone(),
         json: false,
         labelled: false,
+        joins: false,
     };
     let stream = home.client(false).unwrap().unwrap();
     assert_eq!(
@@ -1114,22 +1123,7 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
         wait_for_call(&service, |op| {
             matches!(op, keys::Operation::Subscribe { .. })
         });
-        *service.pending.lock().unwrap() = Some((
-            actor.clone(),
-            Batch {
-                keys: vec![keys::Notice {
-                    position: 8,
-                    kind: keys::Kind::Changed,
-                    key: key.into(),
-                    status: "ready".into(),
-                    commit: None,
-                    told: vec![],
-                    messages: vec![],
-                    deploy: None,
-                }],
-                position: 10,
-            },
-        ));
+        *service.pending.lock().unwrap() = Some((actor.clone(), changed(key)));
         service.invalidate();
         let output = waiter.join().unwrap().unwrap();
         assert!(output.contains(key) && output.contains("ready"));
@@ -1144,6 +1138,92 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
     );
     assert!(calls.contains(&(actor, watch(&[key, "test/build"]))));
     verify_key_diagnostics(&server, key);
+}
+
+/// The notice of a key's change, as the service hands it to a listener.
+fn changed(key: &str) -> Batch {
+    Batch {
+        keys: vec![keys::Notice {
+            position: 8,
+            kind: keys::Kind::Changed,
+            key: key.into(),
+            status: "ready".into(),
+            commit: None,
+            told: vec![],
+            messages: vec![],
+            deploy: None,
+        }],
+        position: 10,
+    }
+}
+
+/// What `substate watch` sends: with `joins`, its keys go to a listener
+/// that already runs.
+fn watching(words: &[&str], joins: bool, dir: &Path) -> Request {
+    Request::Session {
+        guard: None,
+        action: Action::parse(words).unwrap(),
+        id: SessionId("watcher".into()),
+        dir: dir.to_owned(),
+        fixture: false,
+        json: false,
+        labelled: false,
+        joins,
+    }
+}
+
+fn wait_for_listeners(server: &Server, count: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let expected = format!("waits={count} ");
+    while !server.send(Request::Status).unwrap().contains(&expected) {
+        assert!(Instant::now() < deadline, "expected {count} listeners");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_named_key_joins_the_running_listener_which_hears_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    let send = |words: &[&str]| server.send(watching(words, true, &repo.main));
+    send(&["start"]).unwrap();
+    let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    let key = "deploy/web";
+    thread::scope(|scope| {
+        let listener = scope.spawn(|| send(&["watch"]));
+        wait_for_listeners(&server, 1);
+        // No event from the service says that the key holds something.
+        *service.pending.lock().unwrap() = Some((actor.clone(), changed(key)));
+        let said = send(&["watch", key]).unwrap();
+        assert!(said.contains("already running for watcher"), "{said}");
+        let woken = listener.join().unwrap().unwrap();
+        assert!(woken.contains(key) && woken.contains("ready"), "{woken}");
+    });
+    wait_for_listeners(&server, 0);
+}
+
+#[test]
+fn a_named_key_takes_over_for_a_program_that_needs_the_wakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, _reports) = TestService::new();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, service);
+    let send = |words: &[&str], joins| server.send(watching(words, joins, &repo.main));
+    send(&["start"], false).unwrap();
+    thread::scope(|scope| {
+        // With no listener to join, a named watch is the listener.
+        let listener = scope.spawn(|| send(&["watch", "test/build"], true));
+        wait_for_listeners(&server, 1);
+        let newer = scope.spawn(|| send(&["watch", "test/lint"], false));
+        assert_eq!(listener.join().unwrap().unwrap(), "");
+        wait_for_listeners(&server, 1);
+        send(&["end"], false).unwrap();
+        let _ = newer.join().unwrap();
+    });
 }
 
 fn verify_custom_listing(
@@ -1732,6 +1812,7 @@ fn switch_with_listener(action: Action) {
             dir: repo.main.clone(),
             json: false,
             labelled: false,
+            joins: false,
         },
     )
     .unwrap();

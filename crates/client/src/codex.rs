@@ -42,6 +42,7 @@ fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result
         action,
         json: false,
         labelled: false,
+        joins: false,
     })
 }
 

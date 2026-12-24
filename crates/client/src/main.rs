@@ -33,6 +33,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use substate_client::{fixture::Scenario, report::Report};
 use substate_protocol::analytics::{Command, Completion};
 use substate_protocol::{SessionId, diagnostics::Event, keys};
@@ -94,6 +95,10 @@ enum Request {
         /// for several sessions.
         #[serde(default)]
         labelled: bool,
+        /// Add the named keys to the listener the session has, if it has
+        /// one, instead of taking over from it.
+        #[serde(default)]
+        joins: bool,
     },
     Reminder {
         id: SessionId,
@@ -121,6 +126,8 @@ enum Reply {
     Text(String),
     /// A newer listener now waits for this session: this wait ends.
     Replaced,
+    /// The listener the session has now watches the named keys too.
+    Added,
     Advice(Option<u64>),
     Wake(String),
     /// A wake for `watch --json`: the keys to print, and whether the text
@@ -200,6 +207,14 @@ fn communicate(
                     taken_over().push(name.clone());
                 }
                 return Ok(());
+            }
+            Reply::Added => {
+                ADDED.store(true, Ordering::Relaxed);
+                let name = name.as_deref().unwrap_or_default();
+                return writeln!(
+                    out,
+                    "Added to the listener already running for {name}. It goes on listening: nothing to rearm."
+                );
             }
             Reply::Wake(text) => {
                 out.write_all(text.as_bytes())?;
@@ -314,7 +329,9 @@ fn watch_command(args: &[&str]) -> io::Result<()> {
     }
 }
 
-fn run(args: &[&str]) -> io::Result<()> {
+/// `joins` has a watch that names keys add them to the session's running
+/// listener. Only a program that needs the wakes itself takes over.
+fn run(args: &[&str], joins: bool) -> io::Result<()> {
     // `watch --json` is the same listener. It prints what changed as JSON.
     let json = args.first() == Some(&"watch") && args.contains(&"--json");
     let plain: Vec<&str> = args
@@ -326,7 +343,7 @@ fn run(args: &[&str]) -> io::Result<()> {
     if !json && codex::intercept(args)? {
         return Ok(());
     }
-    let request = match args {
+    let mut request = match args {
         ["hints", words @ ..] => return hints::run(words),
         ["watch", "--role", name, "--session", session] => return roles::watch(name, session),
         ["watch", "--role", name, "--release", "--session", session] => {
@@ -365,6 +382,9 @@ fn run(args: &[&str]) -> io::Result<()> {
         ["daemon", "diagnostics"] => Request::Diagnostics,
         _ => return Err(io::Error::other(HELP)),
     };
+    if let Request::Session { joins: asked, .. } = &mut request {
+        *asked = joins && !json;
+    }
     let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
     send_request(args, request, out)
 }
@@ -394,6 +414,7 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
         dir: std::env::current_dir()?,
         json,
         labelled,
+        joins: false,
     })
 }
 
@@ -480,6 +501,9 @@ fn taken_over() -> std::sync::MutexGuard<'static, Vec<String>> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+/// Whether this watch only added its keys to a running listener.
+static ADDED: AtomicBool = AtomicBool::new(false);
 
 fn send_request(args: &[&str], request: Request, out: impl Write) -> io::Result<()> {
     let bare = args == ["start"];
@@ -622,11 +646,14 @@ fn dispatch() -> io::Result<i32> {
     if let ["watch", "--follow", rest @ ..] = words.as_slice() {
         return follow(rest);
     }
-    if let Err(e) = run(&words) {
+    if let Err(e) = run(&words, true) {
         if words.first() == Some(&"watch") && listen_again(&e, &words) {
             return Ok(1);
         }
         return Err(e);
+    }
+    if ADDED.load(Ordering::Relaxed) {
+        return Ok(0);
     }
     if let Some(line) = moved(&words) {
         eprintln!("{}", paint::warning(&line));
@@ -659,7 +686,7 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
     let mut told_moved = None;
     loop {
         let began = std::time::Instant::now();
-        if let Err(e) = run(&words) {
+        if let Err(e) = run(&words, false) {
             let mut again = vec!["watch", "--follow"];
             again.extend(&words[1..]);
             if listen_again(&e, &again) {

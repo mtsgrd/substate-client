@@ -7,11 +7,13 @@ pub mod memory;
 mod order;
 mod ranges;
 pub mod routing;
+pub mod saved;
 mod tally;
 
 pub use memory::Memory;
 
 use ranges::Ranges;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use substate_protocol::{Advice, BuildOn, Lines, ReportId, SessionId, Signal, WorkingSet};
@@ -42,7 +44,8 @@ type Files = BTreeMap<String, File>;
 type Held = BTreeMap<(SessionId, String), BTreeSet<SessionId>>;
 
 /// A session's place in line on a path, for the lines it had then.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Queued {
     at: u64,
     /// The base those lines are on. A rebase moves the place to the lines
@@ -55,7 +58,8 @@ struct Queued {
 /// How many dropped commits a session's branch remembers.
 const MAX_FORMER: usize = 4 * substate_protocol::MAX_COMMITS;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct File {
     origin: Option<String>,
     picked: bool,
@@ -68,9 +72,12 @@ struct File {
     /// to push it keeps that place while it rebases, until its work leaves
     /// the path; a pushed branch still goes ahead of it.
     queued: Option<Queued>,
-    /// The session's commits beyond its base.
+    /// The session's commits beyond its base. Saved once for the session,
+    /// as is what it dropped.
+    #[serde(skip)]
     stack: Arc<BTreeSet<String>>,
     /// Commits the session's branch has held and since dropped.
+    #[serde(skip)]
     former: Arc<BTreeSet<String>>,
 }
 
@@ -85,7 +92,8 @@ enum Encounter {
     Whole,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Coverage {
     Generated,
     Unknown,

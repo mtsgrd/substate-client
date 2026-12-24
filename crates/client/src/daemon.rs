@@ -72,6 +72,8 @@ struct Subscription {
     announced: Option<u64>,
     json: bool,
     labelled: bool,
+    // Only names keys for the listener the session already has, and leaves.
+    adds: bool,
 }
 
 impl Peer {
@@ -138,6 +140,11 @@ fn heard(batch: &Batch) -> impl Iterator<Item = String> {
 }
 
 impl Subscription {
+    /// Whether this peer is the session's listener.
+    fn waits(&self) -> bool {
+        !self.adds && self.action.waits()
+    }
+
     /// What this peer has still to ask of the service before it waits: its
     /// own key command, and for a listener, to end the watches of what the
     /// session `heard`.
@@ -205,7 +212,7 @@ impl Subscription {
             return Some(true);
         }
         if binding.offline() {
-            if self.action.waits() {
+            if self.waits() {
                 return Some(true);
             }
             let _ = send(stream, &Reply::Error("service unavailable".into()));
@@ -232,6 +239,8 @@ struct Daemon<'a, S> {
     state: State,
     path: Option<PathBuf>,
     trace: Trace,
+    // A running listener has keys it hasn't checked.
+    added: bool,
 }
 
 // The registration a session's calls use: its binding's, or a fixture's.
@@ -282,17 +291,27 @@ impl<S: Connection> Daemon<'_, S> {
     }
 
     /// A newer listener for a session takes over from the one it had, which
-    /// ends saying so. Advice it was printing is offered again.
+    /// ends saying so. Advice it was printing is offered again. A watch that
+    /// `joins` leaves it running, to hear the keys the watch names.
     fn replace_wait(
         &mut self,
         peers: &mut Vec<Peer>,
-        id: &SessionId,
+        request: &Request,
         now: Duration,
     ) -> io::Result<()> {
+        let Request::Session {
+            id, action, joins, ..
+        } = request
+        else {
+            return Ok(());
+        };
+        if !action.waits() || (*joins && matches!(action, Action::Keys(_))) {
+            return Ok(());
+        }
         let Some(index) = peers.iter().position(|peer| {
             peer.subscription
                 .as_ref()
-                .is_some_and(|sub| &sub.id == id && sub.action.waits())
+                .is_some_and(|sub| &sub.id == id && sub.waits())
         }) else {
             return Ok(());
         };
@@ -306,7 +325,7 @@ impl<S: Connection> Daemon<'_, S> {
         if let Some(sub) = &peer.subscription
             && let Some(s) = self.state.sessions.get_mut(&sub.id)
         {
-            if sub.action.waits() {
+            if sub.waits() {
                 s.waiting = false;
             }
             if let Some(batch) = &sub.offered {
@@ -408,7 +427,9 @@ impl<S: Connection> Daemon<'_, S> {
         }
         let session = self.state.register(&id);
         let begin = !session.active(now);
-        if action.waits() {
+        // Any other listener has been replaced by now.
+        let adds = session.waiting && matches!(action, Action::Keys(Operation::Subscribe { .. }));
+        if action.waits() && !adds {
             if session.waiting {
                 return Err("session already has a wait");
             }
@@ -440,6 +461,7 @@ impl<S: Connection> Daemon<'_, S> {
                 announced: None,
                 json: false,
                 labelled: false,
+                adds,
             });
             return Ok(None);
         }
@@ -641,6 +663,7 @@ impl<S: Connection> Daemon<'_, S> {
                 fixture,
                 json,
                 labelled,
+                joins: _,
             } => {
                 if let Some(expected) = guard
                     && !self
@@ -724,7 +747,7 @@ impl<S: Connection> Daemon<'_, S> {
             sub.first = false;
             // Retain a racing invalidation while another client completes
             // its print handshake.
-            if !sub.invalidated || (session.printing && sub.action.waits()) {
+            if !sub.invalidated || (session.printing && sub.waits()) {
                 return Ok(true);
             }
             sub.invalidated = false;
@@ -782,12 +805,17 @@ impl<S: Connection> Daemon<'_, S> {
                 let told = std::mem::take(&mut sub.telling);
                 session.heard.retain(|key| !told.contains(key));
                 self.save()?;
+                if sub.adds {
+                    self.added = true;
+                    let _ = send(&peer.stream, &Reply::Added);
+                    return Ok(false);
+                }
             }
             Ok(Some(text)) => {
                 let _ = send(&peer.stream, &Reply::Text(text));
                 return Ok(false);
             }
-            Err("service unavailable") if sub.action.waits() => {
+            Err("service unavailable") if sub.waits() => {
                 sub.invalidated = true;
                 if let Some(b) = &mut session.binding {
                     b.connection(false, clock(), &mut self.trace, &sub.id);
@@ -865,7 +893,7 @@ impl<S: Connection> Daemon<'_, S> {
         self.comments.answered(id, session, asked, answer);
         let batch = match result {
             Ok(batch) => batch,
-            Err(_) if sub.action.waits() => {
+            Err(_) if sub.waits() => {
                 sub.invalidated = true;
                 return Ok(true);
             }
@@ -1049,6 +1077,7 @@ fn restore<'a, S: Service>(
         path,
         trace: Trace::new(mode, started),
         live: Live::default(),
+        added: false,
     };
     if scenario.is_none() && daemon.path.is_some() {
         daemon.trace.persist(home.path());
@@ -1328,6 +1357,11 @@ fn serve<S: Connection>(
         if !deliver_pending(&mut daemon, &mut peers, &mut clock)? {
             return Ok(());
         }
+        if std::mem::take(&mut daemon.added) {
+            // The keys may already hold something its listener should hear.
+            events::invalidate(&mut peers);
+            continue;
+        }
         if !home.is_embedded() {
             events.sync(&daemon.state, &daemon.service, now)?;
         } else if daemon.service.take_changes() {
@@ -1383,11 +1417,7 @@ fn serve<S: Connection>(
                 return send(&peer.stream, &Reply::Done);
             }
             Ok(Some(request)) => {
-                if let Request::Session { id, action, .. } = &request
-                    && action.waits()
-                {
-                    daemon.replace_wait(&mut peers, id, now)?;
-                }
+                daemon.replace_wait(&mut peers, &request, now)?;
                 // Acknowledgments are saved on close with the wait's final evidence.
                 let persist = matches!(request, Request::Session { .. } | Request::Advance);
                 match daemon.command(&mut peer, request, now) {

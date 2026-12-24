@@ -161,6 +161,14 @@ impl Default for Scenario {
 }
 
 impl Scenario {
+    /// Every report meets a coordinator just loaded, as after a restart.
+    fn reload(&mut self) {
+        let loaded = Coordinator::restore(&self.coordinator.saved().unwrap()).unwrap();
+        let live = std::mem::replace(&mut self.coordinator, loaded);
+        self.coordinator.generated = live.generated;
+        self.coordinator.tally = live.tally;
+    }
+
     fn edit(&mut self, name: &str, ranges: &[(u32, u32)]) -> Vec<Event> {
         self.snapshot(
             name,
@@ -214,6 +222,7 @@ impl Scenario {
         };
         work.validate().unwrap();
         let events = self.coordinator.apply(&id(name), self.position, work);
+        self.reload();
         self.last.clone_from(&events);
         self.check(events)
     }

@@ -228,6 +228,9 @@ enum Command {
             for one part or more: checks/** covers every key under checks/. The first\n\
             watch of a key says what it holds; a change made between watches is told by\n\
             the next. Run it again to keep listening: it prints the command to rearm.\n\
+            While the session's listener is running, a watch that names keys adds them\n\
+            to it and returns at once. With --json or --follow, or for several\n\
+            sessions, it takes over from that listener instead.\n\
             A watch that loses the daemon starts it again and goes on, except after\n\
             substate daemon stop.\n\
             \n\

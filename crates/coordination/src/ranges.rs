@@ -1,11 +1,12 @@
 //! Zero-based half-open offsets can represent even the last possible u32 line.
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use substate_protocol::Lines;
 
 /// At each boundary, the first report of the run starting there, or a gap.
 /// Only active coverage has an age. Dropping and re-adding a line resets it.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Ranges(BTreeMap<u32, Option<u64>>);
 
 impl Ranges {
