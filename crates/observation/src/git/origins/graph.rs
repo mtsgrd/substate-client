@@ -4,7 +4,7 @@ use super::{Change, Scan, git, utf8};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 type Graph<'a> = BTreeMap<&'a str, Vec<Parent<'a>>>;
@@ -150,8 +150,8 @@ pub(super) fn landing(root: &Path, pairs: &[(&str, &str)]) -> Option<super::pick
 }
 
 // Only ordinary text modifications with unchanged modes are eligible.
-// stdout keeps replay read-only. Conflicts, unsupported Git, large output
-// and missing objects all leave this path visible.
+// The replay leaves the checkout alone. Conflicts, large output and missing
+// objects all leave this path visible.
 fn replayed(root: &Path, local: &Entry, main: &Entry, budget: &mut usize) -> bool {
     if *budget == 0
         || !matches!(local.mode, "100644" | "100755")
@@ -163,18 +163,58 @@ fn replayed(root: &Path, local: &Entry, main: &Entry, budget: &mut usize) -> boo
         return false;
     }
     *budget -= 1;
-    let merge = |ours: &str, ancestor: &str, theirs: &str, expected: &str| {
-        let merged = bounded(
-            git(root).args(["merge-file", "--object-id", "-p", ours, ancestor, theirs]),
-            "",
-        )?;
-        let published = bounded(git(root).args(["cat-file", "blob", expected]), "")?;
-        Some(merged == published)
+    replay(root, local, main) == Some(true)
+}
+
+/// Whether merging the topic's edit into the upstream parent gives what was
+/// published, and undoing it gives that parent back. The undo excludes
+/// changes already present on both sides before the replay.
+fn replay(root: &Path, local: &Entry, main: &Entry) -> Option<bool> {
+    let copies = Copies::new()?;
+    let blob = |object: &str| bounded(git(root).args(["cat-file", "blob", object]), "");
+    let (parent, published) = (blob(main.old_object)?, blob(main.object)?);
+    let fork = copies.write("fork", &blob(local.old_object)?)?;
+    let topic = copies.write("topic", &blob(local.object)?)?;
+    let merge = |ours: &Path, ancestor: &Path, theirs: &Path| {
+        let mut cmd = git(root);
+        cmd.args(["merge-file", "-p"]);
+        bounded(cmd.args([ours, ancestor, theirs]), "")
     };
-    // Undoing the topic must also reproduce the upstream parent. This
-    // excludes changes already present on both sides before the replay.
-    merge(local.object, local.old_object, main.old_object, main.object) == Some(true)
-        && merge(main.object, local.object, local.old_object, main.old_object) == Some(true)
+    let parent_file = copies.write("parent", &parent)?;
+    if merge(&topic, &fork, &parent_file)? != published {
+        return Some(false);
+    }
+    let published_file = copies.write("published", &published)?;
+    Some(merge(&published_file, &topic, &fork)? == parent)
+}
+
+/// A private folder for the versions of one file being replayed, removed
+/// when dropped. `merge-file --object-id` would need no copies, but Git
+/// 2.53.0 crashes on it in a linked worktree and Git before 2.43 lacks it.
+struct Copies(PathBuf);
+
+impl Copies {
+    fn new() -> Option<Self> {
+        let name = format!("substate-replay-{}", crate::random_id()?);
+        let path = std::env::temp_dir().join(name);
+        let mut dir = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dir, 0o700);
+        dir.create(&path).ok()?;
+        Some(Self(path))
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Option<PathBuf> {
+        let path = self.0.join(name);
+        std::fs::write(&path, bytes).ok()?;
+        Some(path)
+    }
+}
+
+impl Drop for Copies {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn compare(root: &Path, edges: &str) -> Option<Vec<u8>> {
@@ -295,4 +335,21 @@ fn resolve<'a>(graph: &Graph<'a>, head: &'a str, path: &str) -> Option<Change> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_are_private_and_go_when_the_replay_ends() {
+        use std::os::unix::fs::PermissionsExt;
+        let copies = Copies::new().unwrap();
+        let file = copies.write("topic", b"source").unwrap();
+        let dir = copies.0.clone();
+        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        drop(copies);
+        assert!(!file.exists() && !dir.exists());
+    }
 }

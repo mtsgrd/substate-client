@@ -34,8 +34,8 @@ pub fn advice(advice: Advice) -> &'static str {
 pub fn job(state: State) -> &'static str {
     match state {
         State::Running => "Running",
-        State::Waiting => "Queued",
-        State::Uncertain => "Unconfirmed",
+        State::Waiting => "Waiting",
+        State::Uncertain => "Lost contact",
     }
 }
 
@@ -80,6 +80,6 @@ pub fn javascript() -> String {
 fn every_wire_name_has_its_word() {
     let module = javascript();
     assert!(module.contains(r#""yield":"Waiting""#), "{module}");
-    assert!(module.contains(r#""uncertain":"Unconfirmed""#), "{module}");
+    assert!(module.contains(r#""uncertain":"Lost contact""#), "{module}");
     assert_eq!(module.matches("export const ").count(), 4);
 }
