@@ -17,6 +17,7 @@ pub struct Fingerprints {
     keys: RandomState,
     entries: Arc<BTreeMap<u64, HunkFingerprint>>,
     dirty: Arc<BTreeSet<u64>>,
+    head: Arc<str>,
 }
 
 impl Fingerprints {
@@ -32,6 +33,15 @@ impl Fingerprints {
         self.dirty.contains(&self.keys.hash_one(path))
     }
 
+    /// The commit checked out during the scan. Empty before the first.
+    pub fn head(&self) -> &str {
+        &self.head
+    }
+
+    pub(crate) fn mark_head(&mut self, head: &str) {
+        self.head = head.into();
+    }
+
     pub(crate) fn mark_dirty(&mut self, paths: &BTreeSet<String>) {
         self.dirty = Arc::new(paths.iter().map(|path| self.keys.hash_one(path)).collect());
     }
@@ -45,11 +55,12 @@ impl Fingerprints {
             keys: self.keys.clone(),
             entries: Arc::default(),
             dirty: Arc::default(),
+            head: Arc::default(),
         }
     }
 
     pub(crate) fn replace(&mut self, next: Self) -> bool {
-        let changed = self.entries != next.entries;
+        let changed = self.entries != next.entries || self.head != next.head;
         *self = next;
         changed
     }

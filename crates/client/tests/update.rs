@@ -13,9 +13,19 @@ struct Install {
     key: Ed25519KeyPair,
 }
 
+// Copy in a process of its own. Linux won't run a file that is open for
+// writing, and a child another test starts meanwhile inherits what this
+// process has open, until it execs.
+fn copy(from: &Path, to: &Path) {
+    let status = Command::new("cp").args([from, to]).status().unwrap();
+    assert!(status.success());
+}
+
 fn executable(path: &Path, script: &str) {
-    fs::write(path, script).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let written = path.with_extension("written");
+    fs::write(&written, script).unwrap();
+    fs::set_permissions(&written, fs::Permissions::from_mode(0o755)).unwrap();
+    copy(&written, path);
 }
 
 impl Install {
@@ -28,7 +38,7 @@ impl Install {
             .or_else(|| std::env::var_os("CARGO_BIN_EXE_substate"))
             .or_else(|| option_env!("CARGO_BIN_EXE_substate").map(Into::into))
             .unwrap();
-        fs::copy(binary, &cli).unwrap();
+        copy(Path::new(&binary), &cli);
         executable(
             &dir.join("curl"),
             r#"#!/bin/sh

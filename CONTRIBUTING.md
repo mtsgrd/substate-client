@@ -1,7 +1,7 @@
 # Contributing to Substate
 
 Bug reports and ideas are welcome as
-[issues](https://github.com/mtsgrd/substate-client/issues). For a bug, include
+[issues](https://github.com/substate-dev/substate-client/issues). For a bug, include
 `substate --version`, your system, and the commands that show it, in a
 throwaway repository where you can. Leave out tokens, login codes and private
 paths.

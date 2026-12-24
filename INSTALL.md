@@ -55,7 +55,7 @@ To roll back, stop the daemon and put the printed path back as `substate`.
 
 ## Manual downloads
 
-Choose a [release archive](https://github.com/mtsgrd/substate-client/releases/latest)
+Choose a [release archive](https://github.com/substate-dev/substate-client/releases/latest)
 for your machine. Check with `uname -sm`.
 
 | Platform | `uname -sm` | Archive suffix |

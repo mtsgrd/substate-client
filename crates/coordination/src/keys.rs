@@ -295,6 +295,20 @@ impl Store {
                 .any(|(id, names)| !gone.contains(id) && names.contains(key))
     }
 
+    /// Drop the keys cleared at `until` or before that only Substate or an
+    /// integration sets, with what sessions had still to hear of them. A key
+    /// people set stays: a conditional set names its version, which must not
+    /// come around again.
+    pub fn forget(&mut self, until: u64) {
+        use substate_protocol::keys::{built_in, role_definition};
+        let owners = &self.owners;
+        self.entries.retain(|key, entry| {
+            let ours = built_in(key) && role_definition(key).is_none();
+            let owned = owners.keys().any(|scope| watches(scope, key));
+            !entry.cleared() || entry.source.at > until || !(ours || owned)
+        });
+    }
+
     /// What each session watches.
     pub fn into_subscriptions(self) -> BTreeMap<SessionId, BTreeSet<String>> {
         self.subscriptions

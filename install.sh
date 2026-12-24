@@ -102,7 +102,7 @@ main() {
     tmp=$(mktemp -d "$dir/.substate.XXXXXXXX")
     trap 'rm -rf "${tmp:?}"' EXIT
     trap 'exit 1' HUP INT TERM
-    releases=https://github.com/mtsgrd/substate-client/releases
+    releases=https://github.com/substate-dev/substate-client/releases
     version=${SUBSTATE_VERSION:-}
     if [ -z "$version" ]; then
         fetch "$releases/latest/download/VERSION" "$tmp/version"
@@ -148,7 +148,7 @@ main() {
             if [ -e "$dest.next" ] || [ -L "$dest.next" ]; then fail "Check $dest.next before retrying."; fi
             ln "$file" "$dest.next"
             printf 'Staged Substate %s at %s.next. Your current client is still active.\n' "$version" "$dest"
-            echo 'Follow https://github.com/mtsgrd/substate-client/blob/main/INSTALL.md#upgrade-or-roll-back before using new options.'
+            echo 'Follow https://github.com/substate-dev/substate-client/blob/main/INSTALL.md#upgrade-or-roll-back before using new options.'
             return
         fi
     else

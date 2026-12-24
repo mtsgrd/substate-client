@@ -7,12 +7,27 @@ use std::path::{Path, PathBuf};
 
 type Names = BTreeSet<String>;
 
-/// A session's worktree, with the branch and the base it last reported.
+/// A session's worktree, with the branch, the base and the HEAD it last
+/// reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
     pub root: PathBuf,
     pub base: String,
+    pub head: String,
     pub branch: Option<String>,
+}
+
+impl Worktree {
+    /// Its change since `base`, unless it has moved since it reported that:
+    /// what others did between the two would look like its own.
+    fn change(&self) -> Option<Change> {
+        let stays = || {
+            let head = run(&self.root, &["rev-parse", "--verify", "HEAD"]);
+            head.is_some_and(|head| head.trim() == self.head)
+        };
+        let change = stays().then(|| Change::read(&self.root, &self.base, None))?;
+        stays().then_some(change)
+    }
 }
 
 /// What a worktree has to settle with another over `name`.
@@ -95,12 +110,19 @@ impl NameCheck {
             !changed.contains(root) && worktrees.iter().any(|w| &w.root == root && &w.base == base)
         });
         for w in worktrees {
-            if !self.worktrees.contains_key(&w.root) {
-                let change = Change::read(&w.root, &w.base, None);
+            if !self.worktrees.contains_key(&w.root)
+                && let Some(change) = w.change()
+            {
                 self.worktrees
                     .insert(w.root.clone(), (w.base.clone(), change));
             }
         }
+        let here: BTreeSet<_> = worktrees.iter().filter_map(|w| w.branch.as_ref()).collect();
+        // One that moved says nothing until its next report.
+        let worktrees: Vec<_> = worktrees
+            .iter()
+            .filter(|w| self.worktrees.contains_key(&w.root))
+            .collect();
         let mut found = BTreeSet::new();
         for (i, a) in worktrees.iter().enumerate() {
             for b in &worktrees[i + 1..] {
@@ -126,7 +148,7 @@ impl NameCheck {
         };
         let mut kept = HashMap::new();
         let trunk = trunk(&first.root);
-        for w in worktrees {
+        for w in &worktrees {
             let own = &self.worktrees[&w.root].1;
             if let Some((name, tip)) = &trunk {
                 let theirs = self.commit(&w.root, &w.base, tip, &mut kept);
@@ -144,18 +166,25 @@ impl NameCheck {
         };
         for (name, base, tip) in pushed(&first.root, &trunk) {
             // A branch checked out here is compared as its worktree.
-            if worktrees.iter().any(|w| w.branch.as_ref() == Some(&name)) {
+            if here.contains(&name) {
                 continue;
             }
             let made = self.commit(&first.root, &base, &tip, &mut kept);
             // A branch that landed under other commits may still be there: what
             // the trunk has of it by now is the trunk's.
             let left = self.commit(&first.root, &trunk, &tip, &mut kept);
-            let theirs = Change {
+            let mut theirs = Change {
                 gone: made.gone.intersection(&left.gone).cloned().collect(),
                 used: made.used.intersection(&left.used).cloned().collect(),
             };
-            for w in worktrees {
+            // What the trunk has removed since looks added by a branch that
+            // landed before that. It is the trunk's to settle either way.
+            let removes = |w: &&Worktree| !self.worktrees[&w.root].1.gone.is_disjoint(&theirs.used);
+            if worktrees.iter().any(removes) {
+                let since = self.commit(&first.root, &base, &trunk, &mut kept);
+                theirs.used.retain(|name| !since.gone.contains(name));
+            }
+            for w in &worktrees {
                 let own = &self.worktrees[&w.root].1;
                 pair(
                     &mut found,

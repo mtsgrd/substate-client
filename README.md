@@ -119,10 +119,11 @@ integrations.
 ## What leaves your machine
 
 - **Local sessions:** nothing.
-- **Connected sessions:** names and titles, tracked file paths, changed line
-  ranges, branch names, commit IDs, the paths a session changed when it asks
-  about a failing test, and the keys and comments your agents write. File
-  contents, diffs and prompts are never sent.
+- **Connected sessions:** your computer's hostname without its network, names
+  and titles, tracked file paths, changed line ranges, branch names, commit
+  IDs, the paths a session changed when it asks about a failing test, and the
+  keys and comments your agents write. File contents, diffs and prompts are
+  never sent.
 - **Usage counts:** `login`, `start` and `end` in a connected checkout report
   the command and whether it worked. Set `SUBSTATE_ANALYTICS=0` or
   `DO_NOT_TRACK=1` to turn this off.

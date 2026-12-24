@@ -126,7 +126,7 @@ When asked to submit it, inspect `substate read dashboard/proposal --session NAM
 Use the current version (zero for a new key) in
 `substate discover --publish --if-version N --session NAME --json`, with the
 reviewed plan on stdin. Reconcile conflicts before retrying. Leave approval to
-the developer in **Repository → Preview dashboard → Apply dashboard**.
+the developer in **Work → Preview dashboard → Apply dashboard**.
 
 ## Pick up a workflow
 

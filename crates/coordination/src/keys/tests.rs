@@ -1056,3 +1056,40 @@ fn a_deploy_that_may_be_held_does_not_end_a_watch_once() {
     store.run("a", rollout(KEY, "deployed", "3"), 4);
     assert_eq!(told(&store, "b", 13), [KEY]);
 }
+
+#[test]
+fn a_key_cleared_long_ago_is_forgotten_unless_people_set_it() {
+    let entry = |value: Json, at: u64| {
+        serde_json::json!({
+            "value": {"Custom": {"value": value, "detail": null, "link": null}},
+            "version": 2, "position": 1, "changed": ["a"],
+            "source": {"kind": "service", "id": BUILT_IN_SOURCE, "at": at},
+        })
+    };
+    let mut store: Store = serde_json::from_value(serde_json::json!({
+        "entries": {
+            "ci/new": entry(Json::Null, 11),
+            "ci/old": entry(Json::Null, 10),
+            "ci/passed": entry("passed".into(), 1),
+            "deploy/web": entry(Json::Null, 1),
+            "substate/heads/gone": entry(Json::Null, 1),
+            "substate/heads/main": entry("abc".into(), 1),
+            "substate/roles/fixer": entry(Json::Null, 1),
+            "substate/roles/fixer/work": entry(Json::Null, 1),
+        },
+        "owners": {"ci/**": "ci"},
+        "subscriptions": {},
+        "position": 1,
+    }))
+    .unwrap();
+    store.forget(10);
+    let left: Vec<_> = store.statuses().map(|record| record.key).collect();
+    let kept = [
+        "ci/new",
+        "ci/passed",
+        "deploy/web",
+        "substate/heads/main",
+        "substate/roles/fixer",
+    ];
+    assert_eq!(left, kept);
+}

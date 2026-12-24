@@ -363,9 +363,10 @@ impl Live {
             .filter_map(|(root, tree)| Some((root, tree, tree.last.as_ref()?)));
         let changed = reported.clone().filter(|(_, tree, _)| tree.changed);
         let changed = changed.map(|(root, ..)| root.clone()).collect();
-        let worktrees = reported.map(|(root, _, work)| Worktree {
+        let worktrees = reported.map(|(root, tree, work)| Worktree {
             root: root.clone(),
             base: work.base.clone(),
+            head: tree.observer.fingerprints().head().to_owned(),
             branch: work.branch.clone(),
         });
         (worktrees.collect(), changed)

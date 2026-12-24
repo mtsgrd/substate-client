@@ -232,6 +232,7 @@ impl Checkout {
         }
         if let Some(fingerprints) = fingerprints {
             fingerprints.mark_dirty(&evidence.dirty);
+            fingerprints.mark_head(&state.head);
         }
         if include_untracked {
             let paths = output(

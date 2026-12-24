@@ -26,6 +26,7 @@ fn repo() -> (Repo, [Worktree; 2]) {
     let at = |root: &Path, branch: &str| Worktree {
         root: root.to_owned(),
         base: base.clone(),
+        head: base.clone(),
         branch: Some(branch.into()),
     };
     let pair = [at(&repo.main, "alice"), at(&repo.linked, "topic")];
@@ -101,6 +102,40 @@ fn pushed_branches_and_a_moved_main_count_though_no_one_here_has_them() {
     run_git(linked, &["commit", "-q", "--amend", "-m", "landed"]);
     run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     assert_eq!(check(alone), by("main"));
+}
+
+#[test]
+fn a_worktree_that_moved_since_its_report_has_not_removed_what_main_did() {
+    let (repo, both) = repo();
+    let (main, linked) = (&repo.main, &repo.linked);
+    fs::write(linked.join("feature.ts"), "run(LISTED);\n").unwrap();
+    fs::write(main.join("rule.ts"), "").unwrap();
+    commit(main, "someone else's removal");
+    let mut names = NameCheck::default();
+    assert!(names.clashes(&both, &BTreeSet::new()).is_empty());
+    // Its next report says where it is, and then what it removes counts.
+    let [mut a, b] = both;
+    a.head = run_git(main, &["rev-parse", "HEAD"]);
+    assert_eq!(names.clashes(&[a, b], &BTreeSet::new()).len(), 2);
+}
+
+#[test]
+fn a_landed_branch_left_behind_does_not_use_what_main_has_since_removed() {
+    let (repo, [a, _]) = repo();
+    let (main, linked) = (&repo.main, &repo.linked);
+    fs::write(linked.join("feature.ts"), "run(LISTED);\n").unwrap();
+    commit(linked, "feature");
+    run_git(
+        linked,
+        &["update-ref", "refs/remotes/origin/bob/feature", "HEAD"],
+    );
+    run_git(linked, &["commit", "-q", "--amend", "-m", "landed"]);
+    fs::remove_file(linked.join("feature.ts")).unwrap();
+    fs::write(linked.join("rule.ts"), "").unwrap();
+    commit(linked, "removal");
+    run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    fs::write(main.join("rule.ts"), "").unwrap();
+    assert!(check(&[a]).is_empty());
 }
 
 #[test]
