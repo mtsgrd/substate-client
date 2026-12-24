@@ -969,6 +969,40 @@ fn idle_sessions_have_only_the_away_deadline_and_make_no_background_calls() {
 }
 
 #[test]
+fn a_landing_already_in_the_sessions_history_is_not_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = dir.path().join("home");
+    let home = Home::open(location.clone()).unwrap();
+    let (service, reports) = TestService::new();
+    let server = Server::start(&location, &home, service.clone());
+    let repo = Repo::new();
+    let run = |action| server.session(action, "a", &repo.main).unwrap();
+    run(Action::Start);
+    let (actor, _) = reports.recv_timeout(Duration::from_secs(5)).unwrap();
+    let landed = |position, head: String| {
+        let notice = Notice {
+            position,
+            kind: Kind::Landed,
+            head,
+            branch: "main".into(),
+            path: Some(FILE.into()),
+            lines: None,
+        };
+        let batch = Batch::told("a", position, vec![Told::GitHub(notice)]);
+        *service.pending.lock().unwrap() = Some((actor.clone(), batch));
+    };
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&repo.main)
+        .output()
+        .unwrap();
+    landed(2, String::from_utf8(head.stdout).unwrap().trim().into());
+    assert_eq!(run(Action::Read), "");
+    landed(3, "f".repeat(40));
+    assert!(run(Action::Read).contains("fffffff landed on main"));
+}
+
+#[test]
 fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
     let dir = tempfile::tempdir().unwrap();
     let location = dir.path().join("home");

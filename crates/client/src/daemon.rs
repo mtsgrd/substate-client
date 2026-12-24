@@ -4,6 +4,7 @@ mod deploys;
 mod embedded;
 mod events;
 mod failures;
+mod landings;
 mod names;
 mod shared;
 use crate::{
@@ -937,6 +938,9 @@ impl<S: Connection> Daemon<'_, S> {
         let batch = batch.map(|mut b| {
             if let Some(binding) = &session.binding {
                 self.deploys.hold(&mut b, &binding.root, &session.live);
+                landings::drop_own(&mut b, |commit| {
+                    substate_observation::contains(&binding.root, commit, "HEAD") == Some(true)
+                });
             }
             b
         });

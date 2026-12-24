@@ -2,7 +2,7 @@
 license.workspace = true
 name = "substate-client"
 default-run = "substate"
-version = "0.1.5"
+version = "0.1.6"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

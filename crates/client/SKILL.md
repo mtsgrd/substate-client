@@ -179,10 +179,11 @@ Use the exact status key agreed with the other sessions.
   name the key again when you rearm to hear its next change, and leave it out
   when you are done with it. A key you haven't heard about stays watched, or
   drop it with `substate unwatch KEY ... --session NAME`. With several
-  sessions, the first one named watches the keys. A deploy your CI reports
-  wakes you only when it is the first with work you landed, and watch your
-  `land/BRANCH` by name before you switch branches. Others' deploys are shown
-  with your next wake. In a name, `*` stands
+  sessions, the first one named watches the keys. Watch a deploy only when
+  your next step needs your work live, not to hear how it went. One your CI
+  reports wakes you only when it is the first with work you landed; others are
+  shown with your next wake. Watch your `land/BRANCH` by name before you
+  switch branches. In a name, `*` stands
   for one part and a last `**` for one part or more: `checks/**` covers every
   key under `checks/`. Regular advice also wakes it.
 

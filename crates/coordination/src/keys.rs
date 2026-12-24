@@ -217,7 +217,10 @@ impl Entry {
         } else if fresh && self.noted.contains(id) {
             (self.position, Kind::Noted)
         } else {
-            (*introduced?, Kind::Changed)
+            let at = *introduced?;
+            // Only a deploy is introduced as a note.
+            let held = self.noted.contains(id) && self.deployed().is_some();
+            (at, if held { Kind::Noted } else { Kind::Changed })
         };
         let told = if self.tells.as_ref() == Some(id) {
             coalesce(self.told(), after)
@@ -322,13 +325,61 @@ impl Store {
             .subscriptions
             .get(id)
             .is_some_and(|keys| keys.contains(EVERYTHING));
-        let reported = || {
-            self.entries
-                .range(LANDINGS.to_owned()..)
-                .take_while(|(key, _)| key.starts_with(LANDINGS))
-                .any(|(_, entry)| !entry.cleared())
-        };
+        let reported = || self.landings().any(|(_, entry)| !entry.cleared());
         !everything && (self.landed.contains_key(id) || (reported() && has_files()))
+    }
+
+    /// The deploys that are older than the work the session wants live, and
+    /// so ride along with its next wake: those reported before its newest
+    /// landing, and all of them while it awaits its next. One reported since
+    /// isn't held for lacking the landing: CI may deploy a service only when
+    /// a landing changes it, so none might ever carry it.
+    fn old_deploys(&self, id: &SessionId, work: &WorkingSet) -> BTreeSet<String> {
+        if !self.judges_deploys(id, || !work.files.is_empty()) {
+            return BTreeSet::new();
+        }
+        let newest = self.landed.get(id).and_then(|landed| landed.last());
+        let landed_at = self
+            .landings()
+            .filter(|(_, entry)| {
+                let Value::Custom { commit, .. } = &entry.value;
+                commit.is_some() && commit.as_ref() == newest
+            })
+            .map(|(_, entry)| entry.position)
+            .max();
+        let awaits = self.awaits_landing(id, work);
+        self.entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.deployed().is_some()
+                    && (awaits || landed_at.is_some_and(|at| entry.position < at))
+            })
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Whether the session watches the landing of the branch it is on, still
+    /// to come. Another branch's says nothing of when its own work is out.
+    fn awaits_landing(&self, id: &SessionId, work: &WorkingSet) -> bool {
+        let (Some(branch), Some(watched)) = (&work.branch, self.subscriptions.get(id)) else {
+            return false;
+        };
+        watched.iter().any(|key| {
+            let own = key
+                .strip_prefix(LANDINGS)
+                .is_some_and(|b| crate::github::same_branch(branch, b));
+            let landed = self.entries.get(key).is_some_and(|entry| {
+                matches!(&entry.value, Value::Custom { value, commit: Some(commit), .. }
+                    if crate::github::landing(key, value, commit).is_some())
+            });
+            own && !landed
+        })
+    }
+
+    fn landings(&self) -> impl Iterator<Item = (&String, &Entry)> {
+        self.entries
+            .range(LANDINGS.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(LANDINGS))
     }
 
     /// Whether the session's own key lists files it changed.
@@ -468,6 +519,7 @@ impl Store {
                     .into_iter()
                     .filter(|key| watched.insert(key.clone()))
                     .collect();
+                let old = self.old_deploys(actor, &ctx.active[actor]);
                 for pattern in &added {
                     for (key, entry) in &mut self.entries {
                         let own =
@@ -476,6 +528,9 @@ impl Store {
                             entry.changed.contains(actor) || entry.introduced.contains_key(actor);
                         if watches(pattern, key) && !own && !told && !entry.cleared() {
                             entry.introduced.insert(actor.clone(), ctx.position);
+                            if old.contains(key) {
+                                entry.noted.insert(actor.clone());
+                            }
                         }
                     }
                 }
@@ -999,16 +1054,16 @@ impl Store {
 
     fn publish(&mut self, key: &str, value: Value, source: Source, ctx: &Context<'_>) {
         let own = |id: &SessionId| source.kind == Writer::Session && source.id == id.0;
-        let mut changed = BTreeSet::new();
+        let (mut changed, mut noted) = (BTreeSet::new(), BTreeSet::new());
         self.record_landing(key, &value, ctx);
         // The client may hold a deploy it judges, so that deploy can't end
         // a watch kept only until one wakes the session.
         let deploy = value.deployed().is_some();
-        let judging: BTreeSet<SessionId> = ctx
+        let judging: BTreeMap<SessionId, bool> = ctx
             .active
             .iter()
             .filter(|(id, work)| deploy && self.judges_deploys(id, || !work.files.is_empty()))
-            .map(|(id, _)| id.clone())
+            .map(|(id, work)| (id.clone(), self.awaits_landing(id, work)))
             .collect();
         // Watchers hear the change, and stop watching the names they
         // watched only until one woke them.
@@ -1019,8 +1074,13 @@ impl Store {
             if own(id) || !watched.iter().any(|pattern| watches(pattern, key)) {
                 continue;
             }
-            changed.insert(id.clone());
-            if judging.contains(id) {
+            let judged = judging.get(id);
+            if judged == Some(&true) {
+                noted.insert(id.clone());
+            } else {
+                changed.insert(id.clone());
+            }
+            if judged.is_some() {
                 continue;
             }
             if let Some(marked) = self.once.get_mut(id) {
@@ -1048,7 +1108,7 @@ impl Store {
                 source,
                 changed,
                 introduced: BTreeMap::new(),
-                noted: BTreeSet::new(),
+                noted,
                 tells: None,
                 messages: None,
             },

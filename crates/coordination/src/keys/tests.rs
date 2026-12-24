@@ -963,6 +963,61 @@ fn a_deploy_carries_what_the_session_landed_to_judge_it_by() {
     assert!(!store.landed.contains_key(&id("b")));
 }
 
+/// How the deploy reaches `b`.
+fn deploy_kind(store: &Store) -> Kind {
+    let notices = store.notices(&id("b"), 0);
+    notices
+        .iter()
+        .find(|n| n.key == KEY)
+        .expect("a deploy")
+        .kind
+}
+
+/// A store where `b` is on `fix`, whose first landing is deployed.
+fn landed_once() -> (Store, impl Fn(&mut Store, &str, Operation, u64)) {
+    let mut on_branch = active();
+    on_branch.get_mut(&id("b")).unwrap().branch = Some("fix".into());
+    let run = move |store: &mut Store, name: &str, op, now| {
+        store
+            .apply(&id(name), op, &context(now, &on_branch))
+            .unwrap();
+    };
+    let mut store = Store::default();
+    run(&mut store, "a", land("fix", "1"), 1);
+    run(&mut store, "a", rollout(KEY, "deployed", "1"), 2);
+    (store, run)
+}
+
+#[test]
+fn a_deploy_from_before_the_newest_landing_waits_for_a_wake() {
+    let (mut store, run) = landed_once();
+    let mut newer = store.clone();
+    run(&mut store, "b", watch(&[KEY], false), 3);
+    assert_eq!(deploy_kind(&store), Kind::Changed);
+    run(&mut newer, "a", land("fix", "2"), 3);
+    run(&mut newer, "b", watch(&[KEY], false), 4);
+    assert_eq!(deploy_kind(&newer), Kind::Noted);
+    // One since may never carry the landing, if it didn't change the service.
+    run(&mut newer, "a", rollout(KEY, "deployed", "1"), 5);
+    assert_eq!(deploy_kind(&newer), Kind::Changed);
+}
+
+#[test]
+fn a_deploy_waits_while_the_session_awaits_its_own_landing() {
+    let (mut store, run) = landed_once();
+    run(&mut store, "a", named("land/fix", "queued"), 3);
+    // Another's branch says nothing of when b's work is out.
+    run(&mut store, "b", watch(&[KEY, "land/other"], false), 4);
+    run(&mut store, "a", rollout(KEY, "deployed", "1"), 5);
+    assert_eq!(deploy_kind(&store), Kind::Changed);
+    run(&mut store, "b", watch(&["land/fix"], false), 6);
+    run(&mut store, "a", rollout(KEY, "deployed", "1"), 7);
+    assert_eq!(deploy_kind(&store), Kind::Noted);
+    run(&mut store, "a", land("fix", "2"), 8);
+    run(&mut store, "a", rollout(KEY, "failed", "2"), 9);
+    assert_eq!(deploy_kind(&store), Kind::Changed);
+}
+
 #[test]
 fn a_deploy_that_may_be_held_does_not_end_a_watch_once() {
     let mut store = Store::default();
