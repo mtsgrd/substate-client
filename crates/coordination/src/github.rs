@@ -395,6 +395,12 @@ pub fn reported(
     (notices, BTreeMap::from([(branch_words(default), head)]))
 }
 
+/// The key of a branch's health, as GitHub reports it.
+#[must_use]
+pub fn health_key(branch: &str) -> String {
+    branch_key(HEALTH, branch)
+}
+
 /// The built-in key holding a branch's head commit, as clients read it.
 #[must_use]
 pub fn head_key(branch: &str) -> String {
@@ -407,7 +413,8 @@ fn branch_key(family: &str, branch: &str) -> String {
 }
 
 /// Whether two names are one branch, in a key's words or its own.
-pub(crate) fn same_branch(a: &str, b: &str) -> bool {
+#[must_use]
+pub fn same_branch(a: &str, b: &str) -> bool {
     branch_words(a) == branch_words(b)
 }
 

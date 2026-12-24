@@ -1,9 +1,9 @@
 //! Where the lines a comment is about are now. A comment names them as they
 //! were at a commit, since commits are all that leaves this computer.
 use super::bases::{changes, last_change, map};
-use super::{default_base, git};
+use super::default_base;
+use super::runs::contains;
 use std::path::Path;
-use std::process::Stdio;
 use substate_protocol::{Lines, comments::Anchor};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub fn place(root: &Path, path: &str, anchor: &Anchor, now: Option<&str>) -> Pla
         return Place::Lines(map(anchor.lines, &changes));
     }
     // Lines a branch has yet to land differ here without having changed.
-    if ancestor(root, &anchor.commit, now.unwrap_or("HEAD")) {
+    if contains(root, &anchor.commit, now.unwrap_or("HEAD")) == Some(true) {
         Place::Changed
     } else {
         Place::Unknown
@@ -43,7 +43,7 @@ pub fn place(root: &Path, path: &str, anchor: &Anchor, now: Option<&str>) -> Pla
 /// one on the default branch where these lines are unchanged since, or this
 /// branch's own. None while they are not committed.
 pub fn anchor(root: &Path, path: &str, lines: Lines) -> Option<Anchor> {
-    let base = default_base(root);
+    let base = default_base(root, "HEAD");
     base.into_iter().chain(["HEAD".into()]).find_map(|commit| {
         let back: Vec<Hunk> = changes(root, &commit, None, path)?
             .into_iter()
@@ -80,18 +80,12 @@ fn inside(lines: Lines, &(a, b, _, _): &Hunk) -> bool {
     }
 }
 
-fn ancestor(root: &Path, commit: &str, of: &str) -> bool {
-    git(root)
-        .args(["merge-base", "--is-ancestor", commit, of])
-        .stdout(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::git;
     use super::*;
     use std::fs;
+    use std::process::Stdio;
 
     fn run(root: &Path, args: &[&str]) {
         let status = git(root)

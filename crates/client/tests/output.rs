@@ -281,6 +281,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         deploy: None,
     };
     let mut batch = Batch {
+        failures: vec![],
         position: 6,
         keys: vec![key(5, "deploy/web", keys::Kind::Noted)],
     };
@@ -296,6 +297,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
 #[test]
 fn a_branch_health_wake_says_what_its_checks_did() {
     let health = |status: &str| Batch {
+        failures: vec![],
         position: 9,
         keys: vec![keys::Notice {
             position: 9,
@@ -329,6 +331,7 @@ fn a_branch_health_wake_says_what_its_checks_did() {
 fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
     use substate_client::output::{hints, wake_with};
     let batch = Batch {
+        failures: vec![],
         position: 15,
         keys: vec![keys::Notice {
             position: 15,
@@ -527,6 +530,7 @@ fn one_listener_prints_a_message_to_two_of_its_sessions_once() {
 #[test]
 fn a_message_from_another_session_is_shown_as_said() {
     let batch = Batch {
+        failures: vec![],
         position: 7,
         keys: vec![keys::Notice {
             position: 7,

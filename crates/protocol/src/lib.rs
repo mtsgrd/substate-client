@@ -6,6 +6,7 @@ pub mod comments;
 pub mod dashboard;
 pub mod delivery;
 pub mod diagnostics;
+pub mod failures;
 pub mod github;
 pub mod groups;
 pub mod keys;
@@ -102,6 +103,10 @@ pub struct WorkingSet {
     /// contents, so sessions that branched off at different times compare.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rebased: BTreeMap<String, Rebased>,
+    /// Where on the default branch the branch's last landed commit is, when
+    /// it landed under another ID, as a rebased one does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<String>,
     /// The branch is on its upstream as it stands, with no edits since, or
     /// the checkout has no remote to push to. Among sessions changing the
     /// same lines, the first pushed goes first.
@@ -160,6 +165,9 @@ impl WorkingSet {
         }
         if self.commits.len() > MAX_COMMITS || self.commits.iter().any(|c| !is_object_id(c)) {
             return Err("invalid branch commits");
+        }
+        if self.landed.as_ref().is_some_and(|c| !is_object_id(c)) {
+            return Err("invalid landed commit");
         }
         for (path, commit) in &self.origins {
             if !self.files.contains_key(path) || !is_object_id(commit) {
@@ -327,10 +335,15 @@ impl Told {
 
 /// A wake: the keys that changed for a session since its cursor. It wakes
 /// when one of them is a change; notes ride along.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Batch {
     pub keys: Vec<keys::Notice>,
     pub position: u64,
+    /// What became of the test failures the session asked about, each until
+    /// its client says it was heard. Alone they come at the session's
+    /// cursor, and older clients see nothing in them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<failures::News>,
 }
 
 impl Batch {
@@ -356,7 +369,11 @@ impl Batch {
             deploy: None,
         })
         .collect();
-        Self { keys, position }
+        Self {
+            keys,
+            position,
+            failures: vec![],
+        }
     }
 
     #[must_use]
@@ -414,6 +431,13 @@ pub trait Service {
         _operation: comments::Operation,
     ) -> Result<Vec<comments::Comment>, &'static str> {
         Err("comments unavailable")
+    }
+    fn failures(
+        &mut self,
+        _actor: &Registration,
+        _operation: failures::Operation,
+    ) -> Result<failures::Answer, &'static str> {
+        Err("test failures unavailable")
     }
     fn repository(
         &mut self,
@@ -647,6 +671,7 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         cherry_picks: Default::default(),
         bases: BTreeMap::new(),
         rebased: Default::default(),
+        landed: None,
         pushed: false,
         branch: None,
         default_branch: None,

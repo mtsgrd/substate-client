@@ -26,6 +26,7 @@ pub(crate) fn working_set(
         cherry_picks: BTreeMap::new(),
         bases: BTreeMap::new(),
         rebased: BTreeMap::new(),
+        landed: None,
         pushed: false,
         branch: None,
         default_branch: None,

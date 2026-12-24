@@ -29,6 +29,9 @@ pub struct Session {
     // The comments printed since the service last heard which.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<substate_protocol::comments::Heard>,
+    // The news of failing tests told since the service last heard which.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<u64>,
     // A socket is evidence only for the process that owns it.
     #[serde(skip)]
     pub waiting: bool,

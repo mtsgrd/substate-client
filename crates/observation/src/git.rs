@@ -2,10 +2,12 @@ mod bases;
 mod context;
 mod origins;
 mod places;
+mod runs;
 pub(crate) use context::Comparison;
 pub(crate) use context::default_base;
 pub use context::{SetupIssue, default_branch, repository_name, setup_issue};
 pub use places::{Place, anchor, follow, place};
+pub use runs::{contains, run};
 
 use crate::Fingerprints;
 use std::collections::BTreeMap;
@@ -175,6 +177,7 @@ impl Checkout {
         let git = selected.context(&self.root, &state)?;
         let (base, tip) = selected.merge_base(&self.root, &state.head)?;
         let landed = self.landing.resolve(&self.root, &base, &state.head, &tip);
+        let published = landed.landed.clone();
         // A partial landing advances only its verified paths. Compare
         // both index and disk to detect even a return to the fork.
         let base = landed.end.as_deref().unwrap_or(&base);
@@ -256,6 +259,7 @@ impl Checkout {
             origins: evidence.origins,
             bases,
             rebased,
+            landed: published,
             pushed,
             branch: std::str::from_utf8(&state.reference)
                 .ok()

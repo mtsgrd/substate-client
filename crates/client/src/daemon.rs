@@ -3,6 +3,7 @@ mod comments;
 mod deploys;
 mod embedded;
 mod events;
+mod failures;
 mod names;
 mod shared;
 use crate::{
@@ -64,6 +65,8 @@ struct Subscription {
     names: BTreeSet<Clash>,
     // And the comments it shows.
     comments: Vec<Heard>,
+    // And the news of failing tests.
+    failures: Vec<u64>,
     first: bool,
     invalidated: bool,
     subscribed: bool,
@@ -193,7 +196,8 @@ impl Subscription {
                 .collect();
             let other = keys.len() < batch.keys.len()
                 || !self.names.is_empty()
-                || !self.comments.is_empty();
+                || !self.comments.is_empty()
+                || !self.failures.is_empty();
             Reply::Changed { keys, other, text }
         } else {
             Reply::Wake(text)
@@ -255,6 +259,15 @@ fn registration(
             .expect("a session without a binding is a fixture's")
             .actor(id)
             .map_err(io::Error::other),
+    }
+}
+
+/// A wake its listener may have printed before is told again.
+fn received(replay: bool) -> Event {
+    if replay {
+        Event::Replay
+    } else {
+        Event::Received
     }
 }
 
@@ -361,6 +374,7 @@ impl<S: Connection> Daemon<'_, S> {
         session.heard.extend(heard(batch));
         self.names.printed(&sub.id, sub.names.clone());
         comments::printed(session, sub.comments.clone());
+        session.failures.extend(&sub.failures);
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
@@ -454,6 +468,7 @@ impl<S: Connection> Daemon<'_, S> {
                 offered: None,
                 names: BTreeSet::new(),
                 comments: vec![],
+                failures: vec![],
                 first: true,
                 invalidated: true,
                 subscribed: false,
@@ -858,12 +873,18 @@ impl<S: Connection> Daemon<'_, S> {
         }
         let (after, number) = (session.cursor, peer.id);
         let near = Comments::ask(&self.live, session);
+        let told = session.failures.clone();
         let woken = self.calls.start(
             &mut self.service,
             actor,
             move |service, actor| {
                 let answer = service.comments(actor, near.clone());
-                (service.wait(actor, after), (near, answer))
+                let heard = failures::confirm(service, actor, told);
+                Woken {
+                    batch: service.wait(actor, after),
+                    near: (near, answer),
+                    heard,
+                }
             },
             move |woken| Answer::Peer(number, ForPeer::Batch(woken)),
         );
@@ -876,9 +897,10 @@ impl<S: Connection> Daemon<'_, S> {
     fn woken(
         &mut self,
         peer: &mut Peer,
-        (result, (asked, answer)): Woken,
+        woken: Woken,
         clock: &mut impl FnMut() -> Duration,
     ) -> io::Result<bool> {
+        let (result, (asked, answer)) = (woken.batch, woken.near);
         let sub = peer.subscription.as_mut().expect("registered subscriber");
         let Some(session) = self.state.sessions.get_mut(&sub.id) else {
             sub.closed(&self.live, &peer.stream);
@@ -891,7 +913,8 @@ impl<S: Connection> Daemon<'_, S> {
             b.connection(result.is_ok(), now, &mut self.trace, id);
         }
         self.comments.answered(id, session, asked, answer);
-        let batch = match result {
+        session.failures.retain(|id| !woken.heard.contains(id));
+        let mut batch = match result {
             Ok(batch) => batch,
             Err(_) if sub.waits() => {
                 sub.invalidated = true;
@@ -902,6 +925,7 @@ impl<S: Connection> Daemon<'_, S> {
                 return Ok(false);
             }
         };
+        let failures = failures::take(session, &mut batch, sub.action == Action::Codex);
         let replay = session.unconfirmed;
         let lookup = |event, values: output::hints::Values<'_>| {
             if sub.action == Action::Codex {
@@ -924,11 +948,15 @@ impl<S: Connection> Daemon<'_, S> {
             .filter(|_| sub.action != Action::Codex)
             .map_or_else(BTreeSet::new, |root| self.names.news(id, &root));
         let news = self.comments.told(sub, &self.live, session);
-        let alone = !sub.names.is_empty() || news.wakes || (read && !news.text.is_empty());
+        let wakes = !sub.names.is_empty() || news.wakes || failures.wakes;
+        let alone = wakes || (read && !(news.text.is_empty() && failures.text.is_empty()));
         // On its own the news confirms nothing the service told.
         let said = said.or_else(|| {
-            let (keys, position) = (vec![], session.cursor);
-            alone.then(|| (String::new(), Batch { position, keys }))
+            let nothing = Batch {
+                position: session.cursor,
+                ..Batch::default()
+            };
+            alone.then(|| (String::new(), nothing))
         });
         let Some((mut text, batch)) = said else {
             if read {
@@ -941,7 +969,9 @@ impl<S: Connection> Daemon<'_, S> {
         };
         let session = &self.state.sessions[id];
         text.push_str(&names::said(&sub.names, &self.live, &self.state));
+        text.push_str(&failures.text);
         text.push_str(&news.text);
+        sub.failures = failures.heard;
         sub.comments = news.heard;
         if sub.labelled {
             // One listener for several sessions says which work each wake is for.
@@ -963,16 +993,8 @@ impl<S: Connection> Daemon<'_, S> {
         session.unconfirmed = true;
         session.printing = true;
         self.save()?;
-        self.trace.event(
-            if replay {
-                Event::Replay
-            } else {
-                Event::Received
-            },
-            now,
-            Some(id),
-            batch.position,
-        );
+        self.trace
+            .event(received(replay), now, Some(id), batch.position);
         let reply = sub.reply(&batch, text);
         sub.offered = Some(batch);
         let sent = send(&peer.stream, &reply).is_ok();

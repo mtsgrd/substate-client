@@ -2,11 +2,14 @@ use std::fs;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use super::{GitObserver, Observer, change_channel};
-use notify::{Event, EventKind, event::Flag};
+use super::{GitObserver, Observer, change_channel, is_read};
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::Flag};
 use substate_protocol::{Lines, WorkingSet};
 
 use crate::worktrees::{FILE, ORIGINAL, Repo, git};
+
+/// A loaded computer can tell of a file seconds after it changed.
+const LATE: Duration = Duration::from_secs(30);
 
 mod bases;
 mod labels;
@@ -630,14 +633,32 @@ mod live {
     fn reading_git_does_not_invalidate_the_scan() {
         let repo = Repo::new();
         let mut observer = repo.observe();
+        let (tx, events) = mpsc::channel();
+        let mut watcher = notify::recommended_watcher(tx).unwrap();
+        for dir in [&repo.linked, &observer.scan.checkout.common_dir] {
+            watcher.watch(dir, RecursiveMode::Recursive).unwrap();
+        }
+        // Events arrive in order but at any time, so a file written on each
+        // side of the scan bounds what it caused, however late that is told.
+        let until = |name: &str| {
+            repo.write(name, "");
+            let mut before = vec![];
+            loop {
+                let event: Event = events.recv_timeout(LATE).unwrap().unwrap();
+                if event.paths.iter().any(|path| path.ends_with(name)) {
+                    return before;
+                }
+                before.push(event);
+            }
+        };
+        until("begun");
         observer.rescan().unwrap();
-        assert_eq!(
-            observer
-                .scan
-                .changes
-                .rx
-                .recv_timeout(Duration::from_millis(300)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        );
+        let mut caused = until("done");
+        caused.retain(|event| {
+            !is_read(event)
+                && !event.need_rescan()
+                && !event.paths.iter().any(|path| path.ends_with("begun"))
+        });
+        assert_eq!(caused, []);
     }
 }

@@ -228,6 +228,13 @@ fn change_channel() -> (Trigger, Changes) {
     )
 }
 
+/// Git reads must not trigger another scan.
+fn is_read(event: &Event) -> bool {
+    !event.need_rescan()
+        && matches!(event.kind, EventKind::Access(access)
+            if access != AccessKind::Close(AccessMode::Write))
+}
+
 impl Trigger {
     fn signal(&self, gap: bool) -> io::Result<()> {
         if gap {
@@ -240,17 +247,8 @@ impl Trigger {
     }
 
     fn event(&self, event: notify::Result<Event>) {
-        let gap = match event {
-            Err(_) => true,
-            Ok(event) if event.need_rescan() => true,
-            // Git reads must not trigger another scan.
-            Ok(event) => match event.kind {
-                EventKind::Access(access) if access != AccessKind::Close(AccessMode::Write) => {
-                    return;
-                }
-                _ => false,
-            },
-        };
-        let _ = self.signal(gap);
+        if !event.as_ref().is_ok_and(is_read) {
+            let _ = self.signal(event.map_or(true, |event| event.need_rescan()));
+        }
     }
 }

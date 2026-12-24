@@ -6,6 +6,7 @@ mod codex;
 mod comments;
 mod daemon;
 mod discovery;
+mod failures;
 mod git_setup;
 mod groups;
 mod hints;
@@ -351,6 +352,7 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
         }
         ["comment", words @ .., "--session", name] => return comments::comment(words, name),
         ["comments", words @ .., "--session", name] => return comments::list(words, name),
+        ["fails", words @ .., "--session", name] => return failures::run(words, name),
         ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
         ["skills", words @ ..] => return skills::run(words),

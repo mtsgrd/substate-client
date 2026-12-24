@@ -68,7 +68,12 @@ pub fn expiry_report(position: u64) -> ReportId {
 /// ride along with the next change.
 #[must_use]
 pub fn batch(position: u64, keys: Vec<keys::Notice>) -> Option<Batch> {
-    let batch = Batch { keys, position };
+    let failures = vec![];
+    let batch = Batch {
+        keys,
+        position,
+        failures,
+    };
     batch.wakes().then_some(batch)
 }
 

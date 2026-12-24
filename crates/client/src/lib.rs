@@ -4,6 +4,7 @@ pub mod fixture;
 pub mod output;
 pub mod remote;
 pub mod report;
+pub mod verdict;
 pub mod workflow;
 
 use std::collections::VecDeque;

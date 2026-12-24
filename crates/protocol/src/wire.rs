@@ -111,6 +111,9 @@ pub enum Request {
     Comments {
         operation: crate::comments::Operation,
     },
+    Failures {
+        operation: crate::failures::Operation,
+    },
     Repository {
         operation: crate::github::Operation,
     },
@@ -137,6 +140,9 @@ pub enum Response {
     },
     Comments {
         comments: Vec<crate::comments::Comment>,
+    },
+    Failures {
+        answer: crate::failures::Answer,
     },
     Repository {
         records: Vec<crate::github::Record>,
@@ -190,6 +196,15 @@ impl Frame<Request> {
                 }
                 Response::Comments {
                     comments: service.comments(authenticated, operation)?,
+                }
+            }
+            Request::Failures { operation } => {
+                operation.validate()?;
+                if !matches!(authenticated.scope.audience, crate::Audience::Personal(_)) {
+                    return Err("test failures require a personal audience");
+                }
+                Response::Failures {
+                    answer: service.failures(authenticated, operation)?,
                 }
             }
             Request::Repository { operation } => Response::Repository {

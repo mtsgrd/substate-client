@@ -279,6 +279,18 @@ impl Store {
         self.position
     }
 
+    /// Whether a rule reads the key, or a watch of a session that isn't
+    /// `gone` names it. A pattern asks for whatever is there, so it keeps
+    /// no key in use.
+    pub fn uses(&self, key: &str, gone: &BTreeSet<SessionId>) -> bool {
+        let read = |rule: &Rule| rule.all.iter().any(|name| watches(name, key));
+        self.rules.values().any(read)
+            || self
+                .subscriptions
+                .iter()
+                .any(|(id, names)| !gone.contains(id) && names.contains(key))
+    }
+
     /// What each session watches.
     pub fn into_subscriptions(self) -> BTreeMap<SessionId, BTreeSet<String>> {
         self.subscriptions

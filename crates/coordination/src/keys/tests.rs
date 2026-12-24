@@ -27,6 +27,7 @@ fn active() -> BTreeMap<SessionId, WorkingSet> {
                 cherry_picks: Default::default(),
                 bases: BTreeMap::new(),
                 rebased: Default::default(),
+                landed: None,
                 pushed: false,
                 branch: None,
                 default_branch: None,

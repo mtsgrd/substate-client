@@ -31,6 +31,10 @@ fn fetching_a_rebased_landing_clears_work_without_moving_the_checkout() {
     assert!(after.files.is_empty());
     assert!(after.origins.is_empty() && after.bases.is_empty() && after.insertions.is_empty());
     assert_eq!(after.git.as_ref().unwrap().head, head);
+    assert_eq!(
+        (before.landed, after.landed.as_ref()),
+        (None, Some(&landed))
+    );
     assert_eq!(observer.rescan().unwrap(), after);
 
     // A rewritten comparison branch can lose the landing.

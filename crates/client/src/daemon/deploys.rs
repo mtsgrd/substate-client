@@ -4,7 +4,6 @@
 //! computer has a checkout. A held deploy rides along with the next wake.
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Stdio;
 use substate_protocol::{Batch, keys::Kind};
 
 /// Answers kept before starting over, far more than one day's deploys.
@@ -46,17 +45,7 @@ impl Deploys {
         if let Some(answer) = self.answers.get(&pair) {
             return Some(*answer);
         }
-        let status = substate_observation::git(root)
-            .args(["merge-base", "--is-ancestor", landed, commit])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ok()?;
-        let answer = match status.code()? {
-            0 => true,
-            1 => false,
-            _ => return None,
-        };
+        let answer = substate_observation::contains(root, landed, commit)?;
         if self.answers.len() >= KEPT {
             self.answers.clear();
         }
@@ -89,6 +78,7 @@ mod tests {
     fn deploy(commit: &str, live: bool, landed: &[&str]) -> Batch {
         let landed = landed.iter().map(|c| (*c).to_owned()).collect();
         Batch {
+            failures: vec![],
             position: 1,
             keys: vec![Notice {
                 position: 1,

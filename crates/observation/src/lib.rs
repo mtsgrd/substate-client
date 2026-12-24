@@ -9,8 +9,8 @@ mod worktrees;
 
 pub use fingerprints::{Fingerprints, HunkFingerprint};
 pub use git::{
-    Place, SetupIssue, anchor, default_branch, follow, git, hash_object, isolated_git, landed,
-    place, repository_name, setup_issue,
+    Place, SetupIssue, anchor, contains, default_branch, follow, git, hash_object, isolated_git,
+    landed, place, repository_name, run, setup_issue,
 };
 pub use names::{Clash, NameCheck, Other, Worktree};
 use std::io;

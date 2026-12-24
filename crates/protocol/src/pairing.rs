@@ -59,3 +59,31 @@ pub struct Approve {
 pub struct Grant {
     pub token: String,
 }
+
+/// A cloud container has no one to approve a code. It swaps a setup key for
+/// a short-lived token of its own, then renews that token without the key.
+pub const CLOUD: &str = "/pair/cloud";
+pub const RENEW: &str = "/pair/renew";
+/// The setup key's own header. A proxy outside the container can add it to
+/// every request to this host, where Authorization carries the run's token.
+pub const KEY: &str = "substate-key";
+
+/// Names the container's run. The same key and run are the same machine.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudRun {
+    pub run: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Renew {}
+
+#[derive(Serialize, Deserialize)]
+pub struct CloudGrant {
+    pub token: String,
+    /// Seconds until the token can only be renewed.
+    pub expires_in: u64,
+    /// Seconds until renewing it takes the setup key again.
+    pub renewable_for: u64,
+}

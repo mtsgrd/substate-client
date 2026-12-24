@@ -411,6 +411,18 @@ impl Remote {
         }
     }
 
+    pub fn failures(
+        &self,
+        id: &SessionId,
+        operation: substate_protocol::failures::Operation,
+    ) -> Result<substate_protocol::failures::Answer, &'static str> {
+        operation.validate()?;
+        match self.exchange(id, Request::Failures { operation })? {
+            Response::Failures { answer } => Ok(answer),
+            _ => Err("invalid test failures response"),
+        }
+    }
+
     /// A check result can only describe the exact commit requested.
     pub fn check_snapshot(
         &self,
@@ -510,6 +522,14 @@ impl Service for Remote {
         operation: substate_protocol::comments::Operation,
     ) -> Result<Vec<substate_protocol::comments::Comment>, &'static str> {
         Self::comments(self, &actor.session, operation)
+    }
+
+    fn failures(
+        &mut self,
+        actor: &Registration,
+        operation: substate_protocol::failures::Operation,
+    ) -> Result<substate_protocol::failures::Answer, &'static str> {
+        Self::failures(self, &actor.session, operation)
     }
 
     fn repository(

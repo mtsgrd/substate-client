@@ -109,6 +109,8 @@ fn trailer(message: &str) -> Option<&str> {
 #[derive(Default)]
 pub(in crate::git) struct Published {
     pub end: Option<String>,
+    /// The commit upstream that `end` landed as.
+    pub landed: Option<String>,
     pub paths: Origins,
     pub partial: Option<(String, BTreeSet<String>)>,
 }

@@ -307,6 +307,7 @@ mod tests {
             cherry_picks: Default::default(),
             bases: Default::default(),
             rebased: Default::default(),
+            landed: None,
             pushed: false,
             branch: None,
             default_branch: None,

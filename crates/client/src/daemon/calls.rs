@@ -22,15 +22,16 @@ pub(super) enum Answer {
 }
 
 pub(super) enum ForPeer {
-    /// What waits, and the comments where the session works.
     Batch(Woken),
     Records(Result<Vec<Record>, &'static str>),
 }
 
-pub(super) type Woken = (
-    Result<Option<Batch>, &'static str>,
-    (Near, Result<Vec<Comment>, &'static str>),
-);
+pub(super) struct Woken {
+    pub batch: Result<Option<Batch>, &'static str>,
+    pub near: (Near, Result<Vec<Comment>, &'static str>),
+    /// The news of failing tests the service now knows was heard.
+    pub heard: Vec<u64>,
+}
 
 pub(super) struct Done {
     pub registration: SessionId,

@@ -112,6 +112,7 @@ impl TestService {
         *self.pending.lock().unwrap() = Some((
             id.clone(),
             Batch {
+                failures: vec![],
                 position,
                 keys: vec![keys::Notice {
                     position,
@@ -764,9 +765,14 @@ fn a_stop_waits_for_the_calls_out() {
     });
 }
 
-fn nothing_near() -> (notes::Operation, Result<Vec<Comment>, &'static str>) {
+/// An answered wait with no comments near.
+fn woken(batch: Result<Option<Batch>, &'static str>) -> Woken {
     let (paths, heard) = (vec![], vec![]);
-    (notes::Operation::Near { paths, heard }, Ok(vec![]))
+    Woken {
+        batch,
+        near: (notes::Operation::Near { paths, heard }, Ok(vec![])),
+        heard: vec![],
+    }
 }
 
 #[test]
@@ -801,6 +807,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
         offered: None,
         names: BTreeSet::new(),
         comments: vec![],
+        failures: vec![],
         first: true,
         invalidated: true,
         subscribed: false,
@@ -818,7 +825,7 @@ fn a_peer_sets_no_deadline_while_the_service_answers_for_it() {
     );
     let (started, go) = service.hold("wait");
     let wait = |service: &mut dyn Service, actor: &Registration| service.wait(actor, 0);
-    let answer = |batch| Answer::Peer(1, ForPeer::Batch((batch, nothing_near())));
+    let answer = |batch| Answer::Peer(1, ForPeer::Batch(woken(batch)));
     let call = daemon
         .calls
         .start(&mut daemon.service, &actor, wait, answer);
@@ -1153,6 +1160,7 @@ fn changed(key: &str) -> Batch {
             messages: vec![],
             deploy: None,
         }],
+        failures: vec![],
         position: 10,
     }
 }
@@ -1519,6 +1527,7 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
             *service.pending.lock().unwrap() = Some((
                 actor,
                 Batch {
+                    failures: vec![],
                     position: 11,
                     keys: vec![keys::Notice {
                         position: 11,
@@ -1994,6 +2003,7 @@ fn a_deploy_wakes_a_session_only_with_work_it_landed() {
         *service.pending.lock().unwrap() = Some((
             actor.clone(),
             Batch {
+                failures: vec![],
                 position,
                 keys: vec![keys::Notice {
                     position,

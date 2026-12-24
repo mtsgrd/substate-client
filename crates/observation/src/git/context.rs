@@ -131,10 +131,10 @@ pub fn default_branch(dir: &Path) -> Option<String> {
     Comparison::Automatic.resolve(dir).ok()?.branch
 }
 
-/// Where the checked-out branch left the default branch.
-pub(crate) fn default_base(dir: &Path) -> Option<String> {
+/// Where `commit` left the default branch: itself, if it is on it.
+pub(crate) fn default_base(dir: &Path, commit: &str) -> Option<String> {
     let tip = Comparison::Automatic.resolve(dir).ok()?.base;
-    let base = optional_output(dir, &["merge-base", "HEAD", "--", &tip]).ok()??;
+    let base = optional_output(dir, &["merge-base", commit, "--", &tip]).ok()??;
     Some(utf8(&base).ok()?.trim_end().to_owned())
 }
 
@@ -234,7 +234,7 @@ fn tracking_head(dir: &Path, remote: &str, reference: &str) -> io::Result<Option
     Ok(commit_at(dir, tracking)?.filter(|oid| is_object_id(oid)))
 }
 
-fn commit_at(dir: &Path, reference: &str) -> io::Result<Option<String>> {
+pub(super) fn commit_at(dir: &Path, reference: &str) -> io::Result<Option<String>> {
     let oid = optional_output(
         dir,
         &[

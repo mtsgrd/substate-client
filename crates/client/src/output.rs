@@ -1,5 +1,6 @@
 //! Terminal output shared by direct CLI reads and tool delivery.
 pub mod comments;
+pub mod failures;
 pub mod hints;
 use hints::{Lookup, guidance};
 
@@ -503,7 +504,7 @@ pub fn wake_with(
     read: bool,
     lookup: &Lookup<'_>,
 ) -> Option<(String, Batch)> {
-    let Batch { keys, position } = batch;
+    let Batch { keys, position, .. } = batch;
     // What a session's advice and notes keys told is shown as itself; any
     // other key as its change. `told` numbers each entry and its key.
     let mut told = Vec::new();
@@ -589,6 +590,7 @@ pub fn wake_with(
     Some((
         text,
         Batch {
+            failures: vec![],
             keys: displayed,
             position,
         },

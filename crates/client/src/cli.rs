@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 const PROGRAM: &str = "substate";
 
 /// The commands under their headings, in the order `substate --help` lists them.
-const GROUPS: [(&str, &[&str]); 5] = [
+const GROUPS: [(&str, &[&str]); 6] = [
     ("Set up", &["track", "ignore", "login", "start", "end"]),
     (
         "Shared state",
@@ -20,6 +20,7 @@ const GROUPS: [(&str, &[&str]); 5] = [
         ],
     ),
     ("Comments on code", &["comment", "comments"]),
+    ("Failing tests", &["fails"]),
     ("Take turns", &["run"]),
     ("This machine", &["update", "skills", "daemon"]),
 ];
@@ -108,6 +109,21 @@ struct Judged {
     /// Delete it.
     #[arg(long)]
     delete: bool,
+}
+
+/// What to say of a failing test, besides that it fails.
+#[derive(Args)]
+#[group(multiple = false, requires = "test")]
+struct Seen {
+    /// You are fixing it, and why it fails.
+    #[arg(long, value_name = "CAUSE")]
+    fixing: Option<String>,
+    /// It passes for you now.
+    #[arg(long)]
+    passed: bool,
+    /// You no longer fix it.
+    #[arg(long)]
+    release: bool,
 }
 
 #[derive(Subcommand)]
@@ -212,7 +228,9 @@ enum Command {
     #[command(
         long_about = "List the keys people set, or every key PATTERN covers. 'substate/**' lists\n\
             what Substate knows: sessions, roles, queues and, with GitHub,\n\
-            substate/heads/BRANCH, substate/health/BRANCH and substate/checks/NAME."
+            substate/heads/BRANCH, substate/health/BRANCH and substate/checks/NAME.\n\
+            Without PATTERN, the keys of sessions gone for a week are left out unless\n\
+            something uses them. '**' covers those too."
     )]
     Keys {
         #[arg(value_name = "PATTERN")]
@@ -341,6 +359,32 @@ enum Command {
         /// List only those worth rewriting or deleting.
         #[arg(long, conflicts_with = "path")]
         review: bool,
+        #[command(flatten)]
+        session: Named,
+    },
+    /// Ask who else a test fails for
+    #[command(
+        long_about = "Ask who else TEST fails for, and record that you see it fail. The answer says\n\
+            whether the default branch has the failure, whether a fix has landed and who\n\
+            is fixing it. Without TEST, list what fails for someone now.\n\
+            \n\
+            \x20 substate fails TEST                   who else sees it?\n\
+            \x20 substate fails TEST --fixing \"WHY\"    you are fixing it, and why it fails\n\
+            \x20 substate fails TEST --passed          it passes for you now\n\
+            \n\
+            Give the name as the test runner prints it: only the same name matches.\n\
+            Substate gets that name and your commit, never the test's output. You are\n\
+            woken when a fix lands."
+    )]
+    Fails {
+        /// The test's name, as its runner prints it.
+        #[arg(value_name = "TEST")]
+        test: Option<String>,
+        #[command(flatten)]
+        seen: Seen,
+        /// The commit it ran on, as committed, if not this worktree as it is.
+        #[arg(long, value_name = "COMMIT", requires = "test", conflicts_with_all = ["fixing", "release"])]
+        at: Option<String>,
         #[command(flatten)]
         session: Named,
     },
@@ -591,6 +635,7 @@ impl Cli {
             | Command::Tell { .. }
             | Command::Comment { .. }
             | Command::Comments { .. }
+            | Command::Fails { .. }
             | Command::Mcp { .. }) => state(command, &mut word),
             Command::Run {
                 queue,
@@ -675,6 +720,31 @@ fn comments(command: Command, mut word: &mut dyn FnMut(&str)) {
     }
 }
 
+/// The words of the command for failing tests.
+fn fails(command: Command, mut word: &mut dyn FnMut(&str)) {
+    let Command::Fails {
+        test,
+        seen,
+        at,
+        session,
+    } = command
+    else {
+        unreachable!("fails is only called with its own command")
+    };
+    word("fails");
+    if let Some(test) = &test {
+        word(test);
+    }
+    flag(&mut word, "--fixing", seen.fixing.as_deref());
+    for (set, name) in [(seen.passed, "--passed"), (seen.release, "--release")] {
+        if set {
+            word(name);
+        }
+    }
+    flag(&mut word, "--at", at.as_deref());
+    flag(&mut word, "--session", Some(&session.session));
+}
+
 /// The shared-state commands' words.
 fn state(command: Command, mut word: impl FnMut(&str)) {
     let mut word = |text: &str| word(text);
@@ -752,6 +822,7 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
         command @ (Command::Comment { .. } | Command::Comments { .. }) => {
             comments(command, &mut word);
         }
+        command @ Command::Fails { .. } => fails(command, &mut word),
         Command::Tell { to, text, session } => {
             for part in ["tell", &to, &text.join(" "), "--session", &session.session] {
                 word(part);
@@ -1065,6 +1136,42 @@ mod tests {
             &["comment", "c41", "Text", "--keep", "--session", "s"][..],
             &["comment", "c41", "--keep", "--delete", "--session", "s"],
             &["comments", "src/", "--review", "--session", "s"],
+        ] {
+            let line = std::iter::once(PROGRAM).chain(line.iter().copied());
+            assert!(Cli::try_parse_from(line).is_err());
+        }
+    }
+
+    #[test]
+    fn a_failing_test_is_asked_about_or_said_one_thing_of() {
+        assert_eq!(
+            words(&[
+                "fails",
+                "a > b",
+                "--passed",
+                "--at",
+                "main",
+                "--session",
+                "s"
+            ]),
+            [
+                "fails",
+                "a > b",
+                "--passed",
+                "--at",
+                "main",
+                "--session",
+                "s"
+            ]
+        );
+        assert_eq!(
+            words(&["fails", "--session", "s"]),
+            ["fails", "--session", "s"]
+        );
+        for line in [
+            &["fails", "a", "--passed", "--release", "--session", "s"][..],
+            &["fails", "a", "--release", "--at", "main", "--session", "s"],
+            &["fails", "--passed", "--session", "s"],
         ] {
             let line = std::iter::once(PROGRAM).chain(line.iter().copied());
             assert!(Cli::try_parse_from(line).is_err());

@@ -144,6 +144,7 @@ pub(super) fn landing(root: &Path, pairs: &[(&str, &str)]) -> Option<super::pick
             break;
         }
         result.end = Some(local.into());
+        result.landed = Some(upstream.into());
     }
     (!result.paths.is_empty()).then_some(result)
 }
