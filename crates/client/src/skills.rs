@@ -13,6 +13,11 @@ const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.1.5
+    (
+        18650,
+        "2308e5601285bdfbec9adf036c5cdcf9554652ed3f4d9c28953cb1a09d849916",
+    ),
     // 0.1.4
     (
         18362,

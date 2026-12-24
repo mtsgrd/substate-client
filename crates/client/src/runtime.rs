@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use substate_client::remote::{
-    CHECKPOINT, DAEMON_LOCK, LOCAL, PREFIX_LEN, STARTUP_LOCK, configured, owner_only,
+    CHECKPOINT, DAEMON_LOCK, KEY_VARIABLE, LOCAL, PREFIX_LEN, STARTUP_LOCK, configured, owner_only,
     paired_repository, valid_prefix,
 };
 use substate_protocol::RepositoryId;
@@ -65,10 +65,8 @@ impl Home {
         let Ok((root, current)) = substate_observation::discover(env::current_dir()?) else {
             return Ok(home);
         };
-        if bare_start && home.path().canonicalize()?.starts_with(&root) {
-            return Err(io::Error::other(
-                "choose a private SUBSTATE_HOME outside the worktree",
-            ));
+        if bare_start {
+            home.outside(&root)?;
         }
         if let Some(first) = first {
             return home.route(&first, &current, false);
@@ -83,6 +81,16 @@ impl Home {
             return Ok(Self::open(path)?.embedded());
         }
         Ok(home)
+    }
+
+    /// Credentials never go where a commit could take them.
+    pub fn outside(&self, root: &std::path::Path) -> io::Result<()> {
+        if self.0.canonicalize()?.starts_with(root) {
+            return Err(io::Error::other(
+                "choose a private SUBSTATE_HOME outside the worktree",
+            ));
+        }
+        Ok(())
     }
 
     pub fn embedded(mut self) -> Self {
@@ -298,9 +306,16 @@ impl Home {
             })
             .env_clear()
             .envs(
-                ["SUBSTATE_FIXTURE", "SUBSTATE_MODE", "PATH", "HOME"]
-                    .into_iter()
-                    .filter_map(|name| env::var_os(name).map(|value| (name, value))),
+                [
+                    "SUBSTATE_FIXTURE",
+                    "SUBSTATE_MODE",
+                    "PATH",
+                    "HOME",
+                    // A container paused past its token's day joins again.
+                    KEY_VARIABLE,
+                ]
+                .into_iter()
+                .filter_map(|name| env::var_os(name).map(|value| (name, value))),
             )
             .env("SUBSTATE_HOME", &self.0)
             .current_dir("/")

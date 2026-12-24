@@ -1,7 +1,9 @@
 //! The machine token and its destination stay together. The operator's
 //! existing loopback configuration and paired machines use the same transport.
 mod analytics;
+mod cloud;
 pub use analytics::{UsageListener, record_usage};
+pub use cloud::{Environment, Join, KEY_VARIABLE, join, run as cloud_run};
 mod events;
 mod groups;
 mod login;
@@ -15,7 +17,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::{fs, io::BufReader, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use std::{
+    fs,
+    io::BufReader,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use substate_protocol::{
     Batch, Registration, RepositoryId, Service, SessionId, WorkingSet, checks,
     github::{Operation, Record},
@@ -45,6 +53,8 @@ pub const CHECKPOINT: &str = "live.json";
 pub const DAEMON_LOCK: &str = "daemon.lock";
 /// Serializes the CLI's cold starts of its daemon.
 pub const STARTUP_LOCK: &str = "startup.lock";
+/// Held by whoever joins with a cloud key or renews its token.
+const CLOUD_LOCK: &str = "cloud.lock";
 
 // Only private directories with this exact shape can coexist with a new pairing.
 pub const LOCAL: &str = "l-";
@@ -91,6 +101,9 @@ struct Machine {
     endpoint: Endpoint,
     token: String,
     repository: RepositoryId,
+    /// Set for a cloud container, whose token is replaced as it is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<cloud::Run>,
 }
 
 // Never take a URL from a checkout, challenge or environment variable.
@@ -113,15 +126,23 @@ impl Endpoint {
     }
 
     fn connect(&self) -> Transport {
+        self.connect_through(None, None)
+    }
+
+    /// `network` and the setup key are a cloud container's alone.
+    fn connect_through(&self, network: Option<&cloud::Network>, key: Option<String>) -> Transport {
         let (origin, roots) = match self {
-            Self::Hosted => (HOSTED.to_owned(), RootCerts::WebPki),
+            Self::Hosted => (
+                HOSTED.to_owned(),
+                network.map_or(RootCerts::WebPki, cloud::Network::roots),
+            ),
             Self::Local { port, certificate } => (
                 format!("https://127.0.0.1:{port}"),
                 RootCerts::from([Certificate::from_der(certificate).to_owned()]),
             ),
         };
         let agent = ureq::Agent::config_builder()
-            .proxy(None)
+            .proxy(network.and_then(cloud::Network::proxy))
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(3)))
             .tls_config(TlsConfig::builder().root_certs(roots).build())
@@ -130,6 +151,12 @@ impl Endpoint {
         Transport {
             agent,
             origin,
+            key,
+            refusal: if network.is_some() {
+                cloud::DENIED
+            } else {
+                PAIRING_DENIED
+            },
             denied: Arc::default(),
         }
     }
@@ -139,6 +166,9 @@ impl Endpoint {
 struct Transport {
     agent: ureq::Agent,
     origin: String,
+    key: Option<String>,
+    /// What a rejected credential says, and how to replace it.
+    refusal: &'static str,
     denied: Arc<AtomicBool>,
 }
 
@@ -151,16 +181,23 @@ impl Transport {
             ureq::Error::StatusCode(401)
                 if matches!(
                     endpoint,
-                    pairing::EXCHANGE | pairing::STREAM | pairing::SNAPSHOTS
+                    pairing::EXCHANGE
+                        | pairing::STREAM
+                        | pairing::SNAPSHOTS
+                        | pairing::CLOUD
+                        | pairing::RENEW
                 ) =>
             {
                 self.denied.store(true, Ordering::Relaxed);
-                PAIRING_DENIED
+                self.refusal
             }
             ureq::Error::StatusCode(404 | 405 | 501)
                 if matches!(endpoint, pairing::SNAPSHOTS | wire::SNAPSHOTS) =>
             {
                 "stream_unsupported"
+            }
+            ureq::Error::StatusCode(429) if endpoint == pairing::CLOUD => {
+                "too many containers use this cloud key. Create another under Cloud keys in Setup"
             }
             ureq::Error::StatusCode(429) => "too many requests. Try again later",
             ureq::Error::StatusCode(403) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
@@ -183,15 +220,16 @@ impl Transport {
         }
     }
 
-    fn send(
+    /// The outer error is this client's own: nothing was sent.
+    fn attempt(
         &self,
         endpoint: &str,
         request: &impl serde::Serialize,
         token: Option<&str>,
         stream: Option<&str>,
-    ) -> Result<ureq::http::Response<ureq::Body>, &'static str> {
+    ) -> Result<Result<Reply, ureq::Error>, &'static str> {
         if self.denied.load(Ordering::Relaxed) {
-            return Err(PAIRING_DENIED);
+            return Err(self.refusal);
         }
         let body = serde_json::to_vec(request).map_err(|_| "invalid request")?;
         let mut request = self
@@ -209,9 +247,23 @@ impl Transport {
                 | pairing::EXCHANGE
                 | pairing::STREAM
                 | pairing::SNAPSHOTS
+                | pairing::CLOUD
+                | pairing::RENEW
                 | GROUPS_PAIRED
         ) {
             request = request.header(wire::GUARD.0, wire::GUARD.1);
+        }
+        if endpoint == pairing::CLOUD
+            && let Some(key) = &self.key
+        {
+            request = request.header(pairing::KEY, key);
+        }
+        if matches!(endpoint, pairing::CLOUD | pairing::RENEW) {
+            // A container's first connection can start its proxy's tunnel.
+            request = request
+                .config()
+                .timeout_global(Some(Duration::from_secs(10)))
+                .build();
         }
         if let Some(accept) = stream {
             // Keep the handshake bounded but allow an indefinite response.
@@ -229,7 +281,7 @@ impl Transport {
                 .timeout_per_read(Some(Duration::from_secs(32)))
                 .build();
         }
-        request.send(&body).map_err(|e| self.failure(endpoint, &e))
+        Ok(request.send(&body))
     }
 
     fn post<T: serde::de::DeserializeOwned>(
@@ -238,49 +290,42 @@ impl Transport {
         request: &impl serde::Serialize,
         token: Option<&str>,
     ) -> Result<Option<T>, &'static str> {
-        let mut reply = self.send(endpoint, request, token, None)?;
+        let reply = self
+            .attempt(endpoint, request, token, None)?
+            .map_err(|e| self.failure(endpoint, &e))?;
         if endpoint == pairing::POLL && reply.status() == 202 {
             return Ok(None);
         }
-        if reply.status() != 200 {
-            return Err("unexpected service response");
-        }
-        let bytes = reply
-            .body_mut()
-            .with_config()
-            .limit(1024 * 1024)
-            .read_to_vec()
-            .map_err(|_| "invalid service response")?;
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| "invalid service response")
+        decode(reply).map(Some)
     }
+}
 
-    /// Open a stream of the media type `accept`, or none when the service
-    /// answers with anything but a 200 response of that type.
-    fn stream(
-        &self,
-        endpoint: &str,
-        request: &impl serde::Serialize,
-        token: &str,
-        accept: &str,
-    ) -> Result<Option<BufReader<ureq::BodyReader<'static>>>, &'static str> {
-        let response = self.send(endpoint, request, Some(token), Some(accept))?;
-        let streams = response.status() == 200
-            && response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(';').next())
-                == Some(accept);
-        Ok(streams.then(|| BufReader::new(response.into_body().into_reader())))
+type Reply = ureq::http::Response<ureq::Body>;
+
+fn decode<T: serde::de::DeserializeOwned>(mut reply: Reply) -> Result<T, &'static str> {
+    if reply.status() != 200 {
+        return Err("unexpected service response");
     }
+    let bytes = reply
+        .body_mut()
+        .with_config()
+        .limit(1024 * 1024)
+        .read_to_vec()
+        .map_err(|_| "invalid service response")?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid service response")
+}
+
+#[derive(Clone)]
+enum Access {
+    Fixed(String),
+    /// The home whose credential holds the run's token at the moment.
+    Cloud(PathBuf),
 }
 
 #[derive(Clone)]
 pub struct Remote {
     transport: Transport,
-    token: String,
+    access: Access,
     repository: Option<RepositoryId>,
 }
 
@@ -330,6 +375,18 @@ impl Remote {
 
     pub fn open(home: &Path) -> Result<Self, &'static str> {
         let (endpoint, token, repository) = match paired(home)? {
+            Some(Machine {
+                endpoint,
+                repository,
+                cloud: Some(run),
+                ..
+            }) => {
+                return Ok(Self {
+                    transport: endpoint.connect_through(Some(&run.network), cloud::key()),
+                    access: Access::Cloud(home.to_owned()),
+                    repository: Some(repository),
+                });
+            }
             Some(machine) => (machine.endpoint, machine.token, Some(machine.repository)),
             None => {
                 let port = private_file(home, PORT)?
@@ -346,13 +403,78 @@ impl Remote {
         validate_token(&token)?;
         Ok(Self {
             transport: endpoint.connect(),
-            token,
+            access: Access::Fixed(token),
             repository,
         })
     }
 
     pub fn pairing_denied(&self) -> bool {
         self.transport.denied.load(Ordering::Relaxed)
+    }
+
+    /// What a client whose access was refused says.
+    pub fn refusal(&self) -> &'static str {
+        self.transport.refusal
+    }
+
+    fn token(&self) -> Result<String, &'static str> {
+        match &self.access {
+            Access::Fixed(token) => Ok(token.clone()),
+            Access::Cloud(home) => self.transport.cloud_token(home, None),
+        }
+    }
+
+    /// The service ended this access on an open stream. A cloud run may
+    /// only have lapsed, so it asks before it gives up.
+    fn ended(&self) {
+        if let Access::Cloud(home) = &self.access {
+            let _ = self
+                .token()
+                .and_then(|token| self.transport.cloud_token(home, Some(&token)));
+        } else {
+            self.transport.denied.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn send(
+        &self,
+        endpoint: &str,
+        request: &impl serde::Serialize,
+        accept: Option<&str>,
+    ) -> Result<Reply, &'static str> {
+        let send = |token: &str| {
+            self.transport
+                .attempt(endpoint, request, Some(token), accept)
+        };
+        let token = self.token()?;
+        let reply = match (&self.access, send(&token)?) {
+            // Another process may have replaced the token meanwhile. A
+            // refused request did nothing, so it can go again.
+            (Access::Cloud(home), Err(ureq::Error::StatusCode(401))) => {
+                send(&self.transport.cloud_token(home, Some(&token))?)?
+            }
+            (_, reply) => reply,
+        };
+        reply.map_err(|e| self.transport.failure(endpoint, &e))
+    }
+
+    /// Open a stream of the media type `accept`, or none when the service
+    /// answers with anything but a 200 response of that type.
+    fn stream(
+        &self,
+        endpoint: &str,
+        request: &impl serde::Serialize,
+        accept: &str,
+    ) -> Result<Option<BufReader<ureq::BodyReader<'static>>>, &'static str> {
+        let response = self.send(endpoint, request, Some(accept))?;
+        let streams = response.status() == 200
+            && response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                == Some(accept);
+        Ok(streams.then(|| BufReader::new(response.into_body().into_reader())))
     }
 
     pub fn repository_id(&self) -> Option<&RepositoryId> {
@@ -364,9 +486,7 @@ impl Remote {
         endpoint: &str,
         request: &impl serde::Serialize,
     ) -> Result<T, &'static str> {
-        self.transport
-            .post(endpoint, request, Some(&self.token))?
-            .ok_or("unexpected service response")
+        decode(self.send(endpoint, request, None)?)
     }
 
     fn exchange(&self, id: &SessionId, request: Request) -> Result<Response, &'static str> {

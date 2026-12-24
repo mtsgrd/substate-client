@@ -1059,9 +1059,11 @@ pub fn run(home: Home) -> io::Result<()> {
         })
     } else {
         let mode = Mode::named(std::env::var("SUBSTATE_MODE").as_deref().ok());
+        let run = substate_client::remote::cloud_run(home.path());
         serve(home, clock, None, mode, |state| {
             let remote = Remote::new()?;
             state.bind_repository(remote.repository_id())?;
+            state.run = run;
             Ok(remote)
         })
     }
@@ -1141,6 +1143,10 @@ trait Connection: Service {
         false
     }
 
+    fn refusal(&self) -> &'static str {
+        PAIRING_DENIED
+    }
+
     /// A copy that calls from another thread, for a service outside this
     /// process: no session then waits on another's call.
     fn worker(&self) -> Option<Box<dyn Service + Send>> {
@@ -1173,6 +1179,10 @@ impl Connection for Remote {
 
     fn pairing_denied(&self) -> bool {
         Remote::pairing_denied(self)
+    }
+
+    fn refusal(&self) -> &'static str {
+        Remote::refusal(self)
     }
 
     fn worker(&self) -> Option<Box<dyn Service + Send>> {
@@ -1215,7 +1225,7 @@ fn deliver_pending(
             .is_some_and(crate::live::Binding::ending)
     });
     daemon.save()?;
-    let error = Reply::Error(PAIRING_DENIED.into());
+    let error = Reply::Error(daemon.service.refusal().into());
     for peer in peers {
         let _ = send(&peer.stream, &error);
     }

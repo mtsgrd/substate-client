@@ -40,6 +40,11 @@ Repeat start with the same session to update it. Never derive a title from
 a prompt, transcript or chat name. Use `--repository-name LABEL` for an
 explicit alias. Leave login and approval codes to the user.
 
+In a cloud container, `substate start` joins the workspace by itself when
+the environment has a cloud key, and a SessionStart hook may already have run
+it: use the session name it printed for `NAME`. If it says that no working
+cloud key is present, tell the user. Never ask for the key.
+
 ## Listen in the current tool
 
 Keep a background listener for your sessions, including between turns,

@@ -2,6 +2,7 @@
 mod args;
 mod base;
 mod cli;
+mod cloud;
 mod codex;
 mod comments;
 mod daemon;
@@ -302,11 +303,7 @@ fn login(words: &[&str]) -> io::Result<()> {
     }
     let (root, repository) = git_setup::checkout()?;
     let home = Home::base()?;
-    if home.path().canonicalize()?.starts_with(&root) {
-        return Err(io::Error::other(
-            "choose a private SUBSTATE_HOME outside the worktree",
-        ));
-    }
+    home.outside(&root)?;
     let home = home.for_repository(&repository)?;
     let lock = home.lock_file(substate_client::remote::DAEMON_LOCK)?;
     lock.try_lock()
@@ -343,6 +340,9 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
     let args = if json { &plain[..] } else { args };
     if !json && codex::intercept(args)? {
         return Ok(());
+    }
+    if args.first() == Some(&"start") {
+        cloud::join()?;
     }
     let mut request = match args {
         ["hints", words @ ..] => return hints::run(words),

@@ -2,7 +2,6 @@
 //! active sessions and next position under its stream lock.
 pub mod rows;
 pub mod sessions;
-mod upgrade;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +12,6 @@ use substate_protocol::keys::{
 };
 use substate_protocol::state::{Outcome, Rollout};
 use substate_protocol::{SessionId, Told, WorkingSet};
-pub use upgrade::upgrade;
 
 /// How many things a session's advice or notes key keeps, newest last.
 const TOLD: usize = 20;

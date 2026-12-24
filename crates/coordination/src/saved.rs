@@ -8,7 +8,8 @@ use std::sync::Arc;
 use substate_protocol::SessionId;
 
 /// Raise this when a row's form changes, or when what is already saved should be decided again
-/// under new rules. The server then replays its log once instead of reading the rows.
+/// under new rules. The server then replays what it keeps of its log once instead of reading the
+/// rows, which may forget who came first. To keep that, convert them.
 pub const VERSION: i32 = 1;
 
 /// Each session's row, as JSON, by its ID.

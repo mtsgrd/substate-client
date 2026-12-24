@@ -31,6 +31,7 @@ fn fresh(home: &Path) -> Result<(), &'static str> {
         // The counting values outlive a failed or repeated login: neither is a credential.
         if name != DAEMON_LOCK
             && name != STARTUP_LOCK
+            && name != super::CLOUD_LOCK
             && name != super::analytics::INSTALL
             && name != super::analytics::KEPT_ACCOUNT
             && name != super::TRACKING
@@ -173,6 +174,7 @@ fn finish(
             endpoint,
             token: grant.token,
             repository,
+            cloud: None,
         },
     )
 }
@@ -278,6 +280,7 @@ mod tests {
             token: "machine-grant".into(),
             endpoint: Endpoint::Hosted,
             repository: RepositoryId("local-original".into()),
+            cloud: None,
         };
         install(home, &machine).unwrap();
         let path = home.join(PAIRED);
@@ -289,7 +292,7 @@ mod tests {
         machine.token = "replacement".into();
         assert!(install(home, &machine).is_err());
         let remote = Remote::open(home).unwrap();
-        assert!(remote.token == "machine-grant");
+        assert!(remote.token().unwrap() == "machine-grant");
         assert_eq!(remote.repository_id(), Some(&machine.repository));
         assert_eq!(remote.transport.origin, "https://substate.dev");
         fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();

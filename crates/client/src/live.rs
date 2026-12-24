@@ -19,6 +19,23 @@ pub(super) fn unique_id() -> Result<String, &'static str> {
     random_id().ok_or("cannot generate local identity")
 }
 
+/// A rebuilt container has lost its checkpoint. The run it belongs to still
+/// names the same registration, so it never waits behind its own old one.
+fn cloud_id(run: &str, root: &Path, name: &SessionId) -> String {
+    let mut input = ring::digest::Context::new(&ring::digest::SHA256);
+    for part in [
+        run.as_bytes(),
+        root.as_os_str().as_encoded_bytes(),
+        name.0.as_bytes(),
+    ] {
+        input.update(part);
+        input.update(&[0]);
+    }
+    let digest = input.finish();
+    let id = digest.as_ref().first_chunk().copied().unwrap_or_default();
+    format!("{:032x}", u128::from_be_bytes(id))
+}
+
 /// What the service answered to a registration's own call.
 pub enum Answer {
     Reported {
@@ -562,7 +579,10 @@ impl Live {
             audience: Audience::Personal(person.clone()),
         };
         let actor = Registration {
-            session: SessionId(unique_id()?),
+            session: SessionId(match &state.run {
+                Some(run) => cloud_id(run, &root, id),
+                None => unique_id()?,
+            }),
             scope: scope.clone(),
             person,
             machine: MachineId("local".into()),
@@ -843,4 +863,20 @@ fn file_marks_only_place_known_ranges_on_an_unchanged_common_base() {
     view.include(&baseline, &peer, path);
     assert_eq!(view.unplaced, 3);
     assert_eq!(view.ranges.len(), 1);
+}
+
+#[test]
+fn a_cloud_registration_is_the_same_only_for_its_run_checkout_and_name() {
+    let id = |run, root, name: &str| cloud_id(run, Path::new(root), &SessionId(name.into()));
+    let first = id("run-1", "/repo", "login");
+    assert_eq!(first, id("run-1", "/repo", "login"));
+    assert_eq!(first.len(), 32);
+    for other in [
+        id("run-2", "/repo", "login"),
+        id("run-1", "/linked", "login"),
+        id("run-1", "/repo", "billing"),
+        id("run-1/", "repo", "login"),
+    ] {
+        assert_ne!(first, other);
+    }
 }

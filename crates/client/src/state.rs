@@ -61,6 +61,9 @@ pub struct State {
     // Reloaded from the machine credential, independent of start and live.json.
     #[serde(skip)]
     paired: Option<RepositoryId>,
+    /// The cloud container's run, which its registrations are named after.
+    #[serde(skip)]
+    pub run: Option<String>,
     pub step: usize,
     pub sessions: BTreeMap<SessionId, Session>,
     #[serde(skip)]
@@ -72,6 +75,7 @@ impl State {
         Self {
             scope: scenario.map(|s| s.scope.clone()),
             paired: None,
+            run: None,
             step: 0,
             sessions: BTreeMap::new(),
             idle_floor: now,
@@ -198,6 +202,7 @@ mod tests {
             paired: None,
             step: 0,
             sessions: BTreeMap::new(),
+            run: None,
             idle_floor: now,
         };
         assert_eq!(state.until_exit(now), Some(IDLE_TIMEOUT));

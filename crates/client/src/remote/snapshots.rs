@@ -1,6 +1,6 @@
 //! One exact query per authenticated response. The viewer controls reconnect
 //! and cancellation independently of the daemon's advice stream.
-use super::{EventStream, Remote, checks, keys, pairing, wire};
+use super::{Access, EventStream, Remote, checks, keys, pairing, wire};
 use serde::Deserialize;
 use std::io::{self, BufRead, Read};
 
@@ -19,12 +19,14 @@ enum Line {
 
 const INVALID: &str = "invalid status stream";
 const DOWN: &str = "service unavailable";
+const ENDED: &str = "machine access ended";
 
 fn decode(query: &wire::Selector, line: &[u8]) -> Result<Update, &'static str> {
     use wire::{Frame::V1, Response, Selector};
     match (query, serde_json::from_slice(line).map_err(|_| INVALID)?) {
         (_, Line::Failure { error: 503 }) => Err(DOWN),
-        (_, Line::Failure { error: 401 | 403 }) => Err("machine access denied"),
+        (_, Line::Failure { error: 401 }) => Err(ENDED),
+        (_, Line::Failure { error: 403 }) => Err("machine access denied"),
         (_, Line::Failure { error: 413 }) => Err("request exceeds service limits"),
         (Selector::Status(key), Line::Snapshot(V1(Response::Keys { records }))) => {
             Remote::validate_status(key, true, records)
@@ -74,8 +76,7 @@ impl Remote {
             wire::SNAPSHOTS
         };
         let mut input = self
-            .transport
-            .stream(endpoint, viewer, &self.token, wire::NDJSON)?
+            .stream(endpoint, viewer, wire::NDJSON)?
             .ok_or("stream_unsupported")?;
         let mut frame = Vec::new();
         loop {
@@ -89,7 +90,19 @@ impl Remote {
             if count == 0 || !frame.ends_with(b"\n") {
                 return Err(if count as u64 == MAX { INVALID } else { DOWN });
             }
-            if !frame.trim_ascii().is_empty() && !emit(decode(&viewer.selector, &frame)?) {
+            if frame.trim_ascii().is_empty() {
+                continue;
+            }
+            let update = decode(&viewer.selector, &frame).map_err(|message| {
+                // A snapshot stream ends with the token that opened it. The
+                // next one shows whether the run itself has ended.
+                if message == ENDED && matches!(self.access, Access::Cloud(_)) {
+                    DOWN
+                } else {
+                    message
+                }
+            })?;
+            if !emit(update) {
                 return Ok(());
             }
         }

@@ -159,6 +159,7 @@ enum Command {
         long_about = "Start a session in this worktree and report overlapping edits. With no\n\
             pairing, work stays in memory on this machine. In a paired repository,\n\
             tracked paths, line ranges and Git metadata go to your workspace.\n\
+            A cloud container with a cloud key joins your workspace by itself.\n\
             \n\
             Without --session, the checkout gets a session of its own. Repeat start to\n\
             change its labels: leave a flag out to keep its value, or pass \"\" to clear\n\

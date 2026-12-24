@@ -3,7 +3,6 @@
 use super::{Remote, pairing, wire};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::Ordering;
 use substate_protocol::SessionId;
 
 pub(super) const STALE: &str = "stream requires fresh reports";
@@ -40,8 +39,7 @@ impl Remote {
         endpoint: &str,
         request: &impl serde::Serialize,
     ) -> Result<impl BufRead, &'static str> {
-        self.transport
-            .stream(endpoint, request, &self.token, "text/event-stream")?
+        self.stream(endpoint, request, "text/event-stream")?
             .ok_or("expected an event stream")
     }
 
@@ -66,7 +64,7 @@ impl Remote {
             Err(message) => return Err(io::Error::other(message)),
         };
         if revoked(input, &mut sink)? && paired {
-            self.transport.denied.store(true, Ordering::Relaxed);
+            self.ended();
         }
         Ok(())
     }
@@ -133,14 +131,14 @@ mod tests {
     }
 
     fn fixture(paired: bool) -> (Remote, TcpListener) {
-        use crate::remote::Endpoint;
+        use crate::remote::{Access, Endpoint};
         use substate_protocol::RepositoryId;
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut transport = Endpoint::Hosted.connect();
         transport.origin = format!("http://{}", server.local_addr().unwrap());
         let client = Remote {
             transport,
-            token: "fixture".into(),
+            access: Access::Fixed("fixture".into()),
             repository: paired.then(|| RepositoryId("local".into())),
         };
         (client, server)
