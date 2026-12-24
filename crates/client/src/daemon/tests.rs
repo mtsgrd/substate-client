@@ -1388,6 +1388,12 @@ fn registration_lookup_only_reads_the_existing_worktree_registration() {
     let calls = service.waits.load(Ordering::Relaxed);
     assert_eq!(lookup(&repo.main.join("src")).unwrap(), actor.0);
     assert!(lookup(&repo.linked).is_err());
+    let only = |dir: &Path| {
+        let checkout = substate_observation::discover(dir).unwrap();
+        server.send(Request::OnlySession { checkout }).unwrap()
+    };
+    assert_eq!(only(&repo.main), actor.0);
+    assert_eq!(only(&repo.linked), "");
     assert!(checkpoint() == before);
     assert_eq!(service.waits.load(Ordering::Relaxed), calls);
     assert!(service.key_calls.lock().unwrap().is_empty());
@@ -2294,4 +2300,23 @@ fn a_disputed_comment_is_shown_and_wakes_no_one() {
             "an author hears nothing of its own"
         );
     });
+}
+
+#[test]
+fn a_computers_name_is_offered_until_taken_and_not_forever() {
+    let attempts = |taken_at: usize| {
+        let (mut tries, mut slept) = (0, vec![]);
+        super::persist(
+            [2, 10],
+            |pause| slept.push(pause.as_secs()),
+            || {
+                tries += 1;
+                if tries == taken_at { Ok(()) } else { Err(()) }
+            },
+        );
+        (tries, slept)
+    };
+    assert_eq!(attempts(1), (1, vec![]));
+    assert_eq!(attempts(2), (2, vec![2]));
+    assert_eq!(attempts(9), (3, vec![2, 10]));
 }

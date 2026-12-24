@@ -3,7 +3,10 @@
 use super::{EventStream, Remote, events::next_event};
 use std::io::{self, BufRead};
 use std::sync::mpsc;
-use substate_protocol::groups::{self, Group, Request};
+use substate_protocol::{
+    SessionId,
+    groups::{self, Group, Request},
+};
 
 impl Remote {
     fn group_endpoint(&self) -> &'static str {
@@ -29,12 +32,14 @@ impl Remote {
         name: &str,
         limit: u32,
         job: &str,
+        session: Option<SessionId>,
         waiting: impl FnOnce() + Send + 'static,
     ) -> io::Result<EventStream> {
         let request = Request::Run {
             name: name.into(),
             limit,
             job: job.into(),
+            session,
         };
         request.validate().map_err(io::Error::other)?;
         let (sender, receiver) = mpsc::sync_channel(0);

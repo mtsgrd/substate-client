@@ -419,15 +419,16 @@ impl Remote {
 
     /// Tell the service this computer's hostname, for the list its owner
     /// revokes from. A cloud run goes by its key's name instead. Nothing
-    /// depends on the answer, and an older service has none.
-    pub fn introduce(&self) {
+    /// waits for the answer, and an older service has none.
+    pub fn introduce(&self) -> Result<(), &'static str> {
         if self.repository.is_some()
             && matches!(self.access, Access::Fixed(_))
             && let Ok(host) = rustix::system::uname().nodename().to_str()
             && let Some(computer) = pairing::Computer::from_hostname(host)
         {
-            let _ = self.send(pairing::NAME, &computer, None);
+            self.send(pairing::NAME, &computer, None)?;
         }
+        Ok(())
     }
 
     pub fn pairing_denied(&self) -> bool {

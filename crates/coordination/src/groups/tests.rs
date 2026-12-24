@@ -14,6 +14,7 @@ fn run_in(name: &str, limit: u32, n: usize) -> Request {
         name: name.into(),
         limit,
         job: job(n),
+        session: None,
     }
 }
 
@@ -179,4 +180,27 @@ fn capacity_bounds_fail_closed_and_free_up_after_completion() {
     );
     w.apply(&runner(), &run_in("deploy", 1, 0)).unwrap();
     assert_eq!(w.list()[0].jobs.len(), MAX_JOBS - MAX_GROUPS + 1);
+}
+
+#[test]
+fn a_job_is_dated_by_when_it_started_waiting_then_running() {
+    let mut w = queue(1, 2);
+    let since = |w: &Workspace| {
+        w.entries("deploy")
+            .iter()
+            .map(|e| e.since)
+            .collect::<Vec<_>>()
+    };
+    w.stamp(10);
+    w.stamp(20);
+    assert_eq!(since(&w), [Some(10), Some(10)]);
+    w.apply(&runner(), &finish(1)).unwrap();
+    w.stamp(30);
+    assert_eq!(since(&w), [Some(30)]);
+    // Nobody saw it stop, so it is still as old as its start.
+    w.disconnect(&runner(), "deploy", &job(2), Delivery::Possible)
+        .unwrap();
+    w.stamp(40);
+    assert_eq!(since(&w), [Some(30)]);
+    assert!(w.entries("other").is_empty());
 }

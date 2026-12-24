@@ -136,7 +136,8 @@ pub fn pair(
     if result.is_ok()
         && let Ok(remote) = super::Remote::open(home)
     {
-        remote.introduce();
+        // The daemon says it again when it starts.
+        let _ = remote.introduce();
     }
     if super::analytics::analytics_enabled() {
         if result.is_ok()

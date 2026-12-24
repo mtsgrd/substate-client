@@ -200,10 +200,12 @@ mod tests {
     fn group_admission_keeps_its_stream_open_through_finish_on_both_routes() {
         let name = "staging".to_owned();
         let job = "ab".repeat(16);
+        let session = substate_protocol::SessionId("task".into());
         let run = Request::Run {
             name: name.clone(),
             limit: 2,
             job: job.clone(),
+            session: Some(session.clone()),
         };
         let finish = Request::Finish {
             name: name.clone(),
@@ -217,7 +219,8 @@ mod tests {
                 groups::OPERATOR
             };
             std::thread::scope(|scope| {
-                let admission = scope.spawn(|| client.admit(&name, 2, &job, || {}));
+                let admission =
+                    scope.spawn(|| client.admit(&name, 2, &job, Some(session.clone()), || {}));
                 let mut stream = receive(&server, route, paired, true, &run);
                 stream.write_all(HEADERS).unwrap();
                 if paired {
@@ -251,11 +254,12 @@ mod tests {
             name: "test".into(),
             limit: 1,
             job: "11".repeat(16),
+            session: None,
         };
         for missing in [true, false] {
             let (client, server) = fixture(true);
             let entry =
-                std::thread::spawn(move || client.admit("test", 1, &"11".repeat(16), || {}));
+                std::thread::spawn(move || client.admit("test", 1, &"11".repeat(16), None, || {}));
             let mut stream = receive(&server, groups::PAIRED, true, true, &request);
             if missing {
                 stream

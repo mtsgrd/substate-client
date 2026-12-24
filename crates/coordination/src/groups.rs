@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use substate_protocol::{
-    MachineId,
+    MachineId, SessionId,
     groups::{Group, Job, Request, State},
     keys::BuiltIn,
 };
@@ -29,9 +29,16 @@ struct Queue {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Entry {
-    job: Job,
-    machine: MachineId,
+pub struct Entry {
+    pub job: Job,
+    pub machine: MachineId,
+    /// The session it runs for, where its runner knew of one.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// When it started waiting or running. One that lost contact keeps when
+    /// it started, as nothing says when it stopped.
+    #[serde(default)]
+    pub since: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +57,20 @@ impl Workspace {
                 jobs: queue.entries.iter().map(|e| e.job.clone()).collect(),
             })
             .collect()
+    }
+
+    /// A queue's jobs with who runs them, for the people they are shown to.
+    pub fn entries(&self, name: &str) -> &[Entry] {
+        self.groups.get(name).map_or(&[], |queue| &queue.entries)
+    }
+
+    /// Date every job whose state changed since the last call.
+    pub fn stamp(&mut self, now: i64) {
+        for queue in self.groups.values_mut() {
+            for entry in &mut queue.entries {
+                entry.since.get_or_insert(now);
+            }
+        }
     }
 
     /// Each queue's built-in key, by name. A queue with no jobs is gone.
@@ -87,7 +108,12 @@ impl Workspace {
     pub fn apply(&mut self, machine: &MachineId, request: &Request) -> Result<(), &'static str> {
         request.validate()?;
         match request {
-            Request::Run { name, limit, job } => {
+            Request::Run {
+                name,
+                limit,
+                job,
+                session,
+            } => {
                 let mut count = 0;
                 for queue in self.groups.values() {
                     if queue.entries.iter().any(|e| e.job.id == *job) {
@@ -112,6 +138,8 @@ impl Workspace {
                         state: State::Waiting,
                     },
                     machine: machine.clone(),
+                    session: session.clone(),
+                    since: None,
                 });
                 queue.promote();
             }
@@ -225,6 +253,7 @@ impl Queue {
             }
             if entry.job.state == State::Waiting {
                 entry.job.state = State::Running;
+                entry.since = None;
                 occupied += 1;
             }
         }

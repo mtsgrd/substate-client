@@ -83,6 +83,10 @@ enum Request {
         id: SessionId,
         checkout: (PathBuf, substate_protocol::RepositoryId),
     },
+    /// The one session of a worktree, as text, or nothing.
+    OnlySession {
+        checkout: (PathBuf, substate_protocol::RepositoryId),
+    },
     Session {
         #[serde(default)]
         guard: Option<SessionId>,

@@ -627,6 +627,11 @@ impl<S: Connection> Daemon<'_, S> {
         Ok(None)
     }
 
+    fn only_session(&self, checkout: &(PathBuf, substate_protocol::RepositoryId)) -> Reply {
+        let session = crate::live::Binding::only_session(&self.state, checkout);
+        Reply::Text(session.map_or_else(String::new, |id| id.0))
+    }
+
     fn command(
         &mut self,
         peer: &mut Peer,
@@ -662,6 +667,7 @@ impl<S: Connection> Daemon<'_, S> {
                 let session = crate::live::Binding::worktree_session(&self.state, &id, &checkout)?;
                 return Ok(Some(Reply::Text(session.0)));
             }
+            Request::OnlySession { checkout } => return Ok(Some(self.only_session(&checkout))),
             Request::FileView {
                 id,
                 checkout,
@@ -1188,11 +1194,28 @@ trait Connection: Service {
 
 impl Connection for FakeService<'_> {}
 
+/// Try once, then again after each pause in seconds until it succeeds.
+fn persist<E>(
+    pauses: impl IntoIterator<Item = u64>,
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut() -> Result<(), E>,
+) {
+    for pause in pauses {
+        if attempt().is_ok() {
+            return;
+        }
+        sleep(Duration::from_secs(pause));
+    }
+    let _ = attempt();
+}
+
 impl Connection for Remote {
-    // On its own thread: no session waits for it.
+    // On its own thread: no session waits for it. Every session reconnects
+    // as the daemon starts, so a busy service may refuse the first attempts.
     fn introduce(&self) {
         let remote = self.clone();
-        let _ = std::thread::Builder::new().spawn(move || remote.introduce());
+        let _ = std::thread::Builder::new()
+            .spawn(move || persist([2, 10, 60, 300], std::thread::sleep, || remote.introduce()));
     }
 
     fn listen_usage(&self, home: &Home) -> Option<UsageListener> {

@@ -246,6 +246,20 @@ impl Binding {
         Ok(binding.actor.session.clone())
     }
 
+    /// The session of a worktree that has exactly one.
+    pub fn only_session(
+        state: &State,
+        (root, repository): &(PathBuf, substate_protocol::RepositoryId),
+    ) -> Option<SessionId> {
+        let mut here = state
+            .sessions
+            .values()
+            .filter_map(|s| s.binding.as_ref())
+            .filter(|b| !b.ending() && &b.root == root && &b.actor.scope.repository == repository);
+        let only = here.next()?;
+        here.next().is_none().then(|| only.actor.session.clone())
+    }
+
     pub fn recover(&mut self) {
         self.run.recovering = true;
     }

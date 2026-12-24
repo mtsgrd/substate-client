@@ -1,6 +1,9 @@
-//! No session is needed to run a command. A queue lives in the store of the
+//! No session is needed to run a command. Where the worktree has one, the queue
+//! says the job is its. A queue lives in the store of the
 //! repository this computer is paired in, beside its keys.
-use crate::{HELP, Home, args::number, fixture_mode, live::unique_id};
+use crate::{
+    HELP, Home, args::number, fixture_mode, live::unique_id, registration::only_session_here,
+};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::process::ExitStatusExt;
@@ -65,7 +68,8 @@ pub fn run(flags: &[&str], command: &[OsString]) -> io::Result<i32> {
             let job = unique_id().map_err(io::Error::other)?;
             let remote = workspace()?;
             let queue = name.to_owned();
-            let _stream = remote.admit(name, limit, &job, move || {
+            let session = only_session_here();
+            let _stream = remote.admit(name, limit, &job, session, move || {
                 eprintln!("substate: waiting for a slot in queue {queue}");
             })?;
             // On stderr, so the command's own output stays its own. The ID is

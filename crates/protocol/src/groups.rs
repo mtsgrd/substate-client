@@ -1,7 +1,7 @@
 //! A queue limits how many jobs run at once in one store. No process
 //! arguments or caller-selected store cross the wire: the store is the
 //! authenticated machine's, for the repository it was paired in.
-use crate::keys::validate_key;
+use crate::{SessionId, keys::validate_key};
 use serde::{Deserialize, Serialize};
 
 pub const OPERATOR: &str = "/v1/workspace/groups";
@@ -20,6 +20,9 @@ pub enum Request {
         name: String,
         limit: u32,
         job: String,
+        /// The session it runs for, where the runner knows of one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
     },
     Finish {
         name: String,
@@ -74,8 +77,19 @@ pub fn validate_job(job: &str) -> Result<(), &'static str> {
 impl Request {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
-            Self::Run { name, limit, job } => {
+            Self::Run {
+                name,
+                limit,
+                job,
+                session,
+            } => {
                 validate_limit(*limit)?;
+                if session
+                    .as_ref()
+                    .is_some_and(|id| id.0.is_empty() || id.0.len() > 128)
+                {
+                    return Err("invalid session ID");
+                }
                 validate_name(name)?;
                 validate_job(job)
             }
@@ -114,6 +128,7 @@ fn jobs_carry_only_the_group_limit_and_opaque_id() {
         name: "deploy/staging".into(),
         limit,
         job,
+        session: None,
     };
     assert!(run("ab".repeat(16), 1).validate().is_ok());
     assert!(run("ab".repeat(16), 0).validate().is_err());
