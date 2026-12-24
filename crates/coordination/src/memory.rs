@@ -142,6 +142,14 @@ impl Service for Memory {
         if let Some((position, accepted)) = stream.accepted.get(&key) {
             return retry(*position, accepted, &work);
         }
+        if let Some(latest) = stream.active.get(&actor.session)
+            && work.repeats(latest)
+            && let Some((position, _)) = stream
+                .accepted
+                .get(&(actor.session.clone(), latest.report.clone()))
+        {
+            return Ok(*position);
+        }
         let position = stream.position.checked_add(1).ok_or(EXHAUSTED)?;
         stream.position = position;
 

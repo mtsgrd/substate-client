@@ -144,6 +144,18 @@ pub struct Rebased {
 }
 
 impl WorkingSet {
+    /// Whether this says just what `earlier` did, but for the report's ID. A
+    /// session reports again when it reconnects, in case it was ended
+    /// meanwhile. Where it wasn't, that report changes nothing.
+    #[must_use]
+    pub fn repeats(&self, earlier: &Self) -> bool {
+        *earlier
+            == Self {
+                report: earlier.report.clone(),
+                ..self.clone()
+            }
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if let Some(name) = &self.repository_name {
             validate_repository_name(name)?;
@@ -367,6 +379,7 @@ impl Batch {
             told,
             messages: Vec::new(),
             deploy: None,
+            standing: false,
         })
         .collect();
         Self {

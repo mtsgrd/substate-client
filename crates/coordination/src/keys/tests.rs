@@ -62,6 +62,7 @@ fn subscribe(key: &str) -> Operation {
     Operation::Subscribe {
         keys: vec![key.into()],
         heard: vec![],
+        read: Default::default(),
         once: false,
     }
 }
@@ -205,6 +206,7 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
                 told: vec![],
                 messages: vec![],
                 deploy: None,
+                standing: false,
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -235,6 +237,7 @@ fn a_key_holds_any_json_and_tells_its_watchers() {
         Operation::Subscribe {
             keys: vec![KEY.into()],
             heard: vec![],
+            read: Default::default(),
             once: false,
         },
         1,
@@ -335,6 +338,7 @@ fn a_watch_covers_a_prefix_and_first_tells_what_a_key_already_holds() {
     let watch = |keys: &[&str]| Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
         heard: vec![],
+        read: Default::default(),
         once: false,
     };
     // A late watcher hears the current value once, at the position it began.
@@ -382,6 +386,7 @@ fn watch(keys: &[&str], once: bool) -> Operation {
     Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
         heard: vec![],
+        read: Default::default(),
         once,
     }
 }
@@ -463,6 +468,7 @@ fn rearm(keys: &[&str], heard: &[&str]) -> Operation {
     Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
         heard: heard.iter().map(|key| (*key).into()).collect(),
+        read: Default::default(),
         once: false,
     }
 }
@@ -499,6 +505,29 @@ fn a_heard_key_is_no_longer_watched_unless_named_again() {
     // A change it was never told is said when it watches again.
     store.run("b", rearm(&["checks/*"], &[]), 11);
     assert_eq!(told(&store, "b", 19), ["checks/unit"]);
+}
+
+#[test]
+fn a_first_watch_says_what_a_key_holds_unless_the_session_read_it() {
+    let mut store = Store::default();
+    store.one("a", named(KEY, "running"), 1);
+    store.one("a", named("checks/unit", "passed"), 2);
+    let watch = |version| Operation::Subscribe {
+        keys: vec![KEY.into(), "checks/*".into()],
+        heard: vec![],
+        read: [(KEY.into(), version)].into(),
+        once: false,
+    };
+    store.run("b", watch(1), 3);
+    assert_eq!(told(&store, "b", 0), ["checks/unit"]);
+    assert!(store.notices(&id("b"), 0)[0].standing);
+    // It hears the next change, as one.
+    store.one("a", named(KEY, "ready"), 4);
+    assert_eq!(told(&store, "b", 13), [KEY]);
+    assert!(!store.notices(&id("b"), 13)[0].standing);
+    // One made between the read and the watch is still told.
+    store.run("c", watch(1), 5);
+    assert_eq!(told(&store, "c", 0), ["checks/unit", KEY]);
 }
 
 const READY: &str = "release/ready";

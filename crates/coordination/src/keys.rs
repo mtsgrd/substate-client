@@ -212,7 +212,9 @@ impl Entry {
             return None;
         }
         let fresh = self.position > after;
-        let (position, kind) = if fresh && self.changed.contains(id) {
+        let changed = fresh && self.changed.contains(id);
+        let standing = !changed && introduced.is_some();
+        let (position, kind) = if changed {
             (self.position, Kind::Changed)
         } else if fresh && self.noted.contains(id) {
             (self.position, Kind::Noted)
@@ -246,6 +248,7 @@ impl Entry {
             told,
             messages,
             deploy: None,
+            standing,
         })
     }
 
@@ -495,7 +498,12 @@ impl Store {
             _ if !ctx.active.contains_key(actor) => Err("inactive session"),
             // A watch adds to what the session watches. A name stays until
             // the session has heard a change under it, or unwatches or ends.
-            Operation::Subscribe { keys, heard, once } => {
+            Operation::Subscribe {
+                keys,
+                heard,
+                read,
+                once,
+            } => {
                 let finished = self.finish(actor, &keys, &heard);
                 if keys.is_empty() {
                     if finished {
@@ -524,8 +532,9 @@ impl Store {
                     for (key, entry) in &mut self.entries {
                         let own =
                             entry.source.kind == Writer::Session && entry.source.id == actor.0;
-                        let told =
-                            entry.changed.contains(actor) || entry.introduced.contains_key(actor);
+                        let told = entry.changed.contains(actor)
+                            || entry.introduced.contains_key(actor)
+                            || read.get(key) == Some(&entry.version);
                         if watches(pattern, key) && !own && !told && !entry.cleared() {
                             entry.introduced.insert(actor.clone(), ctx.position);
                             if old.contains(key) {

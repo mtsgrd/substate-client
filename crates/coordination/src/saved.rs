@@ -160,6 +160,7 @@ mod tests {
             let mut reloaded = Coordinator::default();
             for position in 1..=80 {
                 let id = SessionId(["a", "b", "c", "d"][dice.roll(4) as usize].into());
+                let mut last = None;
                 let (was, now) = if dice.roll(6) == 0 {
                     let report = ReportId(position.to_string());
                     (
@@ -168,6 +169,7 @@ mod tests {
                     )
                 } else {
                     let work = dice.work(position);
+                    last = Some(work.clone());
                     (
                         kept.apply(&id, position, work.clone()),
                         reloaded.apply(&id, position, work),
@@ -177,6 +179,12 @@ mod tests {
                 told += was.len();
                 let rows = reloaded.saved().unwrap();
                 assert_eq!(rows, kept.saved().unwrap());
+                // The server leaves a repeated report out: it would change nothing.
+                if let Some(work) = last {
+                    let mut again = kept.clone();
+                    assert_eq!(again.apply(&id, position + 1, work), []);
+                    assert_eq!(again.saved().unwrap(), rows, "seed {seed}, {position}");
+                }
                 reloaded = Coordinator::restore(&rows).unwrap();
             }
         }

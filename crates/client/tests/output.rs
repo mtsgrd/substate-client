@@ -279,6 +279,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         told: vec![],
         messages: vec![],
         deploy: None,
+        standing: false,
     };
     let mut batch = Batch {
         failures: vec![],
@@ -292,6 +293,10 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
     assert!(lines[0].contains("test/login changed to ready"));
     assert!(lines[1].contains("deploy/web changed to ready"));
     assert_eq!(display, batch);
+    // What a key held when the watch began is no change.
+    batch.keys[1].standing = true;
+    let (text, _) = wake(batch, false).unwrap();
+    assert!(text.contains("test/login is ready."), "{text}");
 }
 
 #[test]
@@ -308,6 +313,7 @@ fn a_branch_health_wake_says_what_its_checks_did() {
             told: vec![],
             messages: vec![],
             deploy: None,
+            standing: false,
         }],
     };
     let (text, _) = wake(health("red"), false).unwrap();
@@ -342,6 +348,7 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
             told: vec![],
             messages: vec![],
             deploy: None,
+            standing: false,
         }],
     };
     let (text, shown) = wake_with(batch.clone(), true, false, &|event, values| {
@@ -546,6 +553,7 @@ fn a_message_from_another_session_is_shown_as_said() {
                 text: "I push the Reaction type first; build on it".into(),
             }],
             deploy: None,
+            standing: false,
         }],
     };
     let (text, display) = wake(batch.clone(), false).unwrap();

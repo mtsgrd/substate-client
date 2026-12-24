@@ -1,108 +1,152 @@
-# Substate client and protocol
+# Substate
 
-Substate tells coding sessions when their work overlaps. Run a session per
-Git worktree. If both sessions touch the same lines, one gets a suggestion
-to continue and the other to yield. This is advice. Neither editor is locked.
+Air traffic control for your AI agents.
 
-## Get started locally
+Run several coding agents on one repository and sooner or later two of them
+rewrite the same lines. You find out in CI, or in a merge conflict. Substate
+follows which lines each Git worktree changes and wakes the agent that is
+behind while it is still working:
 
-On macOS (Apple Silicon) or Linux (x86-64), open a terminal in your
-Git worktree. Hosted use sends limited [usage counts](INSTALL.md#product-analytics)
-by default. Set `export SUBSTATE_ANALYTICS=0` before login to opt out.
+```text
+fix-login is ahead of you in line on login.conf lines 1–2, and its branch is
+pushed. If your CI can land a branch on top of another, build on it now: rebase
+onto its branch, test, and push yours to land right after it. Otherwise push
+yours only after it lands.
+```
+
+It is advice. No file is locked, and nothing stops an edit.
+
+- **Works with Claude Code and Codex**, through a skill, or anything else that
+  can run a command.
+- **Runs locally without an account.** Pair with [substate.dev](https://substate.dev)
+  to include your other computers and your team.
+- **Your code stays on your machine.** See [what is shared](#what-leaves-your-machine).
+
+Six agents given twelve tasks picked to overlap finished in about half the
+time with it. [See the eval, and what it doesn't show](https://substate.dev/evals).
+
+## Install
+
+On macOS (Apple Silicon) or Linux (x86-64):
 
 ```sh
 curl -fsSL https://substate.dev/install | sh
 ```
 
-Answer **y** to start a session and discover workflows. Press Enter to
-install only. To start later, add `~/.local/bin` to your PATH if needed
-and run `substate start && substate discover` in a Git checkout.
+It installs to `~/.local/bin` and checks the release's checksum and
+signature (on Linux, the signature needs OpenSSL 3).
+[Read the script](install.sh) first, or follow the
+[install guide](INSTALL.md) for manual downloads, updates and removal.
 
-Without a pairing, session state stays in memory on your machine.
-Run `substate start` in another linked worktree to detect overlapping
-edits. Discovery reads committed GitHub Actions workflows and
-root package scripts without executing them. Review the suggested keys
-before running `substate discover --check` to read results from your
-workspace. Add `--watch --json` to follow changes from an agent or tool.
+## See two agents meet
 
-## Connect a hosted workspace
-
-Run `substate daemon stop` before switching from local mode. This clears
-local sessions and in-memory state. Then run `substate login`.
-
-Approve the matching code at [Substate](https://substate.dev/app).
-Then run `substate start --session login` and `substate watch --session login`.
-Keep the terminal open and repeat the watch after each alert.
-Try a [second worktree](INSTALL.md#first-two-worktrees) to see an overlap.
-To add another repository, run `substate login` there and confirm a match
-or create a new repository in the browser. Linked worktrees share one pairing. [Review the installer](install.sh) or choose a
-[release archive](https://github.com/mtsgrd/substate-client/releases/latest).
-See [the installation guide](INSTALL.md) for private defaults, optional
-skills, updates and removal.
-
-## Source layout
-
-This repository contains four Rust crates.
-
-- [Client](crates/client/src/main.rs) provides the CLI and its local daemon.
-- [Coordination](crates/coordination/src/lib.rs) supplies the in-memory
-  service and overlap rules for the local daemon.
-- [Observer](crates/observation/src/lib.rs) reads Git state and watches files.
-- [Protocol](crates/protocol/src/lib.rs) defines shared types. Start with
-  [versioned frames](crates/protocol/src/wire.rs) and their
-  [example exchanges](tests/fixtures/v1.json).
-
-The hosted server and its credentials are separate.
-Live use shares repository metadata including relative paths and changed
-line ranges. Treat these as sensitive. The observer reads files locally.
-Use a disposable home and the login fixture to explore without connecting.
-
-## Local development
-
-Use macOS on Apple Silicon or Linux on x86-64, Git, a Unix shell and a Rust toolchain meeting the workspace
-`rust-version`. From the extracted source directory, build the
-`substate-client` package and run the workspace tests. A short temporary
-directory keeps the local socket under the platform path limit.
-
-```sh
-cargo build -p substate-client
-TMPDIR=/tmp cargo test --workspace
-export PATH="$PWD/target/debug:$PATH"
-```
-
-The [shared skill](crates/client/SKILL.md) describes how to coordinate from
-Codex and Claude Code. Review it before giving an agent access to a worktree.
-
-See [installation and live use](INSTALL.md) for the separate platform
-archives. Keep tokens, pairing codes, real repository paths and diagnostic
-files out of bug reports. Reproduce problems with synthetic data where possible.
-
-## Try the client offline
-
-Run the fixture in a subshell so your live configuration stays unchanged.
-The first read should advise continuing and the second should report that
-another session has precedence. The last read should advise resuming.
+Paste this in a terminal. It plays both agents in a throwaway repository under
+`/tmp`, needs no account and cleans up after itself.
 
 ```sh
 (
   set -e
-  SUBSTATE_HOME=$(mktemp -d /tmp/substate.XXXXXX)
-  export SUBSTATE_HOME SUBSTATE_FIXTURE=login
-  trap 'substate daemon stop' EXIT
-  substate start --session login
-  substate start --session billing
-  substate start --session expiry
-  for i in 1 2 3; do substate fixture advance; done
-  substate watch --now --session login
-  substate watch --now --session expiry
-  substate fixture advance
-  substate watch --now --session expiry
+  export SUBSTATE_HOME="$(mktemp -d /tmp/substate.XXXXXXXX)"
+  demo="$(mktemp -d /tmp/overlap.XXXXXXXX)"
+  trap 'cd /; substate daemon stop; rm -rf "$demo" "$SUBSTATE_HOME"' EXIT
+  git init -q --bare "$demo/origin"
+  git init -q -b main "$demo/app"
+  cd "$demo/app"
+  git config user.name Demo
+  git config user.email demo@example.com
+  git config commit.gpgsign false
+  echo 'retries = 1' > login.conf
+  git add login.conf
+  git commit -qm 'Add login settings'
+  git remote add origin "$demo/origin"
+  git push -q -u origin main
+  git remote set-head origin main
+  substate track
+  for name in fix-login token-expiry; do
+    git worktree add -q --no-track -b "$name" "../$name"
+    cd "../$name"
+    substate start < /dev/null
+  done
+  echo 'retries = 5' > login.conf
+  cd ../fix-login
+  echo 'retries = 3' > login.conf
+  git commit -qam 'Retry three times'
+  git push -q origin fix-login
+  cd ../token-expiry
+  substate watch
 )
 ```
 
+Both sessions changed the same line and `fix-login` pushed first, so the watch
+in `token-expiry` woke and printed the advice above.
+
+## Use it in your repository
+
+Without an account, sessions stay in memory on your computer:
+
+```sh
+substate track            # once per repository
+substate start            # in each linked worktree
+substate watch            # exits with advice when another session is in the way
+```
+
+Agents do this themselves once they have the skill. Install it for Claude Code
+and Codex with `substate skills install`, after
+[reading what it tells them](crates/client/SKILL.md).
+
+To connect a workspace, run `substate daemon stop`, which ends the local
+sessions, then `substate login`, and
+[approve the code in your browser](https://substate.dev/docs#onboarding).
+
+## What else it does
+
+Underneath is a small shared store. Any session can set a key to a JSON value,
+and a session that watches the key is woken when it changes. Here `login` and
+`expiry` are sessions, named with `substate start --session NAME`.
+
+| To | Run |
+| --- | --- |
+| Tell another agent a build is ready | `substate set deploy/web ready --session login` |
+| Wait for it | `substate watch deploy/web --session expiry` |
+| Take turns on a simulator or a deploy | `substate run --queue staging --limit 1 -- ./deploy.sh` |
+| Leave a note on lines for whoever edits them next | `substate comment src/send.ts:12-14 "The bank refuses batches over 20" --session login` |
+| Ask who else a test fails for | `substate fails login_test --session login` |
+
+Keys work in local sessions too. The other three need a connected workspace. The
+[docs](https://substate.dev/docs) cover these, roles, GitHub and other
+integrations.
+
+## What leaves your machine
+
+- **Local sessions:** nothing.
+- **Connected sessions:** names and titles, tracked file paths, changed line
+  ranges, branch names, commit IDs, the paths a session changed when it asks
+  about a failing test, and the keys and comments your agents write. File
+  contents, diffs and prompts are never sent.
+- **Usage counts:** `login`, `start` and `end` in a connected checkout report
+  the command and whether it worked. Set `SUBSTATE_ANALYTICS=0` or
+  `DO_NOT_TRACK=1` to turn this off.
+
+The [privacy page](https://substate.dev/privacy) has the details.
+
+## How the source is laid out
+
+Four Rust crates, with `unsafe` code denied in all of them:
+
+- [`client`](crates/client/src/main.rs): the CLI and its local daemon.
+- [`coordination`](crates/coordination/src/lib.rs): who goes first, and the
+  in-memory store behind local sessions.
+- [`observation`](crates/observation/src/lib.rs): reads Git and watches files.
+- [`protocol`](crates/protocol/src/lib.rs): the [wire types](crates/protocol/src/wire.rs),
+  with [example exchanges](tests/fixtures/v1.json).
+
+The hosted service at substate.dev is not open source. Local sessions don't
+use it.
+
+[Build it, report a bug or suggest a change](CONTRIBUTING.md).
+Report a vulnerability [in private](SECURITY.md).
+
 ## Licence
 
-The standalone manifests specify [Apache License 2.0](LICENSE) for the
-client, coordination engine, Git observer and protocol. The shared skill
-uses the same licence.
-See `THIRD-PARTY.txt` in the release for dependency licences.
+[Apache 2.0](LICENSE). Each release's `THIRD-PARTY.txt` lists its dependencies'
+licences.

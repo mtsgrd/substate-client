@@ -1439,7 +1439,9 @@ fn counting_daemon() -> (
 
 fn session_command(home: &std::path::Path, verb: &str) -> Command {
     let mut cmd = Command::new(cli_path());
-    cmd.env_clear()
+    // Cargo runs tests in a Git checkout, where start asks before it connects.
+    cmd.current_dir(home)
+        .env_clear()
         .env("SUBSTATE_HOME", home)
         .args([verb, "--session", "private"])
         .stderr(Stdio::piped());

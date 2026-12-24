@@ -144,8 +144,8 @@ rerunning it or waiting for it.
    HEAD. If the key is absent, confirm a publisher exists before waiting.
    An empty graph or a failed read gives no evidence that checks passed.
 4. For a pending result, add its key to the listener, as under Statuses.
-   The listener still hears advice, says what the key already holds and
-   exits when it changes. Name the key again until the relevant result
+   The listener still hears advice, says what the key holds if you haven't
+   read that value and exits when it changes. Name the key again until the relevant result
    arrives, then go back to the plain listener. Recheck HEAD and local edits before relying on it.
 
 A wake or a passing result never grants permission to edit, merge or deploy.

@@ -20,7 +20,7 @@ use deploys::Deploys;
 use events::Events;
 use names::Names;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -35,7 +35,7 @@ use substate_protocol::{
     Batch, Clock, Registration, Service, SessionId,
     comments::Heard,
     diagnostics::{Event, Mode},
-    keys::{Operation, Record},
+    keys::{Operation, Record, watches},
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -151,14 +151,21 @@ impl Subscription {
 
     /// What this peer has still to ask of the service before it waits: its
     /// own key command, and for a listener, to end the watches of what the
-    /// session `heard`.
-    fn operation(&self, heard: &BTreeSet<String>) -> Option<Operation> {
+    /// `session` heard.
+    fn operation(&self, session: &Session) -> Option<Operation> {
+        let heard = &session.heard;
         let tells = self.action.waits() && !heard.is_empty();
         match &self.action {
             Action::Keys(Operation::Subscribe { keys, once, .. }) if tells || !self.subscribed => {
                 Some(Operation::Subscribe {
                     keys: keys.clone(),
                     heard: heard.iter().cloned().collect(),
+                    read: session
+                        .read
+                        .iter()
+                        .filter(|(key, _)| keys.iter().any(|name| watches(name, key)))
+                        .cloned()
+                        .collect(),
                     once: *once,
                 })
             }
@@ -166,6 +173,7 @@ impl Subscription {
             Action::Wait | Action::Codex if tells => Some(Operation::Subscribe {
                 keys: vec![],
                 heard: heard.iter().cloned().collect(),
+                read: BTreeMap::new(),
                 once: false,
             }),
             _ => None,
@@ -777,7 +785,7 @@ impl<S: Connection> Daemon<'_, S> {
         }
         // Keep explicit keys until this waiter exits. A new registration
         // after server expiry needs its subscription installed again.
-        if let Some(op) = sub.operation(&session.heard) {
+        if let Some(op) = sub.operation(session) {
             if self.calls.busy(&actor) {
                 sub.invalidated = true;
                 return Ok(true);
@@ -810,6 +818,12 @@ impl<S: Connection> Daemon<'_, S> {
             return Ok(false);
         };
         let actor = registration(self.scenario, session, &sub.id)?;
+        let read = match (&sub.action, &records) {
+            (Action::Keys(Operation::State { key: Some(key) }), Ok(records)) => {
+                records.iter().find(|record| record.key == *key).cloned()
+            }
+            _ => None,
+        };
         // A plain watch only told the service what the session heard.
         let shown = |records: Vec<Record>| match &sub.action {
             Action::Keys(op) => shared::shown(op, &records, &actor.session),
@@ -828,7 +842,11 @@ impl<S: Connection> Daemon<'_, S> {
                 }
             }
             Ok(Some(text)) => {
-                let _ = send(&peer.stream, &Reply::Text(text));
+                if send(&peer.stream, &Reply::Text(text)).is_ok()
+                    && let Some(record) = read
+                {
+                    session.has_read(&record);
+                }
                 return Ok(false);
             }
             Err("service unavailable") if sub.waits() => {

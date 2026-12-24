@@ -172,7 +172,8 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
     }
     let key = field(&n.key, 120);
     format!(
-        "{key} changed to {}. {}",
+        "{key} {} {}. {}",
+        if n.standing { "is" } else { "changed to" },
         n.status,
         guidance(
             hints::STATUS,

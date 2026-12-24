@@ -89,6 +89,7 @@ mod tests {
                 told: vec![],
                 messages: vec![],
                 deploy: Some(Deploy { live, landed }),
+                standing: false,
             }],
         }
     }

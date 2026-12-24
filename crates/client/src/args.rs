@@ -97,6 +97,7 @@ impl Action {
             ["watch", keys @ ..] => Operation::Subscribe {
                 keys: patterns(keys)?,
                 heard: vec![],
+                read: Default::default(),
                 once: false,
             },
             ["unwatch", keys @ ..] => Operation::Unsubscribe {

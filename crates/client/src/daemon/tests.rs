@@ -123,6 +123,7 @@ impl TestService {
                     told: vec![],
                     messages: vec![],
                     deploy: None,
+                    standing: false,
                 }],
             },
         ));
@@ -1177,8 +1178,36 @@ fn keyed_wait_subscribes_once_and_uses_the_regular_delivery_cursor() {
             .count(),
         1
     );
-    assert!(calls.contains(&(actor, watch(&[key, "test/build"]))));
+    let mut expected = watch(&[key, "test/build"]);
+    if let keys::Operation::Subscribe { read, .. } = &mut expected {
+        read.insert(key.into(), stored().version);
+    }
+    assert!(calls.contains(&(actor, expected)));
     verify_key_diagnostics(&server, key);
+}
+
+#[test]
+fn a_watch_names_the_versions_the_session_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    let send = |words: &[&str]| server.send(watching(words, true, &repo.main));
+    send(&["start"]).unwrap();
+    let (actor, _) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+    for key in ["deploy/web", "test/login"] {
+        seed_deployment(&service, key);
+        send(&["read", key]).unwrap();
+    }
+    *service.pending.lock().unwrap() = Some((actor, changed("deploy/web")));
+    // Only the keys it watches: the service need not know the rest.
+    send(&["watch", "deploy/*"]).unwrap();
+    let calls = service.key_calls.lock().unwrap();
+    let Some((_, keys::Operation::Subscribe { read, .. })) = calls.last() else {
+        panic!("{calls:?}");
+    };
+    assert_eq!(*read, [("deploy/web".into(), stored().version)].into());
 }
 
 /// The notice of a key's change, as the service hands it to a listener.
@@ -1193,6 +1222,7 @@ fn changed(key: &str) -> Batch {
             told: vec![],
             messages: vec![],
             deploy: None,
+            standing: false,
         }],
         failures: vec![],
         position: 10,
@@ -1521,6 +1551,7 @@ fn watch(keys: &[&str]) -> keys::Operation {
     keys::Operation::Subscribe {
         keys: keys.iter().map(|key| (*key).into()).collect(),
         heard: vec![],
+        read: Default::default(),
         once: false,
     }
 }
@@ -1558,23 +1589,7 @@ fn a_blocked_key_wait_restores_its_subscription_only_after_expiry() {
             // follows its answer: only then has the service heard it.
             assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
             assert_eq!(*service.key_calls.lock().unwrap(), calls);
-            *service.pending.lock().unwrap() = Some((
-                actor,
-                Batch {
-                    failures: vec![],
-                    position: 11,
-                    keys: vec![keys::Notice {
-                        position: 11,
-                        kind: keys::Kind::Changed,
-                        key: key.into(),
-                        status: "updated".into(),
-                        commit: None,
-                        told: vec![],
-                        messages: vec![],
-                        deploy: None,
-                    }],
-                },
-            ));
+            *service.pending.lock().unwrap() = Some((actor, changed(key)));
             service.invalidate();
         }));
         if let Err(failure) = checks {
@@ -2048,6 +2063,7 @@ fn a_deploy_wakes_a_session_only_with_work_it_landed() {
                     told: vec![],
                     messages: vec![],
                     deploy,
+                    standing: false,
                 }],
             },
         ));

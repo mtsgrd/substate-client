@@ -1,6 +1,6 @@
 Substate third-party notices
 
-Includes development and target-specific dependencies in Cargo.lock.
+Includes development and target-specific dependencies.
 Numbers refer to verbatim files below.
 
 anstream-1.0.0   MIT OR Apache-2.0

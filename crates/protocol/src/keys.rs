@@ -1,5 +1,6 @@
 //! Shared state. Durations and server timestamps use seconds.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,6 +37,10 @@ pub enum Operation {
         keys: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         heard: Vec<String>,
+        /// The version the session last read of each key named here, which it
+        /// need not be told again.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        read: BTreeMap<String, u64>,
         /// How older clients, which never send `heard`, end a watch: as the
         /// key changes, told or not. Goes once none is left.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -141,6 +146,10 @@ pub struct Notice {
     /// in Git whether the deploy is news to it. None wakes it regardless.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy: Option<Deploy>,
+    /// The key held this when the session began to watch it, which is no
+    /// news of a change. Older clients call it one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standing: bool,
 }
 
 /// A deploy as one session with work of its own hears it.
@@ -473,9 +482,12 @@ impl Operation {
                 validate_value(is)
             }
             Self::Unsubscribe { keys } if keys.is_empty() => Err("name a key to stop watching"),
-            Self::Subscribe { keys, heard, .. } => keys
+            Self::Subscribe {
+                keys, heard, read, ..
+            } => keys
                 .iter()
                 .chain(heard)
+                .chain(read.keys())
                 .try_for_each(|key| validate_pattern(key)),
             Self::Unsubscribe { keys } => keys.iter().try_for_each(|key| validate_pattern(key)),
             Self::End | Self::State { key: None } => Ok(()),

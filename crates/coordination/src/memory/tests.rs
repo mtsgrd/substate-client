@@ -110,6 +110,7 @@ fn a_status_wakes_its_subscriber_and_a_read_takes_no_position() {
             Operation::Subscribe {
                 keys,
                 heard: vec![],
+                read: Default::default(),
                 once: false,
             },
         )
@@ -187,6 +188,7 @@ fn advice_is_a_key_of_the_sessions_own_that_only_it_is_told() {
             Operation::Subscribe {
                 keys,
                 heard: vec![],
+                read: Default::default(),
                 once: false,
             },
         )

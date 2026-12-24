@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 use substate_client::{IDLE_TIMEOUT, fixture::Scenario};
-use substate_protocol::{RepositoryId, Scope, SessionId};
+use substate_protocol::{RepositoryId, Scope, SessionId, keys::Record};
 
 const GRACE: Duration = Duration::from_secs(5 * 60);
 
@@ -26,6 +26,10 @@ pub struct Session {
     // for the next watch to end theirs.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub heard: BTreeSet<String>,
+    // The version last read of each key by name, oldest first, for a watch of
+    // it to wake only for something newer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<(String, u64)>,
     // The comments printed since the service last heard which.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comments: Vec<substate_protocol::comments::Heard>,
@@ -41,7 +45,17 @@ pub struct Session {
     pub expected: Option<u64>,
 }
 
+/// How many keys a session's reads are remembered for.
+const READ: usize = 100;
+
 impl Session {
+    pub fn has_read(&mut self, record: &Record) {
+        self.read.retain(|(key, _)| *key != record.key);
+        self.read.push((record.key.clone(), record.version));
+        let extra = self.read.len().saturating_sub(READ);
+        self.read.drain(..extra);
+    }
+
     pub fn away_at(&self) -> Option<Duration> {
         if self.waiting {
             None
