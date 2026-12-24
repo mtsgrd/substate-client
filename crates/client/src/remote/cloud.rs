@@ -23,7 +23,7 @@ use ureq::{Error, Proxy, ProxyProtocol};
 /// The setup key itself, where no proxy outside the container adds it.
 pub const KEY_VARIABLE: &str = "SUBSTATE_KEY";
 pub(super) const DENIED: &str =
-    "cloud key refused. It may be revoked or expired. Create a new one under Cloud keys in Setup";
+    "cloud key refused. It may be revoked or expired. Create a new one under Cloud agents in Setup";
 const SAVE: &str = "cannot save the cloud credential";
 /// Where Debian and Ubuntu keep every root, a proxy's own among them.
 const SYSTEM_ROOTS: &str = "/etc/ssl/certs/ca-certificates.crt";

@@ -3,7 +3,7 @@ use crate::remote::{Access, Remote};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use substate_protocol::pairing::{EXCHANGE, KEY};
+use substate_protocol::pairing::{EXCHANGE, KEY, TOKEN};
 
 struct Asked {
     route: String,
@@ -124,7 +124,7 @@ fn a_container_joins_once_with_its_key_and_run() {
         !asked[0]
             .headers
             .iter()
-            .any(|h| h.starts_with("authorization"))
+            .any(|h| h.starts_with("authorization") || h.starts_with(TOKEN))
     );
     assert_eq!(run(home).as_deref(), Some("run-1"));
     let mode = fs::metadata(home.join(PAIRED))
@@ -195,11 +195,7 @@ fn processes_that_find_a_half_spent_token_renew_it_once() {
     });
     let asked = asked.join().unwrap();
     assert_eq!(routes(&asked), [RENEW]);
-    assert!(
-        asked[0]
-            .headers
-            .contains(&"authorization: bearer first".into())
-    );
+    assert!(asked[0].headers.contains(&format!("{TOKEN}: first")));
     assert!(!asked[0].headers.iter().any(|h| h.starts_with(KEY)));
 }
 
@@ -217,11 +213,7 @@ fn a_refused_token_is_replaced_and_the_request_sent_again() {
     assert!(!remote.pairing_denied());
     let asked = asked.join().unwrap();
     assert_eq!(routes(&asked), [EXCHANGE, RENEW, CLOUD, EXCHANGE]);
-    assert!(
-        asked[3]
-            .headers
-            .contains(&"authorization: bearer second".into())
-    );
+    assert!(asked[3].headers.contains(&format!("{TOKEN}: second")));
 }
 
 #[test]

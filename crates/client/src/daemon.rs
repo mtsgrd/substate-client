@@ -1161,6 +1161,8 @@ trait Connection: Service {
         None
     }
 
+    fn introduce(&self) {}
+
     fn pairing_denied(&self) -> bool {
         false
     }
@@ -1187,6 +1189,12 @@ trait Connection: Service {
 impl Connection for FakeService<'_> {}
 
 impl Connection for Remote {
+    // On its own thread: no session waits for it.
+    fn introduce(&self) {
+        let remote = self.clone();
+        let _ = std::thread::Builder::new().spawn(move || remote.introduce());
+    }
+
     fn listen_usage(&self, home: &Home) -> Option<UsageListener> {
         UsageListener::start(home.path(), self)
     }
@@ -1401,6 +1409,7 @@ fn serve<S: Connection>(
     let bound = home.bind()?;
     let mut daemon = restore(&home, &mut clock, scenario, mode, connect)?;
     let usage = daemon.service.listen_usage(&home);
+    daemon.service.introduce();
     let mut peers: Vec<Peer> = vec![];
     let mut accepted = 0;
     let mut events = Events::default();

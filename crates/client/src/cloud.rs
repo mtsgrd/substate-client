@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use substate_client::remote::{Environment, Join, KEY_VARIABLE};
 
 const NO_KEY: &str = "This looks like a cloud environment, but no working cloud key is present, so \
-Substate can't join your workspace. Create one under Cloud keys at https://substate.dev/app and \
+Substate can't join your workspace. Create one under Cloud agents at https://substate.dev/app/setup and \
 follow https://substate.dev/docs#cloud to add it.";
 
 pub(super) fn join() -> io::Result<()> {
@@ -33,7 +33,7 @@ pub(super) fn join() -> io::Result<()> {
         Ok(Join::Refused) if environment.has_key() => {
             return Err(io::Error::other(format!(
                 "Substate refused {KEY_VARIABLE}. It may be revoked or expired. Create a new key \
-                 under Cloud keys at https://substate.dev/app."
+                 under Cloud agents at https://substate.dev/app/setup."
             )));
         }
         Ok(Join::Refused) => NO_KEY.to_owned(),

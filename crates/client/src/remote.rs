@@ -152,11 +152,7 @@ impl Endpoint {
             agent,
             origin,
             key,
-            refusal: if network.is_some() {
-                cloud::DENIED
-            } else {
-                PAIRING_DENIED
-            },
+            cloud: network.is_some(),
             denied: Arc::default(),
         }
     }
@@ -167,12 +163,20 @@ struct Transport {
     agent: ureq::Agent,
     origin: String,
     key: Option<String>,
-    /// What a rejected credential says, and how to replace it.
-    refusal: &'static str,
+    cloud: bool,
     denied: Arc<AtomicBool>,
 }
 
 impl Transport {
+    /// What a rejected credential says, and how to replace it.
+    const fn refusal(&self) -> &'static str {
+        if self.cloud {
+            cloud::DENIED
+        } else {
+            PAIRING_DENIED
+        }
+    }
+
     fn failure(&self, endpoint: &str, e: &ureq::Error) -> &'static str {
         match e {
             ureq::Error::StatusCode(401) if endpoint == pairing::POLL => "login expired or invalid",
@@ -189,7 +193,7 @@ impl Transport {
                 ) =>
             {
                 self.denied.store(true, Ordering::Relaxed);
-                self.refusal
+                self.refusal()
             }
             ureq::Error::StatusCode(404 | 405 | 501)
                 if matches!(endpoint, pairing::SNAPSHOTS | wire::SNAPSHOTS) =>
@@ -197,7 +201,7 @@ impl Transport {
                 "stream_unsupported"
             }
             ureq::Error::StatusCode(429) if endpoint == pairing::CLOUD => {
-                "too many containers use this cloud key. Create another under Cloud keys in Setup"
+                "too many containers use this cloud key. Create another under Cloud agents in Setup"
             }
             ureq::Error::StatusCode(429) => "too many requests. Try again later",
             ureq::Error::StatusCode(403) if matches!(endpoint, OPERATOR | GROUPS_PAIRED) => {
@@ -229,7 +233,7 @@ impl Transport {
         stream: Option<&str>,
     ) -> Result<Result<Reply, ureq::Error>, &'static str> {
         if self.denied.load(Ordering::Relaxed) {
-            return Err(self.refusal);
+            return Err(self.refusal());
         }
         let body = serde_json::to_vec(request).map_err(|_| "invalid request")?;
         let mut request = self
@@ -237,7 +241,11 @@ impl Transport {
             .post(format!("{}{endpoint}", self.origin))
             .content_type("application/json");
         if let Some(token) = token {
-            request = request.header("Authorization", format!("Bearer {token}"));
+            request = if self.cloud {
+                request.header(pairing::TOKEN, token)
+            } else {
+                request.header("Authorization", format!("Bearer {token}"))
+            };
         }
         if matches!(
             endpoint,
@@ -249,6 +257,7 @@ impl Transport {
                 | pairing::SNAPSHOTS
                 | pairing::CLOUD
                 | pairing::RENEW
+                | pairing::NAME
                 | GROUPS_PAIRED
         ) {
             request = request.header(wire::GUARD.0, wire::GUARD.1);
@@ -408,13 +417,26 @@ impl Remote {
         })
     }
 
+    /// Tell the service this computer's hostname, for the list its owner
+    /// revokes from. A cloud run goes by its key's name instead. Nothing
+    /// depends on the answer, and an older service has none.
+    pub fn introduce(&self) {
+        if self.repository.is_some()
+            && matches!(self.access, Access::Fixed(_))
+            && let Ok(host) = rustix::system::uname().nodename().to_str()
+            && let Some(computer) = pairing::Computer::from_hostname(host)
+        {
+            let _ = self.send(pairing::NAME, &computer, None);
+        }
+    }
+
     pub fn pairing_denied(&self) -> bool {
         self.transport.denied.load(Ordering::Relaxed)
     }
 
     /// What a client whose access was refused says.
     pub fn refusal(&self) -> &'static str {
-        self.transport.refusal
+        self.transport.refusal()
     }
 
     fn token(&self) -> Result<String, &'static str> {

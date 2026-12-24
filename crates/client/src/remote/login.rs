@@ -133,6 +133,11 @@ pub fn pair(
     };
     super::analytics::forget_account(home);
     let result = finish(home, repository, endpoint, &transport, &request, out);
+    if result.is_ok()
+        && let Ok(remote) = super::Remote::open(home)
+    {
+        remote.introduce();
+    }
     if super::analytics::analytics_enabled() {
         if result.is_ok()
             && let Ok(remote) = super::Remote::open(home)

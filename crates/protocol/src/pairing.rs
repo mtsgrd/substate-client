@@ -60,13 +60,44 @@ pub struct Grant {
     pub token: String,
 }
 
+/// Where a paired computer says what it is called, after a login and whenever
+/// its daemon starts. Its owner sees the name in the list they revoke from.
+pub const NAME: &str = "/pair/name";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Computer {
+    pub name: String,
+}
+
+impl Computer {
+    /// The first label of a hostname. The rest names a network.
+    #[must_use]
+    pub fn from_hostname(host: &str) -> Option<Self> {
+        let name = host.split('.').next()?.to_owned();
+        let computer = Self { name };
+        (computer.validate().is_ok() && computer.name != "localhost").then_some(computer)
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let safe = |c: u8| c.is_ascii_alphanumeric() || b"-_".contains(&c);
+        if self.name.is_empty() || self.name.len() > 63 || !self.name.bytes().all(safe) {
+            return Err("expected one label of a hostname");
+        }
+        Ok(())
+    }
+}
+
 /// A cloud container has no one to approve a code. It swaps a setup key for
 /// a short-lived token of its own, then renews that token without the key.
 pub const CLOUD: &str = "/pair/cloud";
 pub const RENEW: &str = "/pair/renew";
 /// The setup key's own header. A proxy outside the container can add it to
-/// every request to this host, where Authorization carries the run's token.
+/// every request to this host.
 pub const KEY: &str = "substate-key";
+/// The run's token, which has a header of its own too: a proxy that adds the
+/// key, such as Claude's, takes Authorization off what the container sends.
+pub const TOKEN: &str = "substate-token";
 
 /// Names the container's run. The same key and run are the same machine.
 #[derive(Serialize, Deserialize)]
@@ -86,4 +117,19 @@ pub struct CloudGrant {
     pub expires_in: u64,
     /// Seconds until renewing it takes the setup key again.
     pub renewable_for: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Computer;
+
+    #[test]
+    fn a_computer_is_named_by_its_hostname_without_the_network() {
+        let name = |host: &str| Computer::from_hostname(host).map(|c| c.name);
+        assert_eq!(name("studio.local").as_deref(), Some("studio"));
+        assert_eq!(name("build_7.corp.example").as_deref(), Some("build_7"));
+        for unusable in ["", ".local", "localhost", "a b", "é", &"a".repeat(64)] {
+            assert_eq!(name(unusable), None);
+        }
+    }
 }
