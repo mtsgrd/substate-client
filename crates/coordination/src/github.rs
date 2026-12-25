@@ -3,6 +3,7 @@
 mod checks;
 mod notices;
 mod pulls;
+pub mod rows;
 
 use checks::Branch;
 use serde::{Deserialize, Serialize};
@@ -122,13 +123,6 @@ impl State {
         deliveries
     }
 
-    /// Whether GitHub has told of this repository: then its pushes, not a
-    /// CI of your own, say what landed.
-    #[must_use]
-    pub fn connected(&self) -> bool {
-        !self.default_branch.is_empty()
-    }
-
     fn reset_health(&mut self) {
         self.informed.clear();
     }
@@ -145,8 +139,9 @@ impl State {
         self.records(key.as_deref())
     }
 
-    pub fn retire(&mut self, session: &SessionId) {
-        self.informed.remove(session);
+    /// Whether that changed anything.
+    pub fn retire(&mut self, session: &SessionId) -> bool {
+        self.informed.remove(session)
     }
 
     fn default_head(&self) -> Option<(&Branch, &str)> {
@@ -376,6 +371,14 @@ pub fn landing(key: &str, value: &keys::Json, commit: &str) -> Option<(String, S
         .strip_prefix("land/")
         .filter(|branch| !branch.is_empty())?;
     (value.as_str() == Some("landed")).then(|| (branch.to_owned(), commit.to_owned()))
+}
+
+/// Whether a CI says it is still testing a landing or a trial of a branch. Its
+/// end is what wakes, so this is only there to read.
+#[must_use]
+pub fn landing_under_way(key: &str, value: &keys::Json) -> bool {
+    key.strip_prefix("land/").is_some_and(|b| !b.is_empty())
+        && matches!(value.as_str(), Some("running" | "try-running"))
 }
 
 /// What a reported landing tells, as a push to the default branch does:

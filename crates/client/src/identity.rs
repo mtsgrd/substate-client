@@ -59,6 +59,32 @@ pub(super) fn surface() -> Option<Surface> {
     }
 }
 
+/// That agent's session on claude.ai, while Remote Control has it there.
+/// Claude Code says so only in the record it keeps of each running process,
+/// which it doesn't document: whatever can't be read there is None.
+pub(super) fn remote() -> Option<String> {
+    let process: u32 = std::env::var("CLAUDE_PID").ok()?.parse().ok()?;
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok()?;
+    let sessions = crate::titles::claude()?.join("sessions");
+    let record = std::fs::read(sessions.join(format!("{process}.json"))).ok()?;
+    on_claude_ai(&record, &session)
+}
+
+/// Nothing else in the record is kept or sent.
+fn on_claude_ai(record: &[u8], session: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record {
+        session_id: String,
+        bridge_session_id: Option<String>,
+    }
+    let record: Record = serde_json::from_slice(record).ok()?;
+    // A record can be left by a process whose ID was used again.
+    (record.session_id == session)
+        .then_some(record.bridge_session_id)
+        .flatten()
+}
+
 /// Every cloud container has the repository at the same path, so its run
 /// tells its session from the others'.
 fn checkout_session(dir: &Path, run: Option<&str>, agent: Option<&str>) -> io::Result<SessionId> {
@@ -111,6 +137,20 @@ fn checkout_id_survives_aliases_and_branch_changes_but_separates_linked_trees() 
     assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
     git(&repo.linked, &["switch", "-c", "private-branch"]);
     assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
+}
+
+#[test]
+fn a_session_is_on_claude_ai_only_where_its_own_record_says() {
+    let on = br#"{"pid":7,"sessionId":"one","bridgeSessionId":"session_1"}"#;
+    assert_eq!(on_claude_ai(on, "one").as_deref(), Some("session_1"));
+    assert_eq!(on_claude_ai(on, "two"), None);
+    for off in [
+        r#"{"sessionId":"one"}"#,
+        r#"{"sessionId":"one","bridgeSessionId":null}"#,
+        "{",
+    ] {
+        assert_eq!(on_claude_ai(off.as_bytes(), "one"), None);
+    }
 }
 
 #[test]

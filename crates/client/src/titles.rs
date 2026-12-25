@@ -51,17 +51,21 @@ pub(super) fn current() -> io::Result<Option<String>> {
     Ok(transcript().and_then(|path| latest(&path).ok().flatten()))
 }
 
+/// Where Claude Code keeps its files.
+pub(super) fn claude() -> Option<PathBuf> {
+    env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".claude")))
+}
+
 fn transcript() -> Option<PathBuf> {
     let id = env::var("CLAUDE_CODE_SESSION_ID").ok()?;
     if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return None;
     }
-    let config = env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(env::var_os("HOME")?).join(".claude")))?;
     // Each project has a directory. The session's is where it began, which
     // needn't be this worktree.
-    fs::read_dir(config.join("projects"))
+    fs::read_dir(claude()?.join("projects"))
         .ok()?
         .filter_map(|project| Some(project.ok()?.path().join(format!("{id}.jsonl"))))
         .find(|path| path.is_file())

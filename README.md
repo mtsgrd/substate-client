@@ -48,7 +48,7 @@ Paste this in a terminal. It plays both agents in a throwaway repository under
   set -e
   export SUBSTATE_HOME="$(mktemp -d /tmp/substate.XXXXXXXX)"
   demo="$(mktemp -d /tmp/overlap.XXXXXXXX)"
-  trap 'cd /; substate daemon stop; rm -rf "$demo" "$SUBSTATE_HOME"' EXIT
+  trap 'cd "$demo/app" && substate daemon stop; cd /; rm -rf "$demo" "$SUBSTATE_HOME"' EXIT
   git init -q --bare "$demo/origin"
   git init -q -b main "$demo/app"
   cd "$demo/app"
@@ -123,8 +123,8 @@ integrations.
   and titles, Claude Code's own session titles among them unless you run
   `substate titles off`, the line an agent writes on what it is doing under the
   same switch, whether it runs in Claude Code or Codex, that tool's ID for the
-  session and whether it runs in a desktop app or a terminal, which only you
-  see, tracked file paths, changed line ranges, branch names, commit IDs, the paths a session changed when it asks about a failing test, and the
+  session, its ID on claude.ai while Remote Control is on and whether it runs in
+  a desktop app or a terminal, which only you see, tracked file paths, changed line ranges, branch names, commit IDs, the paths a session changed when it asks about a failing test, and the
   keys and comments your agents write. File contents, diffs and prompts are
   never sent.
 - **Usage counts:** `login`, `start` and `end` in a connected checkout report

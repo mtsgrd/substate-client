@@ -185,11 +185,15 @@ pub enum Tool {
     Codex,
 }
 
-/// A session as its tool knows it, which opens only on its own computer.
+/// A session as its tool knows it, which `id` opens only on its own computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolSession {
     pub id: String,
     pub surface: Surface,
+    /// Its ID on the tool's website, which opens it anywhere, phones among
+    /// them: Claude Code's Remote Control gives it one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// Where a tool's session runs: its desktop app, which a link opens, or a
@@ -241,7 +245,9 @@ impl WorkingSet {
         }
         if let Some(session) = &self.tool_session {
             // The dashboard shows it in a command and a link too.
-            validate_session_name(&session.id)?;
+            for id in [Some(&session.id), session.remote.as_ref()] {
+                id.map_or(Ok(()), |id| validate_session_name(id))?;
+            }
         }
         if self.report.0.trim().is_empty() || self.base.trim().is_empty() {
             return Err("missing report ID or comparison base");
@@ -759,7 +765,7 @@ fn a_newer_clients_report_reads_without_what_it_added() {
     let known = json!({
         "doing": {"text": "Fix the test", "at": 1},
         "tool": "codex",
-        "tool_session": {"id": "one", "surface": "app"},
+        "tool_session": {"id": "one", "surface": "app", "remote": "session_1"},
         "git": {"slug": "example/api", "branch": null, "head": commit, "upstream_head": null},
         "rebased": {"a": {"base": commit, "lines": [{"start": 1, "end": 2}]}},
         "report": "r", "base": "b", "files": {"a": [{"start": 1, "end": 2}]},

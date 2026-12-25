@@ -73,6 +73,8 @@ pub struct Said {
     pub agent: Option<String>,
     /// Where that agent's tool runs, if it says.
     pub surface: Option<Surface>,
+    /// The session's ID on that tool's website, if it has one.
+    pub remote: Option<String>,
     /// What it does next or waits for.
     pub doing: Option<String>,
 }
@@ -89,12 +91,18 @@ fn tool(agent: Option<&str>) -> Option<(Tool, &str)> {
 }
 
 /// What opens an agent's session in its tool, if anything does.
-fn tool_session(agent: Option<&str>, surface: Option<Surface>) -> Option<ToolSession> {
+fn tool_session(
+    agent: Option<&str>,
+    surface: Option<Surface>,
+    remote: Option<&str>,
+) -> Option<ToolSession> {
     let (_, id) = tool(agent)?;
-    substate_protocol::validate_session_name(id).ok()?;
+    let word = |id: &&str| substate_protocol::validate_session_name(id).is_ok();
+    Some(id).filter(word)?;
     Some(ToolSession {
         id: id.to_owned(),
         surface: surface?,
+        remote: remote.filter(word).map(str::to_owned),
     })
 }
 
@@ -117,6 +125,8 @@ pub struct Binding {
     agent: Option<String>,
     #[serde(default)]
     surface: Option<Surface>,
+    #[serde(default)]
+    remote: Option<String>,
     ending: Option<ReportId>,
     #[serde(default)]
     labels: Labels,
@@ -194,9 +204,9 @@ impl Binding {
                 })
             },
         );
-        let (agent, surface) = match said.agent {
-            Some(agent) => (Some(agent), said.surface),
-            None => (self.agent.clone(), self.surface),
+        let (agent, surface, remote) = match said.agent {
+            Some(agent) => (Some(agent), said.surface, said.remote),
+            None => (self.agent.clone(), self.surface, self.remote.clone()),
         };
         let texts = title.iter().chain(doing.iter().map(|d| &d.text));
         for text in texts {
@@ -205,12 +215,13 @@ impl Binding {
         let shown = title != self.tool_title
             || doing != self.doing
             || tool(agent.as_deref()) != tool(self.agent.as_deref())
-            || surface != self.surface;
+            || surface != self.surface
+            || remote != self.remote;
         if shown && let Some(tree) = tree {
             self.relabelled(tree)?;
         }
         (self.tool_title, self.doing) = (title, doing);
-        (self.agent, self.surface) = (agent, surface);
+        (self.agent, self.surface, self.remote) = (agent, surface, remote);
         Ok(())
     }
 
@@ -289,7 +300,8 @@ impl Binding {
                 .or_else(|| self.labels.task_title.clone());
             report.doing.clone_from(&self.doing);
             report.tool = tool(self.agent.as_deref()).map(|(tool, _)| tool);
-            report.tool_session = tool_session(self.agent.as_deref(), self.surface);
+            report.tool_session =
+                tool_session(self.agent.as_deref(), self.surface, self.remote.as_deref());
             // The name given at start, for commands on the personal dashboard.
             report.session_name = substate_protocol::validate_session_name(&name.0)
                 .is_ok()
@@ -812,6 +824,7 @@ impl Live {
             checkout: Some(checkout),
             agent: None,
             surface: None,
+            remote: None,
             ending: None,
             labels: Labels::default(),
             tool_title: None,
@@ -1086,6 +1099,7 @@ fn bound(
         checkout: Some("c".repeat(32)),
         agent: None,
         surface: None,
+        remote: None,
         ending: None,
         labels: Labels {
             task_title: Some("Personal title".into()),
@@ -1231,6 +1245,30 @@ fn a_session_opens_where_its_latest_agent_runs() {
     assert_eq!(opens(Some("a/"), None), None);
     assert_eq!(opens(Some("a;b/"), Some(Surface::Terminal)), None);
     assert_eq!(opens(Some("a/b"), Some(Surface::App)), None);
+}
+
+#[test]
+fn a_session_opens_anywhere_while_its_tool_has_it_on_its_website() {
+    let fixture = substate_client::fixture::Scenario::login();
+    let work = &fixture.steps[0].work;
+    let mut binding = bound(&fixture, None);
+    let mut remote = |agent: Option<&str>, remote: Option<&str>| {
+        let said = Said {
+            agent: agent.map(Into::into),
+            surface: Some(Surface::App),
+            remote: remote.map(Into::into),
+            ..Said::default()
+        };
+        binding.said(said, None).unwrap();
+        let report = binding.pending_report(work, None, &SessionId("login".into()));
+        report.unwrap().tool_session.unwrap().remote
+    };
+    let on = Some("session_1".to_owned());
+    assert_eq!(remote(Some("a/"), Some("session_1")), on);
+    // A command run outside the tool says nothing of it.
+    assert_eq!(remote(None, None), on);
+    assert_eq!(remote(Some("a/"), None), None);
+    assert_eq!(remote(Some("a/"), Some("a/../b")), None);
 }
 
 #[test]

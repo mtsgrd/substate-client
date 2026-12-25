@@ -71,6 +71,9 @@ fn restore(state: &State) -> State {
     let data = serde_json::to_string(state).unwrap();
     let copy = serde_json::from_str(&data).unwrap();
     assert_eq!(serde_json::to_string(&copy).unwrap(), data);
+    let rows = State::rows(&copy).unwrap();
+    let copy = State::from_rows(&rows).unwrap();
+    assert_eq!(serde_json::to_string(&copy).unwrap(), data);
     copy
 }
 

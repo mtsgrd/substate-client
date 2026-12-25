@@ -1129,6 +1129,29 @@ fn a_deploy_that_may_be_held_does_not_end_a_watch_once() {
 }
 
 #[test]
+fn a_landing_under_way_wakes_no_one_until_it_ends() {
+    for under_way in ["running", "try-running"] {
+        for once in [false, true] {
+            let mut store = Store::default();
+            store.run("b", watch(&["land/fix"], once), 1);
+            store.run("a", named("land/fix", under_way), 2);
+            // Nor is one who starts to watch meanwhile told.
+            store.run("c", watch(&["land/fix"], once), 3);
+            assert!(store.notices(&id("b"), 0).is_empty());
+            assert!(store.notices(&id("c"), 0).is_empty());
+            store.run("a", land("fix", "1"), 4);
+            assert_eq!(told(&store, "b", 0), ["land/fix"]);
+            assert_eq!(told(&store, "c", 0), ["land/fix"]);
+        }
+    }
+    // Any other key's value is a change like the rest.
+    let mut store = Store::default();
+    store.run("b", watch(&["test/login"], false), 1);
+    store.run("a", named("test/login", "running"), 2);
+    assert_eq!(told(&store, "b", 0), ["test/login"]);
+}
+
+#[test]
 fn a_session_hears_with_its_landing_that_it_watches_no_deploy() {
     let (store, run) = landed_once();
     let unwatched = |watching: &str, name: &str| {

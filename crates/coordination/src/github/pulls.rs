@@ -14,16 +14,16 @@ const REVIEWS: usize = 50;
 
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Pull {
-    branch: String,
+    pub branch: String,
     /// By the reviewer's word, with comments beside the verdict.
     #[serde(default)]
-    reviews: BTreeMap<String, Review>,
+    pub reviews: BTreeMap<String, Review>,
     #[serde(default)]
-    queue: Option<Place>,
+    pub queue: Option<Place>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Review {
+pub(super) struct Review {
     id: u64,
     commit: String,
     bot: bool,
@@ -32,10 +32,10 @@ struct Review {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Place {
+pub(super) struct Place {
     /// GitHub's reason for falling out. Without one it is still queued.
-    left: Option<String>,
-    link: String,
+    pub left: Option<String>,
+    pub link: String,
 }
 
 type Pulls = BTreeMap<u64, Pull>;

@@ -13,7 +13,7 @@ pub(super) struct Branch {
     // Commits this branch is known to have moved past: earlier heads and
     // every push's predecessor. A late delivery cannot bring one back.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    superseded: BTreeSet<String>,
+    pub superseded: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

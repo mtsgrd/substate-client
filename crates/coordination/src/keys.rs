@@ -177,6 +177,11 @@ impl Entry {
         Some(commit)
     }
 
+    fn under_way(&self, key: &str) -> bool {
+        let Value::Custom { value, .. } = &self.value;
+        crate::github::landing_under_way(key, value)
+    }
+
     fn cleared(&self) -> bool {
         matches!(&self.value, Value::Custom { value, .. } if value.is_null())
     }
@@ -584,7 +589,8 @@ impl Store {
                         let told = entry.changed.contains(actor)
                             || entry.introduced.contains_key(actor)
                             || read.get(key) == Some(&entry.version);
-                        if watches(pattern, key) && !own && !told && !entry.cleared() {
+                        let tells = !entry.cleared() && !entry.under_way(key);
+                        if watches(pattern, key) && !own && !told && tells {
                             entry.introduced.insert(actor.clone(), ctx.position);
                             if old.contains(key) {
                                 entry.noted.insert(actor.clone());
@@ -1135,9 +1141,11 @@ impl Store {
             .filter(|(id, work)| deploy && self.judges_deploys(id, || !work.files.is_empty()))
             .map(|(id, work)| (id.clone(), self.awaits_landing(id, work)))
             .collect();
+        let Value::Custom { value: held, .. } = &value;
+        let under_way = crate::github::landing_under_way(key, held);
         // Watchers hear the change, and stop watching the names they
-        // watched only until one woke them.
-        for id in ctx.active.keys() {
+        // watched only until one woke them. They wait for a landing's end.
+        for id in ctx.active.keys().filter(|_| !under_way) {
             let Some(watched) = self.subscriptions.get_mut(id) else {
                 continue;
             };
