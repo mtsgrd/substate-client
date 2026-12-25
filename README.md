@@ -121,7 +121,8 @@ integrations.
 - **Local sessions:** nothing.
 - **Connected sessions:** your computer's hostname without its network, names
   and titles, Claude Code's own session titles among them unless you run
-  `substate titles off`, tracked file paths, changed line ranges, branch names, commit
+  `substate titles off`, the line an agent writes on what it is doing under the
+  same switch, whether it runs in Claude Code or Codex, tracked file paths, changed line ranges, branch names, commit
   IDs, the paths a session changed when it asks about a failing test, and the
   keys and comments your agents write. File contents, diffs and prompts are
   never sent.

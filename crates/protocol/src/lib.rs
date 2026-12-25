@@ -78,6 +78,11 @@ pub struct WorkingSet {
     /// dashboard can write a command ready to run. Never an identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// Personal presentation only, as the title is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<Doing>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<Tool>,
     /// Display only: pure insertions in worktree coordinates. Never use
     /// these ranges for overlap decisions; `files` counts each insertion as
     /// the base lines beside it.
@@ -137,6 +142,23 @@ pub struct WorkingSet {
     pub files: BTreeMap<String, Option<Vec<Lines>>>,
 }
 
+/// What a session said it does next or waits for, in its own words, and when
+/// it said so, in Unix seconds. It wakes no one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Doing {
+    pub text: String,
+    pub at: u64,
+}
+
+/// The tool a session runs in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    ClaudeCode,
+    Codex,
+}
+
 /// A path's ranges on newer contents: `lines[i]` is the path's `i`th range
 /// there, widened over any change the branch made beside or inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +188,9 @@ impl WorkingSet {
         }
         if let Some(title) = &self.task_title {
             validate_task_title(title)?;
+        }
+        if let Some(doing) = &self.doing {
+            validate_task_title(&doing.text)?;
         }
         if let Some(branch) = &self.branch {
             validate_branch(branch)?;
@@ -699,6 +724,8 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
     let mut work = WorkingSet {
         task_title: None,
         session_name: None,
+        doing: None,
+        tool: None,
         insertions: Default::default(),
         repository_name: None,
         git: None,

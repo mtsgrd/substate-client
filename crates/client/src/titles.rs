@@ -106,7 +106,25 @@ fn fit(title: &str) -> Option<String> {
     Some(short.to_owned())
 }
 
-/// `substate titles [on|off]`: whether this computer's sessions send them.
+/// What `--doing` says, to send: nothing where titles are off. Never an
+/// error, or a session would go without its listener for a long line.
+pub(super) fn doing(said: Option<&str>) -> io::Result<Option<String>> {
+    let Some(said) = said else { return Ok(None) };
+    Ok(Some(if off()? {
+        String::new()
+    } else {
+        fit(said).unwrap_or_default()
+    }))
+}
+
+/// What a watch that ended adds to its rearm line.
+pub(super) fn ask() -> Option<&'static str> {
+    let sent = off().is_ok_and(|off| !off);
+    sent.then_some("Add --doing \"…\" with what you do next or wait for, in one short line.")
+}
+
+/// `substate titles [on|off]`: whether this computer's sessions send them,
+/// and what `--doing` says.
 pub(super) fn run(words: &[&str]) -> io::Result<()> {
     let home = Home::base()?;
     match words {
@@ -129,7 +147,7 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
         io::stdout(),
         "{}",
         if off()? {
-            "Titles are off. Sessions are named by their branch, or by --title."
+            "Titles are off, and what --doing says stays here. Sessions are named by their branch, or by --title."
         } else {
             "Titles are on. A session goes by its title in Claude Code, updated when it starts or listens."
         }

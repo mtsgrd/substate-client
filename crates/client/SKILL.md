@@ -40,6 +40,13 @@ For a named session in a paired or already initialized worktree, run
 `substate start --session NAME` in the opted-in checkout. In Claude Code the
 session goes by its own title there, and follows a rename when you next start
 or watch. If the user doesn't want titles sent, run `substate titles off`.
+Say what you are doing with `--doing "TEXT"`, on start and each time you rearm
+your listener: one short line on your next step or what you wait for, such as
+"Waiting for the landing, then releasing it". The people you share the
+repository with see it on the dashboard, and it wakes no one. Use your own
+words: never quote the user or a file, and leave out secrets, customers and
+anything private. When your work changes between wakes, run `substate start
+--session NAME --doing "TEXT"`, which leaves the listener running.
 Elsewhere, if the user supplies a dashboard title, add `--title "TITLE"`.
 Repeat start with the same session to update it. Never write a title from
 a prompt or transcript yourself. Use `--repository-name LABEL` for an
@@ -85,8 +92,8 @@ started, by its own task or process ID. Never kill listeners by name
   nothing: run it again.
 
 Every watch exits after one wake and ends with the command that rearms it.
-Act on current advice, then run that command in the background before
-anything else, even after an empty read. A session without a running
+Act on current advice, then run that command in the background, with
+`--doing`, before anything else, even after an empty read. A session without a running
 listener hears nothing: no overlap, landing or role work. Skip rearming an
 explicitly retired session. A listener outlives a daemon restart or crash.
 After `substate daemon stop` it exits and says so: listen again only once
@@ -170,8 +177,8 @@ Use the exact status key agreed with the other sessions.
   to narrow it, such as `'checks/**'`. `'substate/**'` lists what Substate
   knows: sessions, roles, queues and GitHub results.
 - Read the current status with `substate read KEY --session NAME`.
-  For a dashboard row labelled **Test · Login**, use the status key
-  shown underneath, such as `test/login`.
+  The dashboard's **Store** shows every key by its path. A row elsewhere
+  labelled **Test · Login** is the key `test/login`.
 - Create or change a status with `substate set KEY STATUS --session NAME`.
   Common values are `running`, `ready` and `failed`. Use a custom value when
   the task calls for one. Add `--if-version 0` to create only, or pass the

@@ -143,9 +143,10 @@ enum Command {
             here until substate track."
     )]
     Ignore,
-    /// Say whether sessions go by their titles in Claude Code
+    /// Say whether sessions send their titles and what they are doing
     #[command(
-        long_about = "Say whether this computer's sessions go by their titles in Claude Code.\n\
+        long_about = "Say whether this computer's sessions go by their titles in Claude Code\n\
+            and send what --doing says.\n\
             They do unless you turn it off: the title goes to your workspace, where\n\
             people you share the repository with see it. Substate takes the title\n\
             alone, and nothing else, from the session's file on this computer."
@@ -190,6 +191,9 @@ enum Command {
         /// A short label for the repository, instead of the remote's owner/name.
         #[arg(long, value_name = "LABEL")]
         repository_name: Option<String>,
+        /// What you do next or wait for, in one short line, for the dashboard.
+        #[arg(long, value_name = "TEXT")]
+        doing: Option<String>,
     },
     /// Retire a session and cancel its watch
     End {
@@ -294,6 +298,9 @@ enum Command {
             requires = "session"
         )]
         role: Option<String>,
+        /// What you do next or wait for, in one short line, for the dashboard.
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["now", "role"])]
+        doing: Option<String>,
         /// Hand what this session holds in the role back to another listener.
         #[arg(long, requires = "role")]
         release: bool,
@@ -639,11 +646,13 @@ impl Cli {
                 session,
                 title,
                 repository_name,
+                doing,
             } => {
                 word("start");
                 flag(&mut word, "--title", title.as_deref());
                 flag(&mut word, "--repository-name", repository_name.as_deref());
                 flag(&mut word, "--session", session.session.as_deref());
+                flag(&mut word, "--doing", doing.as_deref());
             }
             Command::End { session } => {
                 word("end");
@@ -866,6 +875,7 @@ fn watch(command: Command, mut word: impl FnMut(&str)) {
         release,
         session,
         json,
+        doing,
     } = command
     else {
         unreachable!("watch is only called with its own command")
@@ -893,6 +903,7 @@ fn watch(command: Command, mut word: impl FnMut(&str)) {
     if json {
         word("--json");
     }
+    flag(&mut word, "--doing", doing.as_deref());
 }
 
 /// The words of the commands `help --all` adds.

@@ -254,6 +254,8 @@ impl Checkout {
             repository_name: None,
             task_title: None,
             session_name: None,
+            doing: None,
+            tool: None,
             git,
             cherry_picks: evidence.cherry_picks,
             commits: evidence.commits,

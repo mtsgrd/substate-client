@@ -690,6 +690,10 @@ fn idle_watch_allows_stale_reads_and_has_only_one_waiter() {
     for action in ["read", "watch", "read"] {
         assert_eq!(success(finish(tool(action).spawn().unwrap())), "");
     }
+    // Saying what it is doing leaves the one listener running.
+    let mut says = tool("watch");
+    says.args(["--doing", "Wait for review"]);
+    assert_eq!(success(finish(says.spawn().unwrap())), "");
     run.until("waits=1");
     run.collision();
     success(finish(watch));
@@ -1457,19 +1461,21 @@ fn a_session_takes_its_title_from_claude_code_until_titles_are_off() {
     fs::write(project.join("s-1.jsonl"), file).unwrap();
     let start = |id: &str| {
         let mut cmd = session_command(home.path(), "start");
+        cmd.args(["--doing", " Fix  the\ntest "]);
         cmd.env("CLAUDE_CONFIG_DIR", config.path())
             .env("CLAUDE_CODE_SESSION_ID", id);
         let child = cmd.spawn().unwrap();
         let request = reply_to_start(&socket, true);
         assert!(finish(child).status.success());
         assert!(!request.to_string().contains("private message"));
-        request["title"].clone()
+        [&request["title"], &request["doing"]].map(Value::clone)
     };
-    assert_eq!(start("s-1"), "Fix sign-in");
-    assert_eq!(start("s-2"), Value::Null);
-    assert_eq!(start("../elsewhere/s-1"), Value::Null);
+    let doing = Value::from("Fix the test");
+    assert_eq!(start("s-1"), ["Fix sign-in".into(), doing.clone()]);
+    assert_eq!(start("s-2"), [Value::Null, doing.clone()]);
+    assert_eq!(start("../elsewhere/s-1"), [Value::Null, doing]);
     fs::write(home.path().join("titles"), "off\n").unwrap();
-    assert_eq!(start("s-1"), "");
+    assert_eq!(start("s-1"), ["", ""]);
 }
 
 /// A fake daemon with no pairing or network, and the socket its counts

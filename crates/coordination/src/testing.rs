@@ -20,6 +20,8 @@ pub(crate) fn working_set(
         repository_name: None,
         task_title: None,
         session_name: None,
+        doing: None,
+        tool: None,
         insertions: BTreeMap::new(),
         git: None,
         origins: BTreeMap::new(),

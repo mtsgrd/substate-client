@@ -23,6 +23,8 @@ fn active() -> BTreeMap<SessionId, WorkingSet> {
                 repository_name: None,
                 task_title: None,
                 session_name: None,
+                doing: None,
+                tool: None,
                 insertions: Default::default(),
                 cherry_picks: Default::default(),
                 bases: BTreeMap::new(),

@@ -9,8 +9,8 @@ use std::time::Duration;
 use substate_client::behavior::{Link, Tracker};
 use substate_observation::{HunkFingerprint, LiveObserver, Worktree, new_report_id, random_id};
 use substate_protocol::{
-    Advice, Audience, MachineId, PersonId, Registration, ReportId, Scope, Service, SessionId,
-    WorkingSet, diagnostics::Event, keys,
+    Advice, Audience, Doing, MachineId, PersonId, Registration, ReportId, Scope, Service,
+    SessionId, Tool, WorkingSet, diagnostics::Event, keys,
 };
 
 const RETRY: Duration = Duration::from_secs(3);
@@ -62,6 +62,37 @@ pub trait Ask {
     ) -> Option<Answer>;
 }
 
+/// What a command says of its session, besides what it does. None says
+/// nothing of it, and an empty text clears it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Said {
+    /// Its name in the tool that runs it.
+    pub title: Option<String>,
+    /// The agent that acts as it, if its tool says.
+    pub agent: Option<String>,
+    /// What it does next or waits for.
+    pub doing: Option<String>,
+}
+
+/// The tool of an agent, as `identity::agent` names it: the Claude Code and
+/// the Codex session, a slash between. With both, one runs in the other, and
+/// which can't be told.
+fn tool(agent: Option<&str>) -> Option<Tool> {
+    match agent?.split_once('/')? {
+        (id, "") if !id.is_empty() => Some(Tool::ClaudeCode),
+        ("", id) if !id.is_empty() => Some(Tool::Codex),
+        _ => None,
+    }
+}
+
+/// The time, in Unix seconds.
+fn today() -> u64 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .map_or(0, |since| since.as_secs())
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Binding {
     pub actor: Registration,
@@ -79,6 +110,8 @@ pub struct Binding {
     // given at start: it is what the person sees, and it follows renames.
     #[serde(default)]
     tool_title: Option<String>,
+    #[serde(default)]
+    doing: Option<Doing>,
     // Only the affected binding gets a new ID when a shared snapshot is
     // relabelled. Retain the same ID on retries, even across idle periods.
     #[serde(skip)]
@@ -122,18 +155,26 @@ impl Binding {
         Ok(())
     }
 
-    /// Take the session's name in the tool that runs it. Empty is none.
-    fn name(&mut self, title: &str, tree: Option<&Tree>) -> Result<(), &'static str> {
-        let next = (!title.is_empty()).then(|| title.to_owned());
-        if next != self.tool_title {
-            if let Some(title) = &next {
-                substate_protocol::validate_task_title(title)?;
-            }
-            if let Some(tree) = tree {
-                self.relabelled(tree)?;
-            }
-            self.tool_title = next;
+    /// Take what a command said of the session.
+    fn said(&mut self, said: Said, tree: Option<&Tree>) -> Result<(), &'static str> {
+        let filled = |text: String| (!text.is_empty()).then_some(text);
+        let title = said.title.map_or_else(|| self.tool_title.clone(), filled);
+        let doing = said.doing.map_or_else(
+            || self.doing.clone(),
+            |text| filled(text).map(|text| Doing { text, at: today() }),
+        );
+        let agent = said.agent.or_else(|| self.agent.clone());
+        let texts = title.iter().chain(doing.iter().map(|d| &d.text));
+        for text in texts {
+            substate_protocol::validate_task_title(text)?;
         }
+        let shown = title != self.tool_title
+            || doing != self.doing
+            || tool(agent.as_deref()) != tool(self.agent.as_deref());
+        if shown && let Some(tree) = tree {
+            self.relabelled(tree)?;
+        }
+        (self.tool_title, self.doing, self.agent) = (title, doing, agent);
         Ok(())
     }
 
@@ -178,6 +219,8 @@ impl Binding {
                 .tool_title
                 .clone()
                 .or_else(|| self.labels.task_title.clone());
+            report.doing.clone_from(&self.doing);
+            report.tool = tool(self.agent.as_deref());
             // The name given at start, for commands on the personal dashboard.
             report.session_name = substate_protocol::validate_session_name(&name.0)
                 .is_ok()
@@ -193,6 +236,8 @@ impl Binding {
             report.repository_name = None;
             report.task_title = None;
             report.session_name = None;
+            report.doing = None;
+            report.tool = None;
         }
         Some(report)
     }
@@ -699,6 +744,7 @@ impl Live {
             ending: None,
             labels: Labels::default(),
             tool_title: None,
+            doing: None,
             revision: None,
             run: Activity {
                 starting: true,
@@ -712,18 +758,11 @@ impl Live {
         Ok(())
     }
 
-    /// Take a session's name in the tool that runs it.
-    pub fn name(&self, state: &mut State, id: &SessionId, title: &str) -> Result<(), &'static str> {
+    /// Take what a command said of a session.
+    pub fn said(&self, state: &mut State, id: &SessionId, said: Said) -> Result<(), &'static str> {
         match state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
-            Some(b) if !b.ending() => b.name(title, self.trees.get(&b.root)),
+            Some(b) if !b.ending() => b.said(said, self.trees.get(&b.root)),
             _ => Ok(()),
-        }
-    }
-
-    /// Take which agent acts as a session.
-    pub fn taken_by(state: &mut State, id: &SessionId, agent: String) {
-        if let Some(b) = state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
-            b.agent = Some(agent);
         }
     }
 
@@ -755,7 +794,14 @@ impl Live {
 
     pub fn forget_titles(&self, state: &mut State) -> Result<(), &'static str> {
         let ids: Vec<_> = state.sessions.keys().cloned().collect();
-        ids.iter().try_for_each(|id| self.name(state, id, ""))
+        ids.iter().try_for_each(|id| {
+            let nothing = Said {
+                title: Some(String::new()),
+                doing: Some(String::new()),
+                agent: None,
+            };
+            self.said(state, id, nothing)
+        })
     }
 
     /// Watch what follows a printed signal. Returns what it settles about
@@ -949,12 +995,12 @@ impl Live {
     }
 }
 
-#[test]
-fn retry_uses_the_same_report_id_and_labels_stay_personal() {
-    use substate_client::fixture::Scenario;
-    let fixture = Scenario::login();
-    let mut work = fixture.steps[0].work.clone();
-    let mut binding = Binding {
+#[cfg(test)]
+fn bound(
+    fixture: &substate_client::fixture::Scenario,
+    revision: Option<(ReportId, ReportId)>,
+) -> Binding {
+    Binding {
         actor: fixture.actor(&fixture.sessions[0]).unwrap(),
         root: PathBuf::new(),
         checkout: Some("c".repeat(32)),
@@ -965,9 +1011,45 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
             repository_name: Some("private-name".into()),
         },
         tool_title: None,
-        revision: Some((work.report.clone(), ReportId("renamed".into()))),
+        doing: None,
+        revision,
         run: Activity::default(),
+    }
+}
+
+#[test]
+fn what_a_session_is_doing_stays_until_it_says_otherwise() {
+    let fixture = substate_client::fixture::Scenario::login();
+    let work = &fixture.steps[0].work;
+    let mut binding = bound(&fixture, None);
+    let shown = |binding: &Binding| {
+        let report = binding.pending_report(work, None, &SessionId("login".into()));
+        let report = report.unwrap();
+        (report.doing.map(|d| d.text), report.tool)
     };
+    let says = |text: &str, agent: &str| Said {
+        doing: Some(text.into()),
+        agent: Some(agent.into()),
+        ..Said::default()
+    };
+    binding.said(says("Fix the test", "a/"), None).unwrap();
+    binding.said(Said::default(), None).unwrap();
+    let fixing = (Some("Fix the test".into()), Some(Tool::ClaudeCode));
+    assert_eq!(shown(&binding), fixing);
+    // Codex in Claude Code, or the other way round: which can't be told.
+    binding.said(says("", "a/b"), None).unwrap();
+    assert_eq!(shown(&binding), (None, None));
+}
+
+#[test]
+fn retry_uses_the_same_report_id_and_labels_stay_personal() {
+    use substate_client::fixture::Scenario;
+    let fixture = Scenario::login();
+    let mut work = fixture.steps[0].work.clone();
+    let mut binding = bound(
+        &fixture,
+        Some((work.report.clone(), ReportId("renamed".into()))),
+    );
     let name = SessionId("login".into());
     let report = binding.pending_report(&work, None, &name).unwrap();
     assert_eq!(report.report.0, "renamed");
@@ -985,21 +1067,33 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
         report.and_then(|r| r.task_title)
     };
     binding.run.published = None;
-    binding.name("Name in the tool", None).unwrap();
+    let named = |title: &str| Said {
+        title: Some(title.into()),
+        ..Said::default()
+    };
+    binding.said(named("Name in the tool"), None).unwrap();
     assert_eq!(title(&binding).as_deref(), Some("Name in the tool"));
-    binding.name("", None).unwrap();
+    binding.said(named(""), None).unwrap();
     assert_eq!(title(&binding).as_deref(), Some("Personal title"));
-    binding.name("Name in the tool", None).unwrap();
+    binding.said(named("Name in the tool"), None).unwrap();
     work.report = ReportId("new-observation".into());
     work.task_title = Some("private title".into());
     work.repository_name = Some("another-name".into());
+    let agent = Some("a/".into());
+    let doing = Some("private".into());
+    let said = Said {
+        title: None,
+        agent,
+        doing,
+    };
+    binding.said(said, None).unwrap();
     binding.actor.scope.audience = Audience::PublicUpstream;
     let public = binding
         .pending_report(&work, Some("owner/repo"), &name)
         .unwrap();
     assert_eq!(public.report, work.report);
     assert!(public.task_title.is_none() && public.repository_name.is_none());
-    assert!(public.session_name.is_none());
+    assert!(public.session_name.is_none() && public.doing.is_none() && public.tool.is_none());
 }
 
 #[test]

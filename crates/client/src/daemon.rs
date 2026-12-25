@@ -701,8 +701,7 @@ impl<S: Connection> Daemon<'_, S> {
                 json,
                 labelled,
                 joins: _,
-                title,
-                agent,
+                said,
             } => {
                 if let Some(expected) = guard
                     && !self
@@ -712,7 +711,10 @@ impl<S: Connection> Daemon<'_, S> {
                     return Ok(Some(Reply::Done));
                 }
                 let reply = self.session(peer, action, id.clone(), dir, fixture, now);
-                self.identified(&reply, &id, title, agent)?;
+                // Said of the session once the command itself is taken.
+                if reply.is_ok() {
+                    self.live.said(&mut self.state, &id, *said)?;
+                }
                 if let Some(subscription) = &mut peer.subscription {
                     subscription.json = json;
                     subscription.labelled = labelled;
@@ -746,24 +748,6 @@ impl<S: Connection> Daemon<'_, S> {
         let mut bytes = vec![];
         self.trace.log.export(&mut bytes).expect("write to memory");
         Reply::Text(String::from_utf8(bytes).expect("JSON Lines"))
-    }
-
-    /// The name and agent a session command brought, once the command itself
-    /// is taken.
-    fn identified(
-        &mut self,
-        reply: &Result<Option<Reply>, &'static str>,
-        id: &SessionId,
-        title: Option<String>,
-        agent: Option<String>,
-    ) -> Result<(), &'static str> {
-        if reply.is_err() {
-            return Ok(());
-        }
-        if let Some(agent) = agent {
-            Live::taken_by(&mut self.state, id, agent);
-        }
-        title.map_or(Ok(()), |title| self.live.name(&mut self.state, id, &title))
     }
 
     fn own(&self, checkout: &SessionId, own: &SessionId, agent: &str, now: Duration) -> Reply {

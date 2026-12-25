@@ -113,14 +113,11 @@ enum Request {
         /// one, instead of taking over from it.
         #[serde(default)]
         joins: bool,
-        /// The session's name in the tool that runs it, or empty for none.
-        #[serde(default)]
-        title: Option<String>,
-        /// The agent that acts as the session, if its tool says.
-        #[serde(default)]
-        agent: Option<String>,
+        #[serde(flatten)]
+        said: Box<live::Said>,
     },
-    /// Titles were turned off: no session here has one of its tool's.
+    /// Titles were turned off: no session here has one of its tool's, or
+    /// says what it is doing.
     ForgetTitles,
     Reminder {
         id: SessionId,
@@ -352,8 +349,10 @@ fn watch_command(args: &[&str]) -> io::Result<()> {
 }
 
 /// `joins` has a watch that names keys add them to the session's running
-/// listener. Only a program that needs the wakes itself takes over.
-fn run(args: &[&str], joins: bool) -> io::Result<()> {
+/// listener. Only a program that needs the wakes itself takes over. `doing`
+/// is what a start or watch says of its session, the first if of several.
+fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
+    let doing = titles::doing(doing)?;
     // `watch --json` is the same listener. It prints what changed as JSON.
     let json = args.first() == Some(&"watch") && args.contains(&"--json");
     let plain: Vec<&str> = args
@@ -362,7 +361,7 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
         .filter(|arg| *arg != "--json")
         .collect();
     let args = if json { &plain[..] } else { args };
-    if !json && codex::intercept(args)? {
+    if !json && codex::intercept(args, doing.as_deref())? {
         return Ok(());
     }
     if args.first() == Some(&"start") {
@@ -398,7 +397,7 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
             }
             let (keys, sessions) = several(rest).expect("just matched");
             let action = Action::parse(&[&["watch"], keys].concat())?;
-            return watch_sessions(action, sessions.iter().skip(1).step_by(2).copied());
+            return watch_sessions(action, doing, sessions.iter().skip(1).step_by(2).copied());
         }
         ["start" | "set", ..] | ["watch" | "end"] | ["watch", "--now"] | [.., "--session", _] => {
             session_request(args, json)?
@@ -409,8 +408,12 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
         ["daemon", "diagnostics"] => Request::Diagnostics,
         _ => return Err(io::Error::other(HELP)),
     };
-    if let Request::Session { joins: asked, .. } = &mut request {
+    if let Request::Session {
+        joins: asked, said, ..
+    } = &mut request
+    {
         *asked = joins && !json;
+        said.doing = doing;
     }
     let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
     send_request(args, request, out)
@@ -450,8 +453,11 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
         json,
         labelled,
         joins: false,
-        title,
-        agent,
+        said: Box::new(live::Said {
+            title,
+            agent,
+            doing: None,
+        }),
     })
 }
 
@@ -472,10 +478,14 @@ fn several<'a, 'b>(rest: &'a [&'b str]) -> Option<(&'a [&'b str], &'a [&'b str])
 }
 
 /// One listener for several sessions, each in its own checkout. The first
-/// does `first`, which may name keys, and the rest only listen. It ends
+/// does `first`, which may name keys, says `doing`, and the rest only listen. It ends
 /// with the first wake for any of them, as a watch of one does. A wake that
 /// arrives as it ends is never printed, so it comes again.
-fn watch_sessions<'a>(first: Action, names: impl Iterator<Item = &'a str>) -> io::Result<()> {
+fn watch_sessions<'a>(
+    first: Action,
+    mut says: Option<String>,
+    names: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
     static PRINTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
     /// Takes the right to print at its first whole wake and keeps it.
     #[derive(Default)]
@@ -510,7 +520,10 @@ fn watch_sessions<'a>(first: Action, names: impl Iterator<Item = &'a str>) -> io
     for name in names {
         waiting += 1;
         let action = first.take().unwrap_or(Action::Wait);
-        let request = request_for(SessionId(name.into()), action, false, true)?;
+        let mut request = request_for(SessionId(name.into()), action, false, true)?;
+        if let Request::Session { said, .. } = &mut request {
+            said.doing = says.take();
+        }
         let stream = home
             .client(true)?
             .ok_or_else(|| io::Error::other("daemon stopped"))?;
@@ -712,14 +725,21 @@ fn dispatch() -> io::Result<i32> {
         cli::Parsed::Words(words, command) => (words, command),
     };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    // What a session is doing now is never part of the command to run again.
+    let (words, doing) = match words.as_slice() {
+        ["start" | "watch", .., "--doing", text] => {
+            (words[..words.len() - 2].to_vec(), Some(*text))
+        }
+        _ => (words, None),
+    };
     if let ["run", flags @ ..] = words.as_slice() {
         let _job = update::job()?;
         return groups::run(flags, &command);
     }
     if let ["watch", "--follow", rest @ ..] = words.as_slice() {
-        return follow(rest);
+        return follow(rest, doing);
     }
-    if let Err(e) = run(&words, true) {
+    if let Err(e) = run(&words, true, doing) {
         if words.first() == Some(&"watch") && listen_again(&e, &words) {
             return Ok(1);
         }
@@ -734,6 +754,11 @@ fn dispatch() -> io::Result<i32> {
     if let Some(line) = rearm(&words) {
         // Agents act on a wake and forget the listener; say it where they look.
         eprintln!("{line}");
+        if without_sessions(&words, &gone()).is_some()
+            && let Some(ask) = titles::ask()
+        {
+            eprintln!("{ask}");
+        }
     }
     Ok(0)
 }
@@ -753,13 +778,13 @@ fn listen_again(error: &io::Error, command: &[&str]) -> bool {
 /// `watch --follow`: one watch after another, each wake printed whole as it
 /// comes, for a tool that turns printed lines into messages. It ends only on
 /// an error, or once every session it waits for ended or was taken over.
-fn follow(rest: &[&str]) -> io::Result<i32> {
+fn follow(rest: &[&str], mut doing: Option<&str>) -> io::Result<i32> {
     let mut words = vec!["watch"];
     words.extend(rest);
     let mut told_moved = None;
     loop {
         let began = std::time::Instant::now();
-        if let Err(e) = run(&words, false) {
+        if let Err(e) = run(&words, false, doing.take()) {
             let mut again = vec!["watch", "--follow"];
             again.extend(&words[1..]);
             if listen_again(&e, &again) {

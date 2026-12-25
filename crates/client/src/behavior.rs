@@ -302,6 +302,8 @@ mod tests {
             repository_name: None,
             task_title: None,
             session_name: None,
+            doing: None,
+            tool: None,
             insertions: Default::default(),
             git: None,
             cherry_picks: Default::default(),

@@ -38,7 +38,7 @@ Tests, fixtures and the CI workflow don't ship in a release.
 - A2 The user's account on the computer: running code there gives everything the agent can reach.
 - A3 Source code and prompts: they stay on the computer. The service gets the computer's hostname, paths, line
   ranges, branches, commit IDs, names, titles, keys and comments. A title can be the one Claude Code wrote from the
-  conversation, unless `substate titles off`.
+  conversation, unless `substate titles off`, which also keeps an agent's line on what it is doing.
 - A4 The agent's attention: advice that looks like Substate's own words can steer what an agent does next.
 - A5 The user's work: uncommitted changes, and files the user edited.
 

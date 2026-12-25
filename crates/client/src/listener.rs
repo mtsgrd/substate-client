@@ -83,8 +83,8 @@ impl<'a> Replies<'a> {
         }
         let result = send(&stream, &request);
         // The daemon has it now. It may be old by the time this listens again.
-        if let Request::Session { title, .. } = &mut request {
-            *title = None;
+        if let Request::Session { said, .. } = &mut request {
+            (said.title, said.doing) = (None, None);
         }
         let mut replies = Self {
             reader: BufReader::new(stream),

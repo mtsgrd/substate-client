@@ -43,8 +43,7 @@ fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result
         json: false,
         labelled: false,
         joins: false,
-        title: None,
-        agent: None,
+        said: Box::default(),
     })
 }
 
@@ -87,7 +86,7 @@ fn usable(thread: &str) -> bool {
 
 /// Handle `watch` and `watch --now` inside Codex Desktop. False leaves the
 /// command to the ordinary listener.
-pub fn intercept(args: &[&str]) -> io::Result<bool> {
+pub fn intercept(args: &[&str], doing: Option<&str>) -> io::Result<bool> {
     let (now, session) = match args {
         ["watch"] => (false, None),
         ["watch", "--now"] => (true, None),
@@ -117,7 +116,7 @@ pub fn intercept(args: &[&str]) -> io::Result<bool> {
         )?;
         return Ok(false);
     }
-    watch(&home, &thread, &session)?;
+    watch(&home, &thread, &session, doing)?;
     Ok(true)
 }
 
@@ -168,11 +167,22 @@ fn receive(home: &Home, thread: &str, session: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-fn watch(home: &Home, thread: &str, session: &str) -> io::Result<()> {
+fn watch(home: &Home, thread: &str, session: &str, says: Option<&str>) -> io::Result<()> {
     let (state, file, mut pending) = load(home, thread, session)?;
     let Some(initial) = status(home, session)? else {
         return Ok(());
     };
+    if let Some(says) = says
+        && let Some(stream) = home.client(false)?
+    {
+        // Whether or not another watcher runs. The guard keeps a retired
+        // session retired.
+        let mut request = guarded(session, initial.registration.clone(), Action::Start)?;
+        if let Request::Session { said, .. } = &mut request {
+            said.doing = Some(says.to_owned());
+        }
+        crate::exchange(stream, request, io::sink())?;
+    }
     if pending.queue.pending() && pending.registration.as_ref() == Some(&initial.registration) {
         // One reminder already covers whatever is unread now.
         let _ = crate::reminder(session, 0, Event::Coalesced);

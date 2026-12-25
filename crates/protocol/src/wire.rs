@@ -214,7 +214,9 @@ impl Frame<Request> {
                 if !matches!(authenticated.scope.audience, crate::Audience::Personal(_))
                     && (work.repository_name.is_some()
                         || work.task_title.is_some()
-                        || work.session_name.is_some())
+                        || work.session_name.is_some()
+                        || work.doing.is_some()
+                        || work.tool.is_some())
                 {
                     return Err("display labels require a personal audience");
                 }
