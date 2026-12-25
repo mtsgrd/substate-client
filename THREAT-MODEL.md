@@ -83,8 +83,8 @@ Tests, fixtures and the CI workflow don't ship in a release.
   - I3 `substate discover` reads committed files through Git with the system and user configuration left out, and
     refuses output over its limit. Enforced: `crates/client/src/discovery/scan.rs` `git_bounded`,
     `crates/observation/src/git.rs` `isolated_git`.
-  - I4 A report has no field for file contents or diffs, and unknown fields are refused.
-    Enforced: `crates/protocol/src/lib.rs` `WorkingSet`, `deny_unknown_fields`.
+  - I4 A report has no field for file contents or diffs, and unknown fields are dropped before
+    anything is stored. Enforced: `crates/protocol/src/lib.rs` `WorkingSet`.
 - sinks: Git processes, reports to the service, text printed to the agent
 
 ### S2 Text from other sessions

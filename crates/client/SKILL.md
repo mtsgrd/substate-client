@@ -11,6 +11,11 @@ Replace `NAME` with the assigned session name. For a new session without an
 assigned name, choose a unique short name using letters, digits, hyphens
 or underscores.
 
+If the shell can't find `substate`, it is usually installed but not on this
+shell's `PATH`: run `~/.local/bin/substate` in its place, in every command
+here and in wakes. If that is missing too, tell the user once that Substate
+isn't running for this work, then go on without it.
+
 ## Ask before tracking
 
 `substate start` refuses in a repository the user hasn't decided on, and
@@ -31,10 +36,10 @@ The answer covers every worktree of the repository. Never run `track` or
 
 ## Start or continue a session
 
-For a first local-only session in an unpaired worktree, run `substate start`
-and use the printed session name for `NAME`. Sessions and local state stay
-in memory. A paired worktree can report tracked paths, line ranges, Git
-metadata and a short repository label to the configured workspace.
+In a worktree that isn't paired with an account, run `substate start` without
+`--session` and use the printed session name for `NAME`. Sessions and local
+state stay in memory. A paired worktree can report tracked paths, line
+ranges, Git metadata and a short repository label to the configured workspace.
 
 For a named session in a paired or already initialized worktree, run
 `substate start --session NAME` in the opted-in checkout. In Claude Code the

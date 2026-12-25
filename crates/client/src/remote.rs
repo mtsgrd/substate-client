@@ -93,7 +93,8 @@ pub fn configured(home: &Path) -> std::io::Result<bool> {
 pub fn require_machine(home: &Path) -> std::io::Result<()> {
     if !home.join(PAIRED).try_exists()? && !home.join(OPERATOR_TOKEN).try_exists()? {
         return Err(std::io::Error::other(
-            "run substate login in this Git worktree or select a configured SUBSTATE_HOME",
+            "this needs an account: run substate login in this Git worktree. Without one, \
+             use substate start and substate watch with no --session",
         ));
     }
     Ok(())

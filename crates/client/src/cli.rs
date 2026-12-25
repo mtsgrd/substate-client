@@ -36,8 +36,9 @@ with your workspace, run substate login in each repository first, and give
 each linked worktree a session of its own. The client keeps its files in
 ~/.substate, or SUBSTATE_HOME when set to an absolute directory.
 
-Hosted login, start and end send the command, whether it worked and an ID
-that names no account to PostHog EU. Set SUBSTATE_ANALYTICS=0 to opt out.
+Without a login, sessions send nothing. With one, login, start and end also
+send the command, whether it worked and an ID that names no account to
+PostHog EU. Set SUBSTATE_ANALYTICS=0 to opt out.
 Local diagnostics stay on this computer. Colour shows only at a terminal:
 --color never or NO_COLOR turns it off.";
 

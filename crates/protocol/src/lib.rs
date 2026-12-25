@@ -60,14 +60,17 @@ pub struct Registration {
 
 /// Inclusive, one-based lines in the comparison base.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Lines {
     pub start: NonZeroU32,
     pub end: NonZeroU32,
 }
 
+/// What a session reports of its work. A client can be newer than the server,
+/// above all once a deploy is rolled back, and so can a report the server
+/// saved. So a report's unknown fields are skipped, here and in what it holds,
+/// and never kept. Operations refuse theirs: a condition skipped would change
+/// what they do.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct WorkingSet {
     /// Personal presentation only. Never used for identity or coordination.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,10 +84,18 @@ pub struct WorkingSet {
     /// Personal presentation only, as the title is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<Doing>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool: Option<Tool>,
     /// How the person opens the session in that tool. Theirs alone to see.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "known",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tool_session: Option<ToolSession>,
     /// Display only: pure insertions in worktree coordinates. Never use
     /// these ranges for overlap decisions; `files` counts each insertion as
@@ -145,10 +156,19 @@ pub struct WorkingSet {
     pub files: BTreeMap<String, Option<Vec<Lines>>>,
 }
 
+/// A label only shown, or none where it names something newer than this knows.
+fn known<'de, T, D>(from: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// What a session said it does next or waits for, in its own words, and when
 /// it said so, in Unix seconds. It wakes no one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Doing {
     pub text: String,
     pub at: u64,
@@ -164,7 +184,6 @@ pub enum Tool {
 
 /// A session as its tool knows it, which opens only on its own computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToolSession {
     pub id: String,
     pub surface: Surface,
@@ -182,7 +201,6 @@ pub enum Surface {
 /// A path's ranges on newer contents: `lines[i]` is the path's `i`th range
 /// there, widened over any change the branch made beside or inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Rebased {
     /// The last commit that changed the path as of the branch's head.
     pub base: String,
@@ -727,6 +745,41 @@ impl Clock {
     pub fn now(&self) -> std::time::Duration {
         self.started + self.elapsed()
     }
+}
+
+#[test]
+fn a_newer_clients_report_reads_without_what_it_added() {
+    use serde_json::json;
+    let commit = "a".repeat(40);
+    let known = json!({
+        "doing": {"text": "Fix the test", "at": 1},
+        "tool": "codex",
+        "tool_session": {"id": "one", "surface": "app"},
+        "git": {"slug": "example/api", "branch": null, "head": commit, "upstream_head": null},
+        "rebased": {"a": {"base": commit, "lines": [{"start": 1, "end": 2}]}},
+        "report": "r", "base": "b", "files": {"a": [{"start": 1, "end": 2}]},
+    });
+    let mut newer = known.clone();
+    for place in [
+        "",
+        "/doing",
+        "/tool_session",
+        "/git",
+        "/rebased/a",
+        "/rebased/a/lines/0",
+        "/files/a/0",
+    ] {
+        newer.pointer_mut(place).unwrap()["added"] = json!({"later": true});
+    }
+    let read = |report: serde_json::Value| serde_json::from_value::<WorkingSet>(report).unwrap();
+    assert_eq!(serde_json::to_value(read(newer.clone())).unwrap(), known);
+
+    // A tool or a place it runs that came later is one not shown.
+    newer["tool"] = "later".into();
+    newer["tool_session"]["surface"] = "later".into();
+    let work = read(newer);
+    assert_eq!((work.tool, work.tool_session), (None, None));
+    assert!(work.doing.is_some());
 }
 
 #[test]
