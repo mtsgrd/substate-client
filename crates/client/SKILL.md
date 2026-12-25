@@ -45,13 +45,16 @@ For a named session in a paired or already initialized worktree, run
 `substate start --session NAME` in the opted-in checkout. In Claude Code the
 session goes by its own title there, and follows a rename when you next start
 or watch. If the user doesn't want titles sent, run `substate titles off`.
-Say what you are doing with `--doing "TEXT"`, on start and each time you rearm
-your listener: one short line on your next step or what you wait for, such as
-"Waiting for the landing, then releasing it". The people you share the
-repository with see it on the dashboard, and it wakes no one. Use your own
-words: never quote the user or a file, and leave out secrets, customers and
-anything private. When your work changes between wakes, run `substate start
---session NAME --doing "TEXT"`, which leaves the listener running.
+Say what you are doing with `--doing "TEXT"`: one short line on your next step
+or what you wait for, such as "Waiting for the landing, then releasing it".
+Keep it true without waiting for a wake. Besides on start and each time you
+rearm your listener, run `substate start --session NAME --doing "TEXT"` when
+the user asks for something new, when you begin another step, and before you
+stop to wait for the user. It leaves the listener running. The people you
+share the repository with see the line on the dashboard, and it wakes no one.
+A wake or a new branch makes it old, and your next command says so. Use your
+own words: never quote the user or a file, and leave out secrets, customers
+and anything private.
 Elsewhere, if the user supplies a dashboard title, add `--title "TITLE"`.
 Repeat start with the same session to update it. Never write a title from
 a prompt or transcript yourself. Use `--repository-name LABEL` for an

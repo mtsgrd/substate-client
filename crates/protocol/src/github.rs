@@ -47,9 +47,53 @@ pub enum Change {
         name: String,
         status: Status,
         updated_at: u64,
+        /// The first place a failed check points at, as `PATH line N`.
+        at: Option<String>,
+    },
+    Review(Review),
+    Pull {
+        number: u64,
+        branch: String,
+        state: Pull,
+        link: String,
     },
     Revoked,
     Renamed,
+}
+
+/// A submitted review of a pull request from a branch of the repository. It
+/// never holds what the review says.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Review {
+    pub id: u64,
+    pub pull: u64,
+    pub branch: String,
+    pub commit: String,
+    pub by: String,
+    pub bot: bool,
+    pub verdict: Verdict,
+    pub link: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+    Commented,
+    /// Taken back, by whoever can on GitHub.
+    Dismissed,
+}
+
+/// Where a pull request is on its way in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pull {
+    Queued,
+    /// It fell out of the merge queue, for GitHub's reason.
+    Left(String),
+    /// Merged or closed: nothing more to say of it.
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

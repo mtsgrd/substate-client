@@ -6,9 +6,9 @@ pub mod sessions;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::keys::{
-    ADVICE, BUILT_IN_SOURCE, BuiltIn, Deploy, Json, Kind, MAX_RULES, MESSAGES, Message, NOTES,
-    Notice, Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key, is_pattern,
-    session_key, watches,
+    ADVICE, About, BUILT_IN_SOURCE, BuiltIn, Deploy, Json, Kind, MAX_RULES, MESSAGES, Message,
+    NOTES, Notice, Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key,
+    is_pattern, session_key, watches,
 };
 use substate_protocol::state::{Outcome, Rollout};
 use substate_protocol::{SessionId, Told, WorkingSet};
@@ -65,9 +65,9 @@ pub struct Store {
     position: u64,
 }
 
-/// One key a reflection writes: the key, what it holds now, and the branch
-/// and commit it is about.
-type Change = (String, Value, Option<(String, String)>);
+/// One key a reflection writes: the key, what it holds now, and whom
+/// it is about.
+type Change = (String, Value, Option<About>);
 
 /// What an integration source reports for one key its scope names.
 #[derive(Clone, Debug, Default)]
@@ -77,8 +77,7 @@ pub struct Reported {
     /// The report's title.
     pub detail: Option<String>,
     pub link: Option<String>,
-    /// As [`BuiltIn::about`]: the branch and commit the result is about.
-    pub about: Option<(String, String)>,
+    pub about: Option<About>,
 }
 
 fn custom(value: Json, commit: Option<String>) -> Value {
@@ -245,7 +244,14 @@ impl Entry {
             }
             _ => Vec::new(),
         };
-        let Value::Custom { commit, .. } = &self.value;
+        let Value::Custom {
+            commit,
+            detail,
+            link,
+            ..
+        } = &self.value;
+        // Others' words stay in the key, to be read as theirs.
+        let ours = self.source.kind == Writer::Service;
         Some(Notice {
             position,
             key: key.into(),
@@ -257,6 +263,8 @@ impl Entry {
             deploy: None,
             standing,
             no_deploy: false,
+            detail: detail.clone().filter(|_| ours),
+            link: link.clone().filter(|_| ours),
         })
     }
 
@@ -971,12 +979,16 @@ impl Store {
         }
         for (key, value, about) in changes {
             self.publish(&key, value, source.clone(), ctx);
-            // A result about a branch and commit wakes the one session there.
-            if let Some(owner) = about.and_then(|(branch, commit)| {
-                crate::routing::owner(&branch, &commit, ctx.active).cloned()
-            }) && let Some(entry) = self.entries.get_mut(&key)
+            // It wakes the one session it is about, or waits for its next wake.
+            if let Some(about) = &about
+                && let Some(owner) = crate::routing::reached(about, ctx.active).cloned()
+                && let Some(entry) = self.entries.get_mut(&key)
             {
-                entry.changed.insert(owner);
+                if matches!(about, About::Note(_)) {
+                    entry.noted.insert(owner);
+                } else {
+                    entry.changed.insert(owner);
+                }
             }
         }
         self.evaluate(ctx);
@@ -1001,6 +1013,8 @@ impl Store {
             BuiltIn {
                 value,
                 commit,
+                detail,
+                link,
                 about,
             },
         ) in current
@@ -1010,11 +1024,17 @@ impl Store {
                 continue;
             }
             let same = self.entries.get(&key).is_some_and(|entry| {
-                matches!(&entry.value, Value::Custom { value: held, commit: at, .. }
-                    if *held == value && *at == commit)
+                matches!(&entry.value, Value::Custom { value: held, commit: at, link: to, .. }
+                    if *held == value && *at == commit && *to == link)
             });
             if !same {
-                changes.push((key.clone(), custom(value, commit), about));
+                let value = Value::Custom {
+                    value,
+                    commit,
+                    detail,
+                    link,
+                };
+                changes.push((key.clone(), value, about));
             }
             kept.insert(key);
         }

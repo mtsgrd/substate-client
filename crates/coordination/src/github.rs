@@ -2,12 +2,13 @@
 //! Ingress and the service own authentication, replay protection and positions.
 mod checks;
 mod notices;
+mod pulls;
 
 use checks::Branch;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::{Change, Fact, Notice, Operation, Record, Status};
-use substate_protocol::keys::{self, BuiltIn, HEADS, HEALTH, built_in_key};
+use substate_protocol::keys::{self, About, BuiltIn, HEADS, HEALTH, built_in_key};
 use substate_protocol::{SessionId, WorkingSet};
 
 type Active = BTreeMap<SessionId, WorkingSet>;
@@ -20,6 +21,9 @@ pub struct State {
     /// Sessions told the default branch is red, to be told when it recovers.
     informed: BTreeSet<SessionId>,
     health_position: u64,
+    /// Open pull requests with a review or a place in the merge queue.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pulls: BTreeMap<u64, pulls::Pull>,
 }
 
 impl State {
@@ -39,6 +43,19 @@ impl State {
         let (branch, head) = match &fact.change {
             Change::Push { branch, head, .. } | Change::Check { branch, head, .. } => {
                 (branch, head)
+            }
+            Change::Review(review) => {
+                pulls::reviewed(&mut self.pulls, review);
+                return Vec::new();
+            }
+            Change::Pull {
+                number,
+                branch,
+                state,
+                link,
+            } => {
+                pulls::moved(&mut self.pulls, *number, branch, state, link);
+                return Vec::new();
             }
             Change::Renamed | Change::Revoked => return Vec::new(),
         };
@@ -85,9 +102,11 @@ impl State {
                 name,
                 status,
                 updated_at,
+                at,
                 ..
             } => {
-                if !state.check(head, name, *status, *updated_at, position) {
+                let result = (*status, at.as_deref());
+                if !state.check(head, name, result, *updated_at, position) {
                     return deliveries;
                 }
             }
@@ -165,7 +184,7 @@ impl State {
                 let built_in = BuiltIn {
                     value: word.into(),
                     commit: Some(head.into()),
-                    about: None,
+                    ..BuiltIn::default()
                 };
                 (check_word(name), built_in)
             })
@@ -179,7 +198,7 @@ impl State {
             Some(BuiltIn {
                 value: sha.into(),
                 commit: Some(sha.into()),
-                about: None,
+                ..BuiltIn::default()
             })
         })
     }
@@ -200,9 +219,21 @@ impl State {
             Some(BuiltIn {
                 value: health.into(),
                 commit: Some(head.into()),
-                about: result.then(|| (name.to_owned(), head.to_owned())),
+                detail: (health == "red").then(|| push.failed_at()).flatten(),
+                about: result.then(|| About::Head(name.to_owned(), head.to_owned())),
+                link: None,
             })
         })
+    }
+
+    /// Each reviewer's latest review of an open pull request, by its branch.
+    pub fn review_keys(&self) -> BTreeMap<String, BuiltIn> {
+        pulls::reviews(&self.pulls)
+    }
+
+    /// Each branch in GitHub's merge queue, or that fell out of it.
+    pub fn merge_queue_keys(&self) -> BTreeMap<String, BuiltIn> {
+        pulls::queue(&self.pulls)
     }
 
     /// A key for each branch `key` gives one, named by the branch's words. A
@@ -390,7 +421,7 @@ pub fn reported(
     let head = BuiltIn {
         value: commit.into(),
         commit: Some(commit.into()),
-        about: None,
+        ..BuiltIn::default()
     };
     (notices, BTreeMap::from([(branch_words(default), head)]))
 }

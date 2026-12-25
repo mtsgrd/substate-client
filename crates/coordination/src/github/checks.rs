@@ -38,6 +38,8 @@ struct Check {
     previous: bool,
     updated_at: u64,
     status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
 }
 
 impl Branch {
@@ -98,7 +100,7 @@ impl Branch {
         &mut self,
         head: &str,
         name: &str,
-        status: Status,
+        (status, at): (Status, Option<&str>),
         updated_at: u64,
         position: u64,
     ) -> bool {
@@ -107,6 +109,7 @@ impl Branch {
         let report = Check {
             updated_at,
             status,
+            at: at.map(Into::into),
             previous: false,
         };
         if let Some(old) = push.checks.get_mut(name) {
@@ -140,6 +143,14 @@ impl Branch {
 }
 
 impl Push {
+    /// The first failed check that points somewhere, and where.
+    pub fn failed_at(&self) -> Option<String> {
+        self.checks
+            .values()
+            .filter(|check| check.status == Status::Failed && !check.previous)
+            .find_map(|check| check.at.clone())
+    }
+
     pub fn results(&self) -> impl Iterator<Item = (&str, Status, u64)> {
         self.checks
             .iter()

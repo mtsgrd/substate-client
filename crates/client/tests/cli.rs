@@ -90,7 +90,9 @@ impl Run {
     fn until_restarted(&self, killed: &str, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let status = self.cli(&STATUS);
+            // The killed one can take this connection and never answer it.
+            let output = finish(self.start(&STATUS));
+            let status = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             if status.contains(expected) && !status.contains(&format!("pid={killed} ")) {
                 return;
             }
@@ -147,6 +149,15 @@ fn kill(pid: &str) {
 fn stop(child: &mut Child) {
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+// The child runs on for longer than a daemon takes to start or fail to.
+fn stays(child: &mut Child) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        assert!(child.try_wait().unwrap().is_none(), "the listener ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn finish(mut child: Child) -> Output {
@@ -375,6 +386,7 @@ fn a_listener_for_several_sessions_keeps_those_no_newer_one_took() {
     let mut newer = run.start(&["watch", "--session", "login"]);
     run.until("active=3 waits=2");
     // Had it stopped when login was taken, it would name login alone below.
+    // The two can take over in either order: neither changes the count.
     assert!(
         older.try_wait().unwrap().is_none(),
         "the older listener still waits for expiry"
@@ -384,7 +396,11 @@ fn a_listener_for_several_sessions_keeps_those_no_newer_one_took() {
     assert!(ended.status.success());
     let said = String::from_utf8_lossy(&ended.stderr);
     assert!(
-        said.contains("A newer listener now waits for login, expiry. Don't rearm this one."),
+        ["login, expiry", "expiry, login"]
+            .iter()
+            .any(|taken| said.contains(&format!(
+                "A newer listener now waits for {taken}. Don't rearm this one."
+            ))),
         "{said}"
     );
     for child in [&mut newer, &mut last] {
@@ -488,6 +504,36 @@ fn a_listener_starts_a_killed_daemon_again_and_still_wakes() {
     run.until_restarted(&killed, "waits=1");
     run.collision();
     assert!(success(finish(watch)).contains("ahead of you in line"));
+}
+
+// On Linux a killed daemon's socket and lock can outlast its connections.
+#[test]
+fn a_listener_waits_for_a_killed_daemon_to_go() {
+    let run = Run::new();
+    run.cli(&["start", "--session", "expiry"]);
+    let mut watch = run.start(&["watch", "--session", "expiry"]);
+    run.until("waits=1");
+    // Hold the listener back while the test takes the killed one's place.
+    let lock = |name| {
+        let file = fs::File::open(run.home.join(name)).unwrap();
+        file.lock().unwrap();
+        file
+    };
+    let pid = run.daemon_pid();
+    let startup = lock("startup.lock");
+    kill(&pid);
+    run.until_gone();
+    let owner = lock("daemon.lock");
+    let socket = run.home.join("daemon.sock");
+    fs::remove_file(&socket).unwrap();
+    let going = UnixListener::bind(&socket).unwrap();
+    drop(startup);
+    drop(going.accept().unwrap());
+    drop(going);
+    stays(&mut watch);
+    drop(owner);
+    run.until_restarted(&pid, "waits=1");
+    stop(&mut watch);
 }
 
 #[test]
@@ -1517,7 +1563,8 @@ fn command_counts_carry_one_install_value_and_the_invoking_shell_can_disable_the
     let mut installs = Vec::new();
     for (enabled, success) in [(true, true), (true, false), (false, true)] {
         let mut cmd = session_command(home.path(), "start");
-        cmd.args(["--title", "secret"]);
+        // With a line of its own, start asks for no old one after.
+        cmd.args(["--title", "secret", "--doing", "secret"]);
         if !enabled {
             cmd.env("SUBSTATE_ANALYTICS", "0");
         }
@@ -1568,6 +1615,34 @@ fn grant(base: &std::path::Path, repo: &worktrees::Repo) {
     let data = serde_json::json!({"repository":repository,"token":"fake","endpoint":"Hosted"});
     fs::write(&path, data.to_string()).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_command_says_that_what_the_session_is_doing_is_old() {
+    let run = Run::new();
+    let repo = worktrees::Repo::new();
+    let run_in_repo = |args: &[&str]| {
+        let mut cmd = run.command(args);
+        cmd.env_remove("SUBSTATE_FIXTURE").current_dir(&repo.main);
+        let output = finish(cmd.spawn().unwrap());
+        let said = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{args:?}: {said}");
+        said
+    };
+    let says = |line: &str| run_in_repo(&["start", "--session", "fix", "--doing", line]);
+    let old = "You said \"Fix the test\" before your last wake or branch.";
+    run_in_repo(&["track"]);
+    run_in_repo(&["start"]);
+    says("Fix the test");
+    assert!(!run_in_repo(&["keys", "--session", "fix"]).contains(old));
+    worktrees::git(&repo.main, &["switch", "-qc", "next"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !run_in_repo(&["keys", "--session", "fix"]).contains(old) {
+        assert!(Instant::now() < deadline, "never said to be old");
+    }
+    says("Land it");
+    assert!(!run_in_repo(&["keys", "--session", "fix"]).contains("You said"));
+    run_in_repo(&["daemon", "stop"]);
 }
 
 #[test]

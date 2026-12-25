@@ -1,7 +1,10 @@
 use super::*;
 use std::io::BufReader;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
+
+#[path = "../../../../tests/fixtures/executable.rs"]
+mod executable;
 
 // Exercise the switch boundary after verification. Release builds have no
 // signing bypass. The integration suite exercises its actual installer.
@@ -15,8 +18,7 @@ impl Install {
         let path = dir.join("substate");
         let candidate = dir.join("download");
         fs::write(&path, "original").unwrap();
-        fs::write(&candidate, format!("#!/bin/sh\necho {PROTOCOL}\n")).unwrap();
-        fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::script(&candidate, &format!("#!/bin/sh\necho {PROTOCOL}\n"));
         Self { path, candidate }
     }
 
@@ -71,7 +73,7 @@ fn a_job_stages_the_update_and_retry_uses_the_fresh_candidate() {
     lease.unlock().unwrap();
     drop(lease);
     fs::remove_file(&install.candidate).unwrap();
-    fs::copy(&next, &install.candidate).unwrap();
+    executable::copy(&next, &install.candidate);
     let old_stage = next.metadata().unwrap();
     install.apply(&home).unwrap();
     assert!(!next.exists());

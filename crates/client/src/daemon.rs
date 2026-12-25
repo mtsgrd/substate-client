@@ -388,6 +388,9 @@ impl<S: Connection> Daemon<'_, S> {
         self.names.printed(&sub.id, sub.names.clone());
         comments::printed(session, sub.comments.clone());
         session.failures.extend(&sub.failures);
+        if let Some(binding) = &mut session.binding {
+            self.live.told(binding);
+        }
         for key in batch.keys.iter().filter(|key| key.told.is_empty()) {
             self.trace
                 .event(Event::Printed, now, Some(&sub.id), key.position);
@@ -509,6 +512,11 @@ impl<S: Connection> Daemon<'_, S> {
             registration,
             cursor: session.cursor,
             printing: session.printing,
+            old_line: session
+                .binding
+                .as_ref()
+                .and_then(|b| b.old_line())
+                .map(str::to_owned),
         })
     }
 

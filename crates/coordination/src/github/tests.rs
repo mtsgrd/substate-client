@@ -1,7 +1,7 @@
 use super::*;
 use crate::testing::{lines, working_set};
 use Status::*;
-use substate_protocol::github::Kind;
+use substate_protocol::github::{Kind, Pull, Review, Verdict};
 use substate_protocol::{Lines, github::GitContext};
 
 const HEALTH: &str = "substate/health/trunk";
@@ -55,6 +55,7 @@ fn check(branch: &str, head: &str, name: &str, status: Status, updated_at: u64) 
         name: name.into(),
         status,
         updated_at,
+        at: None,
     })
 }
 
@@ -82,14 +83,14 @@ fn summary(events: &Deliveries) -> Vec<(&str, Kind)> {
 
 /// A branch's health key: its value, and the branch and head a result is
 /// about, which wakes the one session there.
-fn health(state: &State, branch: &str) -> (String, Option<(String, String)>) {
+fn health(state: &State, branch: &str) -> (String, Option<About>) {
     let keys = state.health_keys();
     let key = &keys[branch];
     (key.value.as_str().unwrap().into(), key.about.clone())
 }
 
-fn about(branch: &str, head: &str) -> Option<(String, String)> {
-    Some((branch.into(), head.into()))
+fn about(branch: &str, head: &str) -> Option<About> {
+    Some(About::Head(branch.into(), head.into()))
 }
 
 #[test]
@@ -505,4 +506,105 @@ fn dashboard_pending_requires_a_report_on_this_attempt() {
     assert_eq!(result(&state), Pending);
     state.apply(&check("trunk", "a", "ci", Unknown, 52), 6, &active);
     assert_eq!(result(&state), Unknown);
+}
+
+fn review(id: u64, by: &str, verdict: Verdict) -> Fact {
+    fact(Change::Review(Review {
+        id,
+        pull: 12,
+        branch: "Topic/Login".into(),
+        commit: "a".into(),
+        by: by.into(),
+        bot: by.ends_with("[bot]"),
+        verdict,
+        link: format!("https://github.com/o/r/pull/12#pullrequestreview-{id}"),
+    }))
+}
+
+fn reviews(state: &State) -> Vec<(String, String, Option<About>)> {
+    let keys = state.review_keys().into_iter();
+    keys.map(|(key, held)| (key, held.value.as_str().unwrap().into(), held.about))
+        .collect()
+}
+
+#[test]
+fn a_verdict_by_a_person_wakes_and_comments_and_bots_only_note() {
+    let mut state = State::default();
+    let tell = |state: &mut State, fact: &Fact| {
+        assert!(state.apply(fact, 1, &Active::new()).is_empty());
+    };
+    tell(&mut state, &review(5, "Casey", Verdict::ChangesRequested));
+    // Neither takes the place of what a person said.
+    tell(&mut state, &review(6, "Casey", Verdict::Commented));
+    tell(
+        &mut state,
+        &review(7, "helper[bot]", Verdict::ChangesRequested),
+    );
+    let wake = Some(About::Branch("Topic/Login".into()));
+    let note = Some(About::Note("Topic/Login".into()));
+    let row = |by: &str, word: &str, about: &Option<About>| {
+        (format!("topic/login/{by}"), word.to_owned(), about.clone())
+    };
+    assert_eq!(
+        reviews(&restore(&state)),
+        [
+            row("casey", "changes requested", &wake),
+            row("casey/comments", "commented", &note),
+            row("helper-bot", "changes requested", &note),
+        ]
+    );
+    // A late delivery of an earlier review, then a dismissal of another.
+    tell(&mut state, &review(4, "Casey", Verdict::Approved));
+    tell(&mut state, &review(4, "Casey", Verdict::Dismissed));
+    assert_eq!(reviews(&state)[0].1, "changes requested");
+    tell(&mut state, &review(5, "Casey", Verdict::Dismissed));
+    assert_eq!(reviews(&state)[0], row("casey", "dismissed", &None));
+}
+
+#[test]
+fn only_falling_out_of_the_merge_queue_wakes_and_closing_clears() {
+    let mut state = State::default();
+    let mut place = |pull| {
+        let change = Change::Pull {
+            number: 12,
+            branch: "topic".into(),
+            state: pull,
+            link: "https://github.com/o/r/pull/12".into(),
+        };
+        state.apply(&fact(change), 1, &Active::new());
+        let held = state.merge_queue_keys().remove("topic")?;
+        Some((held.value, held.detail, held.about))
+    };
+    assert_eq!(place(Pull::Queued), Some(("queued".into(), None, None)));
+    assert_eq!(
+        place(Pull::Left("ci failure".into())),
+        Some((
+            "left".into(),
+            Some("ci failure".into()),
+            Some(About::Branch("topic".into()))
+        ))
+    );
+    assert_eq!(place(Pull::Closed), None);
+}
+
+#[test]
+fn a_red_branch_says_where_a_check_failed_until_it_recovers() {
+    let mut state = State::default();
+    let failed = |at: Option<&str>| {
+        fact(Change::Check {
+            branch: "topic".into(),
+            head: "a".into(),
+            name: "test".into(),
+            status: Status::Failed,
+            updated_at: 1,
+            at: at.map(Into::into),
+        })
+    };
+    state.apply(&push("topic", "0", "a", &[]), 1, &Active::new());
+    state.apply(&failed(Some("src/app.rs line 42")), 2, &Active::new());
+    let detail = |state: &State| state.health_keys()["topic"].detail.clone();
+    assert_eq!(detail(&restore(&state)).unwrap(), "src/app.rs line 42");
+    let passed = check("topic", "a", "test", Status::Passed, 2);
+    state.apply(&passed, 3, &Active::new());
+    assert_eq!(detail(&state), None);
 }

@@ -126,6 +126,9 @@ pub struct Binding {
     tool_title: Option<String>,
     #[serde(default)]
     doing: Option<Doing>,
+    // The branch it was on when it said so.
+    #[serde(default)]
+    doing_on: Option<String>,
     // Only the affected binding gets a new ID when a shared snapshot is
     // relabelled. Retain the same ID on retries, even across idle periods.
     #[serde(skip)]
@@ -148,6 +151,9 @@ struct Activity {
     retry: Duration,
     disconnected: bool,
     watching: bool,
+    // The branch it was still seen on when it said what it is doing on
+    // another, until it is seen there.
+    before: Option<String>,
 }
 
 impl Binding {
@@ -175,7 +181,18 @@ impl Binding {
         let title = said.title.map_or_else(|| self.tool_title.clone(), filled);
         let doing = said.doing.map_or_else(
             || self.doing.clone(),
-            |text| filled(text).map(|text| Doing { text, at: today() }),
+            |text| {
+                // The last observation can be from before a switch just made.
+                self.doing_on = substate_observation::branch(&self.root).ok().flatten();
+                self.run.before = tree
+                    .and_then(|tree| tree.last.as_ref()?.branch.clone())
+                    .filter(|seen| self.doing_on.as_ref() != Some(seen));
+                filled(text).map(|text| Doing {
+                    text,
+                    at: today(),
+                    past: false,
+                })
+            },
         );
         let (agent, surface) = match said.agent {
             Some(agent) => (Some(agent), said.surface),
@@ -195,6 +212,38 @@ impl Binding {
         (self.tool_title, self.doing) = (title, doing);
         (self.agent, self.surface) = (agent, surface);
         Ok(())
+    }
+
+    /// What the session said it is doing is old: it has moved on since.
+    /// True if that is news.
+    fn moved_on(&mut self, tree: Option<&Tree>) -> bool {
+        let Some(doing) = self.doing.as_mut().filter(|doing| !doing.past) else {
+            return false;
+        };
+        doing.past = true;
+        // Without an ID for a report of its own, the next one says it.
+        let _ = tree.map(|tree| self.relabelled(tree));
+        true
+    }
+
+    /// Whether the worktree has gone to another branch since the session said
+    /// what it is doing. It can be seen on the one before for a moment after
+    /// a switch, and a rebase is on none for a while: neither says so.
+    fn switched(&mut self, seen: Option<&str>) -> bool {
+        let (Some(on), Some(seen)) = (&self.doing_on, seen) else {
+            return false;
+        };
+        if on == seen {
+            self.run.before = None;
+            return false;
+        }
+        self.run.before.as_deref() != Some(seen)
+    }
+
+    /// What the session said it is doing, once that is old.
+    pub fn old_line(&self) -> Option<&str> {
+        let doing = self.doing.as_ref().filter(|doing| doing.past)?;
+        Some(&doing.text)
     }
 
     /// The labels are about to change, so what was observed is reported again.
@@ -767,6 +816,7 @@ impl Live {
             labels: Labels::default(),
             tool_title: None,
             doing: None,
+            doing_on: None,
             revision: None,
             run: Activity {
                 starting: true,
@@ -786,6 +836,11 @@ impl Live {
             Some(b) if !b.ending() => b.said(said, self.trees.get(&b.root)),
             _ => Ok(()),
         }
+    }
+
+    /// The session has been told something: what it said before is old.
+    pub fn told(&self, binding: &mut Binding) {
+        binding.moved_on(self.trees.get(&binding.root));
     }
 
     /// Give sessions saved before checkouts had IDs theirs.
@@ -977,6 +1032,9 @@ impl Live {
             let Some(work) = &tree.last else { continue };
             b.run.starting = false;
             self.opting_in = false;
+            if b.switched(work.branch.as_deref()) {
+                dirty |= b.moved_on(Some(tree));
+            }
             // Initial reads, shared checkout changes and reconciliation
             // after a gap cannot be attributed to an individual agent.
             if tree.changed && b.ready() && roots[&b.root] == 1 && !tree.gap && !b.offline() {
@@ -1035,6 +1093,7 @@ fn bound(
         },
         tool_title: None,
         doing: None,
+        doing_on: None,
         revision,
         run: Activity::default(),
     }
@@ -1062,6 +1121,31 @@ fn what_a_session_is_doing_stays_until_it_says_otherwise() {
     // Codex in Claude Code, or the other way round: which can't be told.
     binding.said(says("", "a/b"), None).unwrap();
     assert_eq!(shown(&binding), (None, None));
+}
+
+#[test]
+fn what_a_session_is_doing_goes_old_once_it_moves_on() {
+    let fixture = substate_client::fixture::Scenario::login();
+    let mut binding = bound(&fixture, None);
+    let says = |text: &str| Said {
+        doing: Some(text.into()),
+        ..Said::default()
+    };
+    assert!(!binding.moved_on(None));
+    binding.said(says("Fix the test"), None).unwrap();
+    assert_eq!(binding.old_line(), None);
+    assert!(binding.moved_on(None) && !binding.moved_on(None));
+    // Listening again without a new line doesn't make the old one true.
+    binding.said(Said::default(), None).unwrap();
+    assert_eq!(binding.old_line(), Some("Fix the test"));
+    binding.said(says("Land it"), None).unwrap();
+    assert_eq!(binding.old_line(), None);
+    binding.doing_on = Some("fix".into());
+    binding.run.before = Some("main".into());
+    // Still seen on the branch before, there, in a rebase, and gone on.
+    let seen = [Some("main"), Some("fix"), None, Some("next")];
+    let switched = seen.map(|branch| binding.switched(branch));
+    assert_eq!(switched, [false, false, false, true]);
 }
 
 #[test]

@@ -249,19 +249,22 @@ pub(super) fn commit_at(dir: &Path, reference: &str) -> io::Result<Option<String
         .transpose()
 }
 
+/// The branch checked out at `dir`, or None where HEAD is on no branch.
+pub fn branch(dir: &Path) -> io::Result<Option<String>> {
+    let head = optional_output(dir, &["symbolic-ref", "--quiet", "HEAD"])?;
+    let named = |reference: Vec<u8>| {
+        let name = utf8(&reference)?.trim_end().strip_prefix("refs/heads/");
+        Ok(name.map(str::to_owned))
+    };
+    head.map_or(Ok(None), named)
+}
+
 /// Suggest an owner/repository label for this worktree's personal dashboard.
 /// Read only repository-local configuration, before any URL rewrites. A
 /// configured but unsafe tracking remote must not identify a different fork.
 pub fn repository_name(root: &Path) -> Option<String> {
-    let head = optional_output(root, &["symbolic-ref", "--quiet", "HEAD"]).ok()?;
-    let remote = match head {
-        Some(reference) => {
-            let branch = utf8(&reference)
-                .ok()?
-                .strip_suffix('\n')?
-                .strip_prefix("refs/heads/")?;
-            local_value(root, &format!("branch.{branch}.remote")).ok()?
-        }
+    let remote = match branch(root).ok()? {
+        Some(branch) => local_value(root, &format!("branch.{branch}.remote")).ok()?,
         None => None,
     };
     let name = remote.as_deref().unwrap_or("origin");

@@ -1,7 +1,7 @@
 //! One local daemon per pairing. Only a lock holder may replace a stale socket.
 use std::env;
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
@@ -20,6 +20,12 @@ pub struct Home(PathBuf, bool);
 const ROUTE: &str = "r-";
 /// Left by `daemon stop` until a daemon starts again.
 const STOPPED: &str = "stopped";
+
+/// How long a killed daemon may take to go. Linux can let its listeners go
+/// before its socket and its lock.
+pub(super) const GOING: Duration = Duration::from_secs(5);
+/// How often to look whether it has.
+pub(super) const LOOK: Duration = Duration::from_millis(10);
 
 /// What a listener that lost its daemon found.
 pub(super) enum Revival {
@@ -298,6 +304,7 @@ impl Home {
         if !self.is_embedded() && !crate::fixture_mode()? {
             substate_client::remote::require_machine(self.path())?;
         }
+        self.wait_for_owner()?;
         let mut child = Command::new(installed()?)
             .arg(if self.is_embedded() {
                 "--serve-local"
@@ -339,8 +346,24 @@ impl Home {
                     "daemon startup timed out",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(LOOK);
         }
+    }
+
+    // A killed daemon's socket can stop answering before its lock is free,
+    // and the next daemon only tries the lock once. One that never lets go
+    // is that daemon's error to report.
+    fn wait_for_owner(&self) -> io::Result<()> {
+        let owner = self.lock_file(DAEMON_LOCK)?;
+        let deadline = Instant::now() + GOING;
+        while let Err(error) = owner.try_lock() {
+            match error {
+                TryLockError::WouldBlock if Instant::now() < deadline => std::thread::sleep(LOOK),
+                TryLockError::WouldBlock => break,
+                TryLockError::Error(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     pub fn bind(&self) -> io::Result<Bound> {

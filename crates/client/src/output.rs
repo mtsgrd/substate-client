@@ -177,8 +177,12 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
         let (branch, head) = (field(branch, 36), short_commit(commit));
         match n.status.as_str() {
             "red" => {
+                let at = n
+                    .detail
+                    .as_deref()
+                    .map_or_else(String::new, |at| format!(", first at {}", field(at, 320)));
                 return format!(
-                    "Checks failed for {head} on {branch}. {}",
+                    "Checks failed for {head} on {branch}{at}. {}",
                     hint(hints::FAILED)
                 );
             }
@@ -190,6 +194,9 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
             }
             _ => {}
         }
+    }
+    if let Some(text) = pull_notice(n) {
+        return text;
     }
     let key = field(&n.key, 120);
     // An agent told its work landed tends to wait for the deploy regardless.
@@ -208,6 +215,33 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
             lookup
         )
     )
+}
+
+/// A review of a branch, or its fall from the merge queue. What people wrote
+/// stays on GitHub: the agent reads it there, with the user's own access.
+fn pull_notice(n: &keys::Notice) -> Option<String> {
+    let link = n
+        .link
+        .as_deref()
+        .map_or_else(String::new, |link| format!(" {}", field(link, 400)));
+    if let Some((branch, by)) = keys::review(&n.key) {
+        let (branch, by) = (field(branch, 64), field(by, 64));
+        let (did, next) = match n.status.as_str() {
+            "changes requested" => ("requested changes to", " Read the review and address it."),
+            "approved" => ("approved", ""),
+            "commented" => ("commented on", ""),
+            _ => return None,
+        };
+        return Some(format!("{by} {did} {branch}.{next}{link}"));
+    }
+    let branch = keys::in_family(&n.key, keys::MERGE_QUEUE).filter(|_| n.status == "left")?;
+    let why = n.detail.as_deref().map_or_else(String::new, |reason| {
+        format!(" GitHub's reason: {}.", field(reason, 64))
+    });
+    Some(format!(
+        "{} fell out of the merge queue.{why} Find out why before queueing it again.{link}",
+        field(branch, 64)
+    ))
 }
 
 fn range(lines: Lines) -> String {

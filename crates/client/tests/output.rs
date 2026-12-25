@@ -269,6 +269,55 @@ fn yield_advice_names_the_session_that_goes_first() {
 }
 
 #[test]
+fn a_review_and_a_failed_check_say_where_to_look() {
+    let say = |key: &str, status: &str, detail: Option<&str>| {
+        let notice = keys::Notice {
+            position: 5,
+            key: key.into(),
+            status: status.into(),
+            kind: keys::Kind::Changed,
+            commit: Some("a".repeat(40)),
+            told: vec![],
+            messages: vec![],
+            deploy: None,
+            standing: false,
+            no_deploy: false,
+            detail: detail.map(Into::into),
+            link: Some("https://github.com/o/r/pull/12".into()),
+        };
+        let batch = Batch {
+            failures: vec![],
+            position: 5,
+            keys: vec![notice],
+        };
+        let (text, _) = wake(batch, false).unwrap();
+        text.lines().next().unwrap().to_owned()
+    };
+    let text = say(
+        "substate/reviews/topic/login/casey",
+        "changes requested",
+        None,
+    );
+    let want = "casey requested changes to topic/login. Read the review and address it. \
+        https://github.com/o/r/pull/12";
+    assert!(text.contains(want), "{text}");
+    let text = say(
+        "substate/reviews/topic/login/casey/comments",
+        "commented",
+        None,
+    );
+    assert!(text.contains("casey commented on topic/login."), "{text}");
+    let text = say("substate/merge-queue/topic", "left", Some("ci failure"));
+    let want = "topic fell out of the merge queue. GitHub's reason: ci failure.";
+    assert!(text.contains(want), "{text}");
+    let text = say("substate/health/topic", "red", Some("src/app.rs line 42"));
+    assert!(
+        text.contains("on topic, first at src/app.rs line 42."),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_noted_key_only_rides_along_on_an_independent_wake() {
     let key = |position, key: &str, kind| keys::Notice {
         position,
@@ -281,6 +330,8 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         deploy: None,
         standing: false,
         no_deploy: false,
+        detail: None,
+        link: None,
     };
     let mut batch = Batch {
         failures: vec![],
@@ -325,6 +376,8 @@ fn a_branch_health_wake_says_what_its_checks_did() {
             deploy: None,
             standing: false,
             no_deploy: false,
+            detail: None,
+            link: None,
         }],
     };
     let (text, _) = wake(health("red"), false).unwrap();
@@ -361,6 +414,8 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
             deploy: None,
             standing: false,
             no_deploy: false,
+            detail: None,
+            link: None,
         }],
     };
     let (text, shown) = wake_with(batch.clone(), true, false, &|event, values| {
@@ -567,6 +622,8 @@ fn a_message_from_another_session_is_shown_as_said() {
             deploy: None,
             standing: false,
             no_deploy: false,
+            detail: None,
+            link: None,
         }],
     };
     let (text, display) = wake(batch.clone(), false).unwrap();

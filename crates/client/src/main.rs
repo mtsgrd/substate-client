@@ -752,6 +752,9 @@ fn dispatch() -> io::Result<i32> {
     if let Some(line) = moved(&words) {
         eprintln!("{}", paint::warning(&line));
     }
+    if doing.is_none() && rearm(&words).is_none() {
+        remind(&words);
+    }
     if let Some(line) = rearm(&words) {
         // Agents act on a wake and forget the listener; say it where they look.
         eprintln!("{line}");
@@ -840,11 +843,32 @@ fn moved(words: &[&str]) -> Option<String> {
     if !matches!(words.first(), Some(&("start" | "watch"))) || words.contains(&"--now") {
         return None;
     }
-    let name = match words.iter().position(|word| *word == "--session") {
-        Some(at) => (*words.get(at + 1)?).to_owned(),
-        None => identity::default_session().ok()?.0,
+    base::moved(&session_name(words)?)
+}
+
+/// The session a command names, or the one it acts as.
+fn session_name(words: &[&str]) -> Option<String> {
+    match words.iter().position(|word| *word == "--session") {
+        Some(at) => words.get(at + 1).map(|name| (*name).to_owned()),
+        None => Some(identity::default_session().ok()?.0),
+    }
+}
+
+/// Tell an agent that what it last said it is doing is old, on a command it
+/// runs anyway. A watch asks for the next line itself. The command is done:
+/// whatever goes wrong here is left unsaid.
+fn remind(words: &[&str]) {
+    if !words.contains(&"--session") && !args::own_session(words) {
+        return;
+    }
+    let old = || {
+        let name = session_name(words)?;
+        let line = listener::old_line(&Home::select(false).ok()?, &name).ok()??;
+        Some((name, line))
     };
-    base::moved(&name)
+    if let Some((name, line)) = old() {
+        eprintln!("{}", paint::warning(&titles::old(&name, &line)));
+    }
 }
 
 /// A command line clap refused, or its help or version, as clap says it:

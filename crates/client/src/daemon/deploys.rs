@@ -91,6 +91,8 @@ mod tests {
                 deploy: Some(Deploy { live, landed }),
                 standing: false,
                 no_deploy: false,
+                detail: None,
+                link: None,
             }],
         }
     }

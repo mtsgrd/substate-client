@@ -172,6 +172,9 @@ where
 pub struct Doing {
     pub text: String,
     pub at: u64,
+    /// The session has moved on since: it was woken, or changed branch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past: bool,
 }
 
 /// The tool a session runs in.
@@ -456,6 +459,8 @@ impl Batch {
             deploy: None,
             standing: false,
             no_deploy: false,
+            detail: None,
+            link: None,
         })
         .collect();
         Self {

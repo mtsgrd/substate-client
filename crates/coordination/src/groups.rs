@@ -83,8 +83,7 @@ impl Workspace {
                     group.name,
                     BuiltIn {
                         value,
-                        commit: None,
-                        about: None,
+                        ..Default::default()
                     },
                 )
             })

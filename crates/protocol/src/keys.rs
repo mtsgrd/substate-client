@@ -154,6 +154,13 @@ pub struct Notice {
     /// watches none of them, so none will wake it. Older clients don't say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_deploy: bool,
+    /// On a key Substate sets, more of what it says: where a check failed.
+    /// Older clients leave it out, as they do the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// On a key Substate sets, where to read about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// A deploy as one session with work of its own hears it.
@@ -201,6 +208,13 @@ pub const CHECKS: &str = "checks";
 pub const HEADS: &str = "heads";
 /// The built-in family GitHub's branch health is reflected into.
 pub const HEALTH: &str = "health";
+/// The built-in family of reviews: `substate/reviews/BRANCH/REVIEWER`, and
+/// `.../comments` for a reviewer's comments that give no verdict.
+pub const REVIEWS: &str = "reviews";
+/// The built-in family of where branches are in GitHub's merge queue.
+pub const MERGE_QUEUE: &str = "merge-queue";
+/// Under a reviewer's key, the comments they gave without a verdict.
+pub const COMMENTS: &str = "comments";
 /// A session's part for what it was told that wakes it.
 pub const ADVICE: &str = "advice";
 /// A session's part for what it was told that doesn't wake it.
@@ -235,17 +249,39 @@ pub fn session_key(name: &str, part: &str) -> String {
 pub fn health_branch(key: &str) -> Option<&str> {
     in_family(key, HEALTH)
 }
+/// The branch and reviewer a review's key is about, in its key's words.
+#[must_use]
+pub fn review(key: &str) -> Option<(&str, &str)> {
+    let name = in_family(key, REVIEWS)?;
+    let by = name
+        .strip_suffix(COMMENTS)
+        .and_then(|s| s.strip_suffix('/'));
+    by.unwrap_or(name).rsplit_once('/')
+}
+
 /// Who a built-in key says set it.
 pub const BUILT_IN_SOURCE: &str = "substate";
 
 /// What one built-in key should hold now.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BuiltIn {
     pub value: Json,
     pub commit: Option<String>,
-    /// The branch and commit a change of this key is a result about: the
-    /// one session there is woken, as by a key about its HEAD.
-    pub about: Option<(String, String)>,
+    pub detail: Option<String>,
+    /// A new link is a change too: the next review by the same person.
+    pub link: Option<String>,
+    pub about: Option<About>,
+}
+
+/// The one session a change of a key is for, if there is just one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum About {
+    /// A result for a branch at a commit wakes the session with that HEAD.
+    Head(String, String),
+    /// News of a branch wakes the session on it, wherever its HEAD is by now.
+    Branch(String),
+    /// The same session, told with its next wake.
+    Note(String),
 }
 
 #[must_use]

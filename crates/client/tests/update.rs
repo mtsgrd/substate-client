@@ -2,7 +2,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -13,20 +13,8 @@ struct Install {
     key: Ed25519KeyPair,
 }
 
-// Copy in a process of its own. Linux won't run a file that is open for
-// writing, and a child another test starts meanwhile inherits what this
-// process has open, until it execs.
-fn copy(from: &Path, to: &Path) {
-    let status = Command::new("cp").args([from, to]).status().unwrap();
-    assert!(status.success());
-}
-
-fn executable(path: &Path, script: &str) {
-    let written = path.with_extension("written");
-    fs::write(&written, script).unwrap();
-    fs::set_permissions(&written, fs::Permissions::from_mode(0o755)).unwrap();
-    copy(&written, path);
-}
+#[path = "../../../tests/fixtures/executable.rs"]
+mod executable;
 
 impl Install {
     fn new() -> Self {
@@ -38,8 +26,8 @@ impl Install {
             .or_else(|| std::env::var_os("CARGO_BIN_EXE_substate"))
             .or_else(|| option_env!("CARGO_BIN_EXE_substate").map(Into::into))
             .unwrap();
-        copy(Path::new(&binary), &cli);
-        executable(
+        executable::copy(Path::new(&binary), &cli);
+        executable::script(
             &dir.join("curl"),
             r#"#!/bin/sh
 set -eu
@@ -165,7 +153,7 @@ fn uncodesigned_release(install: &Install) {
     fs::create_dir_all(&bin).unwrap();
     let response = install.command(&["--update-protocol"]).output().unwrap();
     let protocol = String::from_utf8(response.stdout).unwrap();
-    executable(
+    executable::script(
         &bin.join("substate"),
         &format!(
             "#!/bin/sh\ncase \"$1\" in\n--version) echo 'substate 999.0.0' ;;\n--update-protocol) echo '{}' ;;\n*) exit 1 ;;\nesac\n",

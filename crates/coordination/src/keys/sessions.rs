@@ -100,8 +100,7 @@ pub fn project(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<String, Bui
                 name.clone(),
                 BuiltIn {
                     value,
-                    commit: None,
-                    about: None,
+                    ..Default::default()
                 },
             )
         })

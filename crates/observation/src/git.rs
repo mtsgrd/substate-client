@@ -5,7 +5,7 @@ mod places;
 mod runs;
 pub(crate) use context::Comparison;
 pub(crate) use context::default_base;
-pub use context::{SetupIssue, default_branch, repository_name, setup_issue};
+pub use context::{SetupIssue, branch, default_branch, repository_name, setup_issue};
 pub use places::{Place, anchor, follow, place};
 pub use runs::{contains, run};
 

@@ -117,6 +117,13 @@ pub(super) fn doing(said: Option<&str>) -> io::Result<Option<String>> {
     }))
 }
 
+/// What a command says of a line that the session has moved on from.
+pub(super) fn old(name: &str, line: &str) -> String {
+    format!(
+        "You said \"{line}\" before your last wake or branch. Say what you do now: substate start --session {name} --doing \"…\""
+    )
+}
+
 /// What a watch that ended adds to its rearm line.
 pub(super) fn ask() -> Option<&'static str> {
     let sent = off().is_ok_and(|off| !off);

@@ -125,6 +125,8 @@ impl TestService {
                     deploy: None,
                     standing: false,
                     no_deploy: false,
+                    detail: None,
+                    link: None,
                 }],
             },
         ));
@@ -301,6 +303,8 @@ impl Service for TestService {
     fn wait(&self, actor: &Registration, after: u64) -> Result<Option<Batch>, &'static str> {
         self.held("wait");
         self.waits.fetch_add(1, Ordering::Relaxed);
+        // What a test publishes once it hears of this read is the next's.
+        let pending = self.pending.lock().unwrap();
         if let Some(reads) = &self.reads {
             reads.send(after).unwrap();
         }
@@ -310,10 +314,7 @@ impl Service for TestService {
         if self.offline.load(Ordering::Relaxed) {
             return Err("test service disconnected");
         }
-        let batch = self
-            .pending
-            .lock()
-            .unwrap()
+        let batch = pending
             .as_ref()
             .filter(|(id, batch)| *id == actor.session && batch.position > after)
             .map(|(_, batch)| batch.clone());
@@ -1232,6 +1233,8 @@ fn changed(key: &str) -> Batch {
             deploy: None,
             standing: false,
             no_deploy: false,
+            detail: None,
+            link: None,
         }],
         failures: vec![],
         position: 10,
@@ -1277,14 +1280,61 @@ fn a_named_key_joins_the_running_listener_which_hears_what_it_holds() {
     thread::scope(|scope| {
         let listener = scope.spawn(|| send(&["watch"]));
         wait_for_listeners(&server, 1);
-        // No event from the service says that the key holds something.
+        let (asked, go) = service.hold("keys");
+        let adding = scope.spawn(|| send(&["watch", key]));
+        asked.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        // No event from the service says that the key holds something, and
+        // the listener reads nothing while this call is out: a read still
+        // under way would end it before the key joins.
         *service.pending.lock().unwrap() = Some((actor.clone(), changed(key)));
-        let said = send(&["watch", key]).unwrap();
+        go.send(()).unwrap();
+        let said = adding.join().unwrap().unwrap();
         assert!(said.contains("already running for watcher"), "{said}");
         let woken = listener.join().unwrap().unwrap();
         assert!(woken.contains(key) && woken.contains("ready"), "{woken}");
     });
     wait_for_listeners(&server, 0);
+}
+
+#[test]
+fn a_wake_or_a_new_branch_makes_what_a_session_is_doing_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let (service, reports) = TestService::new();
+    let repo = Repo::new();
+    let server = Server::start(home.path(), &home, service.clone());
+    let says = |words: &[&str], text: &str| {
+        let mut request = watching(words, false, &repo.main);
+        if let Request::Session { said, .. } = &mut request {
+            said.doing = Some(text.into());
+        }
+        server.send(request).unwrap()
+    };
+    // The first report that says `text`, and that it is old or isn't.
+    let reported = |text: &str, past: bool| loop {
+        let (actor, work) = reports.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        if work.doing.is_some_and(|d| d.text == text && d.past == past) {
+            return actor;
+        }
+    };
+    let old = || {
+        let status = server.send(Request::WatchStatus(SessionId("watcher".into())));
+        let status: crate::listener::Status = serde_json::from_str(&status.unwrap()).unwrap();
+        status.old_line
+    };
+    says(&["start"], "Fix the test");
+    let actor = reported("Fix the test", false);
+    assert_eq!(old(), None);
+    *service.pending.lock().unwrap() = Some((actor, changed("deploy/web")));
+    says(&["watch", "deploy/web"], "Wait for web");
+    reported("Wait for web", true);
+    assert_eq!(old().as_deref(), Some("Wait for web"));
+    // A line that comes right after a switch is of the new branch.
+    worktrees::git(&repo.main, &["switch", "-qc", "next"]);
+    says(&["start"], "Begin the next");
+    reported("Begin the next", false);
+    worktrees::git(&repo.main, &["switch", "-qc", "another"]);
+    reported("Begin the next", true);
 }
 
 #[test]

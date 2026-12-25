@@ -212,6 +212,8 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
                 deploy: None,
                 standing: false,
                 no_deploy: false,
+                detail: None,
+                link: None,
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -295,7 +297,9 @@ fn a_source_status_wakes_only_the_one_session_it_is_about() {
     let woken = |active: &BTreeMap<SessionId, WorkingSet>, built: Option<(&str, &str)>| {
         let mut store = Store::default();
         let landed = Reported {
-            about: built.map(|(branch, head)| (branch.to_owned(), head.to_owned())),
+            about: built.map(|(branch, head)| {
+                substate_protocol::keys::About::Head(branch.to_owned(), head.to_owned())
+            }),
             ..report("landed")
         };
         store.reflect_source(
@@ -693,11 +697,66 @@ fn a_read_ending_in_a_slash_lists_every_key_under_it() {
 }
 
 #[test]
+fn news_of_a_branch_finds_its_session_after_it_moved_on_and_none_of_two() {
+    use substate_protocol::keys::About;
+    let review = |link: &str, about| {
+        let built_in = BuiltIn {
+            value: "changes requested".into(),
+            link: Some(link.into()),
+            about: Some(about),
+            ..Default::default()
+        };
+        BTreeMap::from([("topic/casey".to_owned(), built_in)])
+    };
+    let mut sessions = active();
+    let on = |work: &mut WorkingSet| work.branch = Some("topic".into());
+    on(sessions.get_mut(&id("a")).unwrap());
+    let mut store = Store::default();
+    let mut tell = |at, link: &str, about, sessions: &BTreeMap<SessionId, WorkingSet>| {
+        let ctx = Context {
+            now: at,
+            position: at,
+            active: sessions,
+        };
+        store.reflect("reviews", review(link, about), &ctx);
+        let kinds = store.notices(&id("a"), at - 1);
+        kinds.into_iter().map(|n| n.kind).collect::<Vec<_>>()
+    };
+    let wake = || About::Branch("topic".into());
+    assert_eq!(tell(1, "one", wake(), &sessions), [Kind::Changed]);
+    // The same review again is no news. The next one by the same person is.
+    assert_eq!(tell(2, "one", wake(), &sessions), []);
+    assert_eq!(tell(3, "two", wake(), &sessions), [Kind::Changed]);
+    let note = About::Note("topic".into());
+    assert_eq!(tell(4, "three", note, &sessions), [Kind::Noted]);
+    on(sessions.get_mut(&id("b")).unwrap());
+    assert_eq!(tell(5, "four", wake(), &sessions), []);
+}
+
+#[test]
+fn a_result_finds_a_session_whose_host_is_not_github() {
+    use substate_protocol::keys::About;
+    let (tip, base) = ("a".repeat(40), "b".repeat(40));
+    let mut sessions = active();
+    let work = sessions.get_mut(&id("a")).unwrap();
+    work.git = None;
+    work.branch = Some("topic".into());
+    work.base = base.clone();
+    let at = |commit: &str| About::Head("topic".into(), commit.into());
+    let found = |about, sessions: &BTreeMap<_, _>| {
+        crate::routing::reached(&about, sessions).map(|id: &SessionId| id.0.clone())
+    };
+    assert_eq!(found(at(&base), &sessions).as_deref(), Some("a"));
+    sessions.get_mut(&id("a")).unwrap().commits = vec![tip.clone(), "c".repeat(40)];
+    assert_eq!(found(at(&tip), &sessions).as_deref(), Some("a"));
+    assert_eq!(found(at(&base), &sessions), None);
+}
+
+#[test]
 fn reflecting_a_family_clears_only_what_substate_wrote() {
     let built = |value: Json| BuiltIn {
         value,
-        commit: None,
-        about: None,
+        ..Default::default()
     };
     let mut store = Store::default();
     let sessions = active();
