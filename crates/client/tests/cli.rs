@@ -1311,7 +1311,10 @@ fn skills_are_opt_in_and_skip_unconfigured_tools() {
 
     fs::create_dir(user.join(".claude")).unwrap();
     run.cli(&INSTALL);
-    assert!(user.join(".claude/skills/substate/SKILL.md").is_file());
+    assert!(
+        user.join(".claude/skills/substate-before-coding/SKILL.md")
+            .is_file()
+    );
     assert!(!user.join(".agents").exists());
     assert!(!run.home.exists());
 }
@@ -1323,8 +1326,8 @@ fn skills_share_the_embedded_guide_and_leave_neighbouring_files_alone() {
     for tool in [".codex", ".claude"] {
         fs::create_dir(user.join(tool)).unwrap();
     }
-    let codex = user.join(".agents/skills/substate");
-    let claude = user.join(".claude/skills/substate");
+    let codex = user.join(".agents/skills/substate-before-coding");
+    let claude = user.join(".claude/skills/substate-before-coding");
     run.cli(&INSTALL);
     assert!(run.cli(&INSTALL).contains("already installed"));
     for dir in [&codex, &claude] {
@@ -1343,6 +1346,43 @@ fn skills_share_the_embedded_guide_and_leave_neighbouring_files_alone() {
 }
 
 #[test]
+fn skills_replace_the_former_name_but_never_an_edited_guide() {
+    let run = Run::new();
+    let user = run.parent.path();
+    fs::create_dir(user.join(".claude")).unwrap();
+    let former = user.join(".claude/skills/substate");
+    let named = user.join(".claude/skills/substate-before-coding");
+    let guide = include_bytes!("../SKILL.md");
+    let put = |text: &[u8]| {
+        fs::create_dir_all(&former).unwrap();
+        fs::write(former.join("SKILL.md"), text).unwrap();
+    };
+
+    put(guide);
+    assert!(
+        run.cli(&INSTALL)
+            .contains("now named substate-before-coding")
+    );
+    assert!(!former.exists());
+    assert_eq!(fs::read(named.join("SKILL.md")).unwrap(), guide);
+
+    // A release's own guide goes from both names.
+    put(guide);
+    run.cli(&UNINSTALL);
+    assert!(!former.exists() && !named.exists());
+
+    put(b"mine");
+    for action in [&INSTALL, &UNINSTALL] {
+        let result = finish(run.start(action));
+        assert!(!result.status.success());
+        let said = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(said.contains("skills/substate: ") && said.contains("unchanged"));
+        assert_eq!(fs::read(former.join("SKILL.md")).unwrap(), b"mine");
+        assert!(!named.exists());
+    }
+}
+
+#[test]
 fn skills_respect_config_overrides_and_never_replace_user_edits() {
     let run = Run::new();
     let user = run.parent.path();
@@ -1357,10 +1397,13 @@ fn skills_respect_config_overrides_and_never_replace_user_edits() {
     };
     fs::create_dir(user.join("agent")).unwrap();
     success(invoke(&INSTALL));
-    assert!(user.join(".agents/skills/substate/SKILL.md").is_file());
+    assert!(
+        user.join(".agents/skills/substate-before-coding/SKILL.md")
+            .is_file()
+    );
     assert!(!user.join(".claude").exists());
     assert!(!user.join(".codex").exists());
-    let file = custom.join("skills/substate/SKILL.md");
+    let file = custom.join("skills/substate-before-coding/SKILL.md");
     let mut edited = fs::read(&file).unwrap();
     edited[0] = b'!';
     fs::write(&file, &edited).unwrap();
@@ -1394,7 +1437,7 @@ fn skills_reject_redirected_tool_roots_even_with_a_trailing_slash() {
         };
         rejected(&INSTALL);
         assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
-        let folder = other.join("skills/substate");
+        let folder = other.join("skills/substate-before-coding");
         fs::create_dir_all(&folder).unwrap();
         let path = folder.join("SKILL.md");
         let text = include_bytes!("../SKILL.md");

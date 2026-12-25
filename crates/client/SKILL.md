@@ -1,5 +1,5 @@
 ---
-name: substate
+name: substate-before-coding
 description: Coordinate parallel coding sessions through Substate. Use at the start of coding work in any Git repository, to start a session or ask once whether to track the repository, and to handle Substate reminders for an active session.
 ---
 

@@ -8,11 +8,23 @@ use std::path::{Path, PathBuf};
 
 const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 
+/// The guide's name and folder. Codex 0.179 lists a skill by name, without
+/// its description, so the name itself says when to open it.
+const NAME: &str = "substate-before-coding";
+
+/// The name up to 0.1.17, which Codex didn't open.
+const FORMER: &str = "substate";
+
 // Size and SHA-256 of each SKILL.md a release shipped, newest first. A
 // release build refuses a guide missing here (substate/scripts/bundle.py),
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.1.18
+    (
+        20602,
+        "d9c88657620affcb73f9ea18d88d99d07cee0bb25c14c6606f6ad0cd942d3e00",
+    ),
     // 0.1.16
     (
         20588,
@@ -191,7 +203,7 @@ fn tools(home: &Path) -> io::Result<[Tool; 2]> {
 /// What a person's own instructions say to have every session use Substate.
 /// With the skill alone, most sessions never open it (`evals/shared.py`).
 pub(super) const LINE: &str = "Several agents work at once in my Git repositories, coordinated with \
-Substate. Follow the substate skill before you start coding in one.";
+Substate. Follow the substate-before-coding skill before you start coding in one.";
 
 /// The user's own instructions for each tool that has the skill, where they
 /// don't mention Substate yet. Only looks: the user decides, and their agent
@@ -199,7 +211,9 @@ Substate. Follow the substate skill before you start coding in one.";
 pub(super) fn unmentioned() -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     for tool in tools(&location("HOME", None)?)? {
-        if !tool.config.is_dir() || !tool.root.join("skills/substate/SKILL.md").is_file() {
+        let skills = tool.root.join("skills");
+        let has = |name| skills.join(name).join("SKILL.md").is_file();
+        if !tool.config.is_dir() || ![NAME, FORMER].into_iter().any(has) {
             continue;
         }
         let read = |name: &str| {
@@ -281,13 +295,31 @@ fn manage(config: &Path, root: &Path, action: Action) -> io::Result<&'static str
         return Ok("not installed");
     }
     let skills = root.join("skills");
-    let folder = skills.join("substate");
-    for dir in [&skills, &folder] {
-        if !directory(dir, install)? {
-            return Ok("not installed");
-        }
+    if !directory(&skills, install)? {
+        return Ok("not installed");
     }
-    update(&folder, action, RELEASED)
+    // Checked before anything is written: an edited guide stays under its
+    // former name, and a second one never joins it.
+    let former = skills.join(FORMER);
+    let renamed = directory(&former, false)?
+        && known(&former.join("SKILL.md"), RELEASED)
+            .map_err(|e| io::Error::other(format!("{}: {e}", former.display())))?
+            .is_some();
+    let folder = skills.join(NAME);
+    let status = if directory(&folder, install)? {
+        update(&folder, action, RELEASED)?
+    } else {
+        "not installed"
+    };
+    if !renamed {
+        return Ok(status);
+    }
+    update(&former, Action::Uninstall, RELEASED)?;
+    Ok(if install {
+        "updated, and now named substate-before-coding"
+    } else {
+        "uninstalled"
+    })
 }
 
 // Whether `file` is a guide a release shipped. Only one of a released
@@ -303,28 +335,35 @@ fn previous(file: &Path, len: u64, releases: &[(u64, &str)]) -> io::Result<bool>
         .any(|&(size, sha)| size == len && sha == hex))
 }
 
-fn update(folder: &Path, action: Action, releases: &[(u64, &str)]) -> io::Result<&'static str> {
-    let file = folder.join("SKILL.md");
+// The guide in `file`, if there is one, and whether it is this release's.
+// Fails on one no release shipped.
+fn known(file: &Path, releases: &[(u64, &str)]) -> io::Result<Option<(fs::Metadata, bool)>> {
     let meta = match file.symlink_metadata() {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            if action == Action::Uninstall {
-                return Ok("not installed");
-            }
-            publish(&file, None)?;
-            return Ok("installed");
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     if !meta.is_file() || meta.nlink() != 1 || !trusted(&meta) {
         return Err(io::Error::other("unsafe SKILL.md. Left it unchanged"));
     }
-    let current = meta.len() == GUIDE.len() as u64 && fs::read(&file)? == GUIDE;
-    if !current && !previous(&file, meta.len(), releases)? {
+    let current = meta.len() == GUIDE.len() as u64 && fs::read(file)? == GUIDE;
+    if !current && !previous(file, meta.len(), releases)? {
         return Err(io::Error::other(
             "unrecognised or edited SKILL.md. Left it unchanged. Review it before retrying",
         ));
     }
+    Ok(Some((meta, current)))
+}
+
+fn update(folder: &Path, action: Action, releases: &[(u64, &str)]) -> io::Result<&'static str> {
+    let file = folder.join("SKILL.md");
+    let Some((meta, current)) = known(&file, releases)? else {
+        if action == Action::Uninstall {
+            return Ok("not installed");
+        }
+        publish(&file, None)?;
+        return Ok("installed");
+    };
     if action == Action::Install {
         if current {
             return Ok("already installed");
@@ -407,6 +446,13 @@ mod tests {
     }
 
     #[test]
+    fn the_guide_and_the_line_carry_the_folders_name() {
+        let head = format!("---\nname: {NAME}\n");
+        assert!(GUIDE.starts_with(head.as_bytes()));
+        assert!(LINE.contains(&format!("the {NAME} skill")));
+    }
+
+    #[test]
     fn a_personal_guide_that_appears_during_setup_wins() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("SKILL.md");
@@ -426,9 +472,9 @@ mod tests {
         let other = temp.path().join("other");
         fs::create_dir(&other).unwrap();
         apply(&other, Install).unwrap();
-        let relative = ".tool/skills/substate/SKILL.md";
+        let relative = format!(".tool/skills/{NAME}/SKILL.md");
         let mut path = temp.path().to_owned();
-        for part in Path::new(relative) {
+        for part in Path::new(&relative) {
             path.push(part);
             symlink(other.join(path.strip_prefix(temp.path()).unwrap()), &path).unwrap();
             assert!(apply(temp.path(), Install).is_err());
@@ -445,7 +491,7 @@ mod tests {
         let home = temp.path();
         apply(home, Install).unwrap();
         let folder = home.join(".tool/skills");
-        let skill = folder.join("substate/SKILL.md");
+        let skill = folder.join(NAME).join("SKILL.md");
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(apply(home, Uninstall).is_err());
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
