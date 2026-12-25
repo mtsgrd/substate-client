@@ -75,39 +75,43 @@ fn sort(session: &mut Session, items: &[Item], main: &str, has: impl Fn(&str) ->
 mod tests {
     use super::*;
     use substate_protocol::failures::Over;
+    use substate_testkit::sha;
+
+    /// Whether a branch that has commit `a` is told, and whether it wakes,
+    /// each time it hears this.
+    fn heard(what: What) -> [(bool, bool); 2] {
+        let mut session = Session::default();
+        let (id, test) = (1, "a".into());
+        let items = [Item { id, test, what }];
+        [(); 2].map(|()| {
+            let told = sort(&mut session, &items, "main", |commit| commit == sha('a'));
+            session.failures.extend(told.heard);
+            (!told.text.is_empty(), told.wakes)
+        })
+    }
+
+    fn over(digit: char, cause: Option<&str>) -> What {
+        What::Over(Over {
+            commit: sha(digit),
+            by: Some("export".into()),
+            cause: cause.map(Into::into),
+            at: 0,
+        })
+    }
 
     #[test]
-    fn news_wakes_only_a_branch_it_changes_something_for() {
-        let mut session = Session::default();
-        let (has, lacks) = ("a".repeat(40), "f".repeat(40));
-        let over = |commit: &str, cause: Option<&str>| {
-            What::Over(Over {
-                commit: commit.into(),
-                by: Some("export".into()),
-                cause: cause.map(Into::into),
-                at: 0,
-            })
-        };
-        let default = |commit: &str| What::Default {
-            commit: commit.into(),
-        };
-        // Whether it is told, and whether it wakes.
-        let cases = [
-            (over(&lacks, Some("rounding")), (true, true)),
-            (over(&has, Some("rounding")), (false, false)),
-            (over(&has, None), (true, false)),
-            (default(&has), (true, true)),
-            (default(&lacks), (false, false)),
+    fn news_wakes_only_a_branch_it_changes_something_for_and_once() {
+        let on = |digit| What::Default { commit: sha(digit) };
+        for (what, expected) in [
+            (over('f', Some("rounding")), (true, true)),
+            (over('a', Some("rounding")), (false, false)),
+            (over('a', None), (true, false)),
+            (on('a'), (true, true)),
+            (on('f'), (false, false)),
             (What::Stopped { by: None }, (true, false)),
-        ];
-        for (id, (what, expected)) in (1..).zip(cases) {
-            let test = "a".into();
-            let items = [Item { id, test, what }];
-            let told = sort(&mut session, &items, "main", |commit| commit == has);
-            assert_eq!((!told.text.is_empty(), told.wakes), expected, "{items:?}");
-            session.failures.extend(told.heard);
-            let again = sort(&mut session, &items, "main", |commit| commit == has);
-            assert!(again.text.is_empty(), "told twice");
+        ] {
+            let said = format!("{what:?}");
+            assert_eq!(heard(what), [expected, (false, false)], "{said}");
         }
     }
 }

@@ -342,18 +342,11 @@ mod tests {
 
     #[test]
     fn painting_off_writes_every_byte_as_it_was() {
-        let mut out = Vec::new();
-        Lines::new(&mut out, false)
-            .write_all(b"failed\npart")
-            .unwrap();
-        assert_eq!(out, b"failed\npart");
-        let mut out = Vec::new();
-        Lines::new(&mut out, true)
-            .write_all(b"failed\npart")
-            .unwrap();
-        assert_eq!(
-            out,
-            format!("{}\npart", styled(Style::Bad, "failed")).into_bytes()
-        );
+        let failed = styled(Style::Bad, "failed");
+        for (on, first) in [(false, "failed"), (true, &failed)] {
+            let mut out = Vec::new();
+            Lines::new(&mut out, on).write_all(b"failed\npart").unwrap();
+            assert_eq!(out, format!("{first}\npart").into_bytes());
+        }
     }
 }

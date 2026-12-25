@@ -228,63 +228,68 @@ fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
     })
 }
 
+/// Whether the words ask for this.
+#[cfg(test)]
+fn asks(words: &str, operation: Operation) -> bool {
+    let words: Vec<_> = words.split(' ').collect();
+    Action::parse(&words).unwrap() == Action::Keys(operation)
+}
+
 #[test]
-fn commands_reuse_protocol_validation_and_accept_flags_in_any_order() {
-    let update = Action::parse(&[
-        "set",
-        "deploy/web",
-        "ready",
-        "--detail",
-        "green build",
-        "--if-version",
-        "0",
-        "--link",
-        "https://example.test",
-    ])
-    .unwrap();
-    assert!(matches!(
-        update,
-        Action::Keys(Operation::Set {
-            key, value, commit: None, detail: Some(d), link: Some(l), if_version: Some(0),
-        }) if key == "deploy/web" && value == "ready" && d == "green build"
-            && l == "https://example.test"
-    ));
-    assert!(matches!(Action::parse(&["watch","deploy/web","build/**"]),
-        Ok(Action::Keys(Operation::Subscribe{keys, ..})) if keys==["deploy/web","build/**"]));
-    assert!(matches!(Action::parse(&["watch","--once","deploy/web"]),
-        Ok(Action::Keys(Operation::Subscribe{keys, once: false, ..})) if keys==["deploy/web"]));
-    assert!(
-        matches!(Action::parse(&["unwatch","deploy/web","build/**"]),
-        Ok(Action::Keys(Operation::Unsubscribe{keys})) if keys==["deploy/web","build/**"])
-    );
-    for words in [
-        &["watch", "--once"][..],
-        &["unwatch"],
-        &["unwatch", "build/"],
+fn a_set_accepts_its_flags_in_any_order() {
+    use substate_testkit::keys::{With, set};
+    let ready = set("deploy/web", "ready")
+        .explained("green", "https://example.test")
+        .if_version(0);
+    for flags in [
+        "--detail green --if-version 0 --link https://example.test",
+        "--link https://example.test --detail green --if-version 0",
     ] {
-        assert!(Action::parse(words).is_err(), "{words:?}");
+        assert!(asks(
+            &format!("set deploy/web ready {flags}"),
+            ready.clone()
+        ));
     }
-    // A trailing slash is how clients before 0.5.0 wrote it; this one says so.
-    let old = Action::parse(&["watch", "build/"])
-        .err()
-        .unwrap()
-        .to_string();
-    assert_eq!(old, "build/** covers every key under build/");
-    for args in [
-        &["take", "build"][..],
-        &["release", "build"],
-        &["create-resource", "build"],
-        &["take", "branch/main/health"],
-        &["set", "deploy", "ready", "--paths", "a"],
-        &["set", "substate/build", "ok"],
-        &["set", "deploy", "{\"a\":1}", "--if-version"],
-        &["set", "deploy", "ready", "--detail", "a", "--detail", "b"],
-        &["set", "deploy", "ok", "--if-version", "-1"],
-        &["watch", "deploy", "other//path"],
-        &["wait"],
-        &["wait", "deploy/web"],
+}
+
+#[test]
+fn a_watch_and_an_unwatch_name_keys_and_patterns() {
+    use substate_testkit::keys::{unwatch, watch};
+    let both = ["deploy/web", "build/**"];
+    assert!(asks("watch deploy/web build/**", watch(&both)));
+    assert!(asks("unwatch deploy/web build/**", unwatch(&both)));
+    // The listener says itself when its watch ends.
+    assert!(asks("watch --once deploy/web", watch(&["deploy/web"])));
+}
+
+#[test]
+fn a_trailing_slash_is_told_how_to_name_the_keys_under_it() {
+    let refused = Action::parse(&["watch", "build/"]).err().unwrap();
+    let said = refused.to_string();
+    assert_eq!(said, "build/** covers every key under build/");
+}
+
+#[test]
+fn malformed_and_former_commands_are_refused() {
+    for words in [
+        "watch --once",
+        "unwatch",
+        "unwatch build/",
+        "take build",
+        "release build",
+        "create-resource build",
+        "take branch/main/health",
+        "set deploy ready --paths a",
+        "set substate/build ok",
+        "set deploy {\"a\":1} --if-version",
+        "set deploy ready --detail a --detail b",
+        "set deploy ok --if-version -1",
+        "watch deploy other//path",
+        "wait",
+        "wait deploy/web",
     ] {
-        assert!(Action::parse(args).is_err(), "{args:?}");
+        let split: Vec<_> = words.split(' ').collect();
+        assert!(Action::parse(&split).is_err(), "{words}");
     }
 }
 
@@ -302,25 +307,34 @@ fn a_set_value_is_a_word_or_any_json() {
 }
 
 #[test]
-fn only_bare_checkout_commands_resolve_a_default_session() {
+fn a_bare_checkout_command_finds_the_checkouts_session() {
     for verb in ["start", "watch", "end"] {
-        let expected = Action::parse(&[verb]).unwrap();
-        let (action, name) =
-            session_with(&[verb], || Ok(SessionId("auto-example".into()))).unwrap();
-        assert!(action == expected);
+        let own = || Ok(SessionId("auto-example".into()));
+        let (action, name) = session_with(&[verb], own).unwrap();
+        assert!(action == Action::parse(&[verb]).unwrap());
         assert_eq!(name.0, "auto-example");
-        let (explicit, name) =
-            session_with(&[verb, "--session", "mine"], || unreachable!()).unwrap();
-        assert!(explicit == expected);
+    }
+}
+
+#[test]
+fn a_named_session_is_taken_as_it_is() {
+    for verb in ["start", "watch", "end"] {
+        let words = [verb, "--session", "mine"];
+        let (action, name) = session_with(&words, || unreachable!()).unwrap();
+        assert!(action == Action::parse(&[verb]).unwrap());
         assert_eq!(name.0, "mine");
     }
-    for args in [
+}
+
+#[test]
+fn any_other_command_needs_its_session_named() {
+    for words in [
         &["read"][..],
         &["keys"],
         &["watch", "test/login"],
         &["start", "--title", "Login"],
         &["read", "--session"],
     ] {
-        assert!(session_with(args, || unreachable!()).is_err());
+        assert!(session_with(words, || unreachable!()).is_err());
     }
 }

@@ -105,8 +105,8 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{lines, working_set};
-    use substate_protocol::{Rebased, ReportId, WorkingSet};
+    use substate_protocol::{ReportId, Signal, WorkingSet};
+    use substate_testkit::{Unknown, Work, id, lines, sha, work};
 
     /// Small numbers that look random and are the same in every run.
     struct Dice(u64);
@@ -120,26 +120,33 @@ mod tests {
         }
 
         fn commit(&mut self) -> String {
-            ["a", "b", "c", "d"][self.roll(4) as usize].repeat(40)
+            sha(['a', 'b', 'c', 'd'][self.roll(4) as usize])
+        }
+
+        fn session(&mut self) -> SessionId {
+            id(["a", "b", "c", "d"][self.roll(4) as usize])
         }
 
         fn work(&mut self, position: u64) -> WorkingSet {
-            let mut work = working_set(&position.to_string(), "main", BTreeMap::new());
+            let mut work = WorkingSet {
+                report: ReportId(position.to_string()),
+                ..work()
+            };
             for path in ["one.rs", "two.rs", "Cargo.lock"] {
                 if self.roll(3) == 0 {
                     continue;
                 }
                 let start = self.roll(20) as u32 + 1;
                 let known = self.roll(5) > 0;
-                let ranges = known.then(|| vec![lines(start, start + self.roll(10) as u32)]);
+                let ranges = known.then(|| vec![lines(start..=start + self.roll(10) as u32)]);
                 work.files.insert(path.into(), ranges);
                 if self.roll(3) == 0 {
                     work.origins.insert(path.into(), self.commit());
                 }
                 if known && self.roll(3) == 0 {
-                    let moved = Rebased {
+                    let moved = substate_protocol::Rebased {
                         base: self.commit(),
-                        lines: vec![lines(start + 2, start + 4)],
+                        lines: vec![lines(start + 2..=start + 4)],
                     };
                     work.rebased.insert(path.into(), moved);
                 }
@@ -156,39 +163,40 @@ mod tests {
         }
     }
 
+    /// One step for a coordinator: a session's report, or its end.
+    fn step(
+        coordinator: &mut Coordinator,
+        session: &SessionId,
+        position: u64,
+        work: Option<&WorkingSet>,
+    ) -> Vec<(SessionId, Signal)> {
+        match work {
+            Some(work) => coordinator.apply(session, position, work.clone()),
+            None => coordinator.expire(session, position, ReportId(position.to_string())),
+        }
+    }
+
+    // Journey: any order of steps must come out the same, so it plays 60 random ones in full.
     #[test]
     fn a_coordinator_reloaded_after_every_change_decides_as_one_never_stopped() {
         let mut told = 0;
         for seed in 1..=60 {
             let mut dice = Dice(seed * 7919);
-            let mut kept = Coordinator::default();
-            let mut reloaded = Coordinator::default();
+            let [mut kept, mut reloaded] = [Coordinator::default(), Coordinator::default()];
             for position in 1..=80 {
-                let id = SessionId(["a", "b", "c", "d"][dice.roll(4) as usize].into());
-                let mut last = None;
-                let (was, now) = if dice.roll(6) == 0 {
-                    let report = ReportId(position.to_string());
-                    (
-                        kept.expire(&id, position, report.clone()),
-                        reloaded.expire(&id, position, report),
-                    )
-                } else {
-                    let work = dice.work(position);
-                    last = Some(work.clone());
-                    (
-                        kept.apply(&id, position, work.clone()),
-                        reloaded.apply(&id, position, work),
-                    )
-                };
+                let session = dice.session();
+                let work = (dice.roll(6) > 0).then(|| dice.work(position));
+                let was = step(&mut kept, &session, position, work.as_ref());
+                let now = step(&mut reloaded, &session, position, work.as_ref());
                 assert_eq!(was, now, "seed {seed}, position {position}");
                 told += was.len();
                 let rows = reloaded.saved().unwrap();
                 assert_eq!(rows, kept.saved().unwrap());
                 // The server leaves a repeated report out: it would change nothing.
-                if let Some(work) = last {
+                if work.is_some() {
                     let mut again = kept.clone();
-                    assert_eq!(again.apply(&id, position + 1, work), []);
-                    assert_eq!(again.saved().unwrap(), rows, "seed {seed}, {position}");
+                    let repeated = step(&mut again, &session, position + 1, work.as_ref());
+                    assert_eq!((repeated, again.saved().unwrap()), (vec![], rows.clone()));
                 }
                 reloaded = Coordinator::restore(&rows).unwrap();
             }
@@ -197,44 +205,40 @@ mod tests {
         assert!(told > 5_000, "{told}");
     }
 
+    /// `behind` waits for `ahead` in files of each kind, and has since
+    /// dropped a commit: a row with something in every field.
+    fn every_field() -> Coordinator {
+        let rebased = substate_protocol::Rebased {
+            base: "next".into(),
+            lines: vec![lines(3..=4)],
+        };
+        let holding = |commit: &str| WorkingSet {
+            commits: vec![commit.into()],
+            rebased: [("a.rs".into(), rebased.clone())].into(),
+            ..work()
+                .and("a.rs", 1..=2)
+                .and("b.bin", Unknown)
+                .and("Cargo.lock", Unknown)
+                .branch("login")
+                .named("Login")
+        };
+        let ahead = WorkingSet {
+            pushed: true,
+            origins: [("a.rs".into(), "c1".into())].into(),
+            ..holding("c1")
+        };
+        let mut coordinator = Coordinator::default();
+        coordinator.apply(&id("ahead"), 1, ahead);
+        coordinator.apply(&id("behind"), 2, holding("c0"));
+        coordinator.apply(&id("behind"), 3, holding("c2"));
+        coordinator
+    }
+
     /// If this fails, rows already saved no longer read, or read as something else: raise
     /// [`VERSION`] with it.
     #[test]
     fn a_saved_row_keeps_its_form() {
-        let mut coordinator = Coordinator::default();
-        let work = |report: &str, pushed| WorkingSet {
-            pushed,
-            commits: vec!["c1".into()],
-            branch: Some("login".into()),
-            session_name: Some("Login".into()),
-            origins: [("a.rs".to_owned(), "c1".to_owned())].into(),
-            rebased: [(
-                "a.rs".to_owned(),
-                Rebased {
-                    base: "next".into(),
-                    lines: vec![lines(3, 4)],
-                },
-            )]
-            .into(),
-            ..working_set(
-                report,
-                "main",
-                [
-                    ("a.rs".to_owned(), Some(vec![lines(1, 2)])),
-                    ("b.bin".to_owned(), None),
-                    ("Cargo.lock".to_owned(), None),
-                ]
-                .into(),
-            )
-        };
-        coordinator.apply(&SessionId("ahead".into()), 1, work("1", true));
-        let mut behind = work("2", false);
-        behind.commits = vec!["c0".into()];
-        behind.origins.clear();
-        coordinator.apply(&SessionId("behind".into()), 2, behind.clone());
-        behind.commits = vec!["c2".into()];
-        coordinator.apply(&SessionId("behind".into()), 3, behind);
-        assert_eq!(coordinator.saved().unwrap()["behind"], FORM);
+        assert_eq!(every_field().saved().unwrap()["behind"], FORM);
         assert_eq!(VERSION, 1, "say here what the form is now");
     }
 

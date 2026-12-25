@@ -1,19 +1,23 @@
 //! Check timestamps order updates to one named check, never two pushes.
 //! Only a verified ref transition can advance the branch head.
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use substate_protocol::github::Status;
 use substate_protocol::is_null_object_id;
 
-#[derive(Default, Serialize, Deserialize)]
+/// How many of a branch's latest pushes are kept, and as many commits with
+/// checks but no push yet.
+pub const PUSHES: usize = 100;
+
+#[derive(Default)]
 pub(super) struct Branch {
     pub head: Option<String>,
     pub position: u64,
     pub pushes: BTreeMap<String, Push>,
     // Commits this branch is known to have moved past: earlier heads and
-    // every push's predecessor. A late delivery cannot bring one back.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub superseded: BTreeSet<String>,
+    // every push's predecessor, the latest last. A late delivery cannot bring
+    // one back.
+    pub superseded: Vec<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -59,7 +63,8 @@ impl Branch {
         // the branch tip, so a missed or ignored delivery breaks the chain
         // without the newer push being stale. Take it unless its head is one
         // the branch already moved past, or the stored head never recovers.
-        let recovers = self.head.as_deref() != Some(head) && !self.superseded.contains(head);
+        let recovers =
+            self.head.as_deref() != Some(head) && !self.superseded.iter().any(|sha| sha == head);
         if !(follows || recovers) || head == before || position <= self.position {
             return false;
         }
@@ -68,12 +73,12 @@ impl Branch {
             if let Some(push) = self.pushes.get_mut(&previous) {
                 push.push_position.get_or_insert(self.position);
             }
-            self.superseded.insert(previous);
+            self.supersede(previous);
         }
         if !is_null_object_id(before) {
-            self.superseded.insert(before.into());
+            self.supersede(before.into());
         }
-        self.superseded.remove(head);
+        self.superseded.retain(|sha| sha != head);
         self.position = position;
         if is_null_object_id(head) {
             self.head = None;
@@ -92,6 +97,40 @@ impl Branch {
             }
         }
         true
+    }
+
+    fn supersede(&mut self, commit: String) {
+        self.superseded.retain(|sha| *sha != commit);
+        self.superseded.push(commit);
+    }
+
+    /// Forget all but the latest commits. Ingress refuses a push that isn't
+    /// the branch's tip, so only a recent one can still arrive late.
+    pub fn trim(&mut self) {
+        // One push supersedes at most the last head and its own predecessor.
+        let extra = self.superseded.len().saturating_sub(2 * PUSHES);
+        self.superseded.drain(..extra);
+        if self.pushes.len() <= PUSHES {
+            return;
+        }
+        for pushed in [true, false] {
+            let mut oldest: Vec<_> = self
+                .pushes
+                .iter()
+                .filter(|(_, push)| push.position.is_some() == pushed)
+                .map(|(sha, push)| {
+                    let current = self.head.as_ref() == Some(sha);
+                    let checked = push.checks.values().map(|check| check.updated_at).max();
+                    let age = (current, push.push_position, push.position, checked);
+                    (age, sha.clone())
+                })
+                .collect();
+            oldest.sort();
+            oldest.truncate(oldest.len().saturating_sub(PUSHES));
+            for (_, sha) in oldest {
+                self.pushes.remove(&sha);
+            }
+        }
     }
 
     /// Retain the check for history or a future push, but only report a

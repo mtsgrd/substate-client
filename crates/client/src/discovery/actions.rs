@@ -404,22 +404,22 @@ mod tests {
 
     #[test]
     fn traces_named_outputs_into_one_command_or_action() {
-        let mut workflow = workflow();
+        let named = workflow()["jobs"]["check"]["steps"][1].clone();
         for step in [
-            workflow["jobs"]["check"]["steps"][1].clone(),
+            named,
             json!({"uses":"example/check@v1","with": {
                 "target":"${{ env.SITE }}", "sha":"${{needs.ship-ui.outputs.revision}}"
             }}),
             json!({"run":r#"./smoke "${{ needs.ship-ui.outputs.preview_url }}" "${{ needs.ship-ui.outputs.revision }}""#}),
         ] {
+            let mut workflow = workflow();
             workflow["jobs"]["check"]["steps"][1] = step;
             let (_, edges, _) = analyze(&workflow.to_string()).unwrap();
-            assert_eq!(edges.len(), 1);
-            let edge = &edges[0];
-            assert_eq!(edge.producer, "ship-ui");
-            assert_eq!(edge.consumer, "check");
-            assert_eq!(edge.url, "preview_url");
-            assert_eq!(edge.revision, "revision");
+            let [edge] = &edges[..] else {
+                panic!("{} handoffs", edges.len())
+            };
+            let traced = [&edge.producer, &edge.consumer, &edge.url, &edge.revision];
+            assert_eq!(traced, ["ship-ui", "check", "preview_url", "revision"]);
         }
     }
 
@@ -469,9 +469,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn report_only_consumed_declared_outputs_without_promoting_an_artifact_to_a_preview() {
-        let mut workflow = json!({"jobs": {
+    /// A report on an artifact that another job made.
+    fn artifact() -> Value {
+        json!({"jobs": {
             "build": {
                 "steps": [{"id":"save", "uses":"actions/upload-artifact@v4"}],
                 "outputs": {"bundle":"${{ steps.save.outputs.artifact-id }}","unused":"other"}
@@ -483,30 +483,38 @@ mod tests {
                     {"run":"./test \"$BUNDLE\"","env":{"BUNDLE":"${{ needs.build.outputs.bundle }}"}}
                 ]
             }
-        }});
-        let (graph, suggestions, _) = analyze(&workflow.to_string()).unwrap();
-        assert_eq!(graph.nodes, ["build", "report"]);
-        assert!(suggestions.is_empty());
-        assert_eq!(graph.links.len(), 2);
-        let link = |relation| Link {
-            from: "build".into(),
-            to: "report".into(),
+        }})
+    }
+
+    fn link(from: &str, to: &str, relation: Relation) -> Link {
+        Link {
+            from: from.into(),
+            to: to.into(),
             relation,
-        };
-        let order = link(Relation::Needs);
-        assert!(graph.links.contains(&order));
-        assert!(
-            graph
-                .links
-                .contains(&link(Relation::Output("bundle".into())))
-        );
-        workflow["jobs"]["build"]["steps"][0]["id"] = json!("other");
-        assert_eq!(
-            analyze(&workflow.to_string()).unwrap().0.links,
-            std::slice::from_ref(&order)
-        );
-        workflow["jobs"]["build"]["outputs"] = json!({});
-        assert_eq!(analyze(&workflow.to_string()).unwrap().0.links, [order]);
+        }
+    }
+
+    #[test]
+    fn an_artifact_is_linked_by_its_consumed_output_and_is_no_preview() {
+        let (graph, suggestions, _) = analyze(&artifact().to_string()).unwrap();
+        let output = Relation::Output("bundle".into());
+        let links = [output, Relation::Needs].map(|relation| link("build", "report", relation));
+        assert_eq!(graph.nodes, ["build", "report"]);
+        assert_eq!(graph.links, links);
+        assert!(suggestions.is_empty());
+    }
+
+    #[test]
+    fn an_output_no_step_makes_leaves_only_the_order() {
+        for (path, value) in [
+            ("/jobs/build/steps/0/id", json!("other")),
+            ("/jobs/build/outputs", json!({})),
+        ] {
+            let mut workflow = artifact();
+            *workflow.pointer_mut(path).unwrap() = value;
+            let (graph, ..) = analyze(&workflow.to_string()).unwrap();
+            assert_eq!(graph.links, [link("build", "report", Relation::Needs)]);
+        }
     }
 
     #[test]
@@ -514,15 +522,9 @@ mod tests {
         let (graph, suggestions, _) = analyze(
             "jobs:\n  isolate: {}\n  test: {needs: [build, lint], if: success()}\n  lint: {}\n  build: {}",
         ).unwrap();
+        let links = ["build", "lint"].map(|from| link(from, "test", Relation::Needs));
         assert_eq!(graph.nodes, ["build", "isolate", "lint", "test"]);
-        assert_eq!(graph.links.len(), 2);
-        for from in ["build", "lint"] {
-            assert!(graph.links.contains(&Link {
-                from: from.into(),
-                to: "test".into(),
-                relation: Relation::Needs,
-            }));
-        }
+        assert_eq!(graph.links, links);
         assert!(suggestions.is_empty());
     }
 
@@ -543,21 +545,35 @@ mod tests {
         }
     }
 
+    /// One job that checks the repository out, then runs these.
+    fn verify(then: &[Value]) -> Value {
+        let first = [
+            json!({"run":"npm run before"}),
+            json!({"uses":"actions/checkout@v4"}),
+        ];
+        let steps = [&first, then].concat();
+        json!({"jobs": {"verify": {"runs-on": "ubuntu-latest", "steps": steps}}})
+    }
+
+    fn build() -> Value {
+        json!({"run":"npm run build", "shell":"bash"})
+    }
+
     #[test]
-    fn link_only_unconditional_commands_after_checkout_of_the_root_package() {
-        let workflow = json!({"jobs": {"verify": {
-            "runs-on": "ubuntu-latest",
-            "steps": [
-                {"run":"npm run before"},
-                {"uses":"actions/checkout@v4"},
-                {"run":"npm run build", "shell":"bash"},
-                {"run":"npm run build"},
-                {"uses":"actions/checkout@v4", "with":{"path":"other"}},
-                {"run":"npm run after"}
-            ]
-        }}});
-        let (_, _, calls) = analyze(&workflow.to_string()).unwrap();
+    fn a_command_is_linked_once_between_checkouts_of_the_root() {
+        let elsewhere = json!({"uses":"actions/checkout@v4", "with":{"path":"other"}});
+        let steps = [
+            build(),
+            json!({"run":"npm run build"}),
+            elsewhere,
+            json!({"run":"npm run after"}),
+        ];
+        let (.., calls) = analyze(&verify(&steps).to_string()).unwrap();
         assert_eq!(calls, [("build".to_owned(), "verify".to_owned())]);
+    }
+
+    #[test]
+    fn a_command_that_may_not_run_in_the_root_is_not_linked() {
         for (path, key, value) in [
             ("", "defaults", json!({"run":{"working-directory":"app"}})),
             ("/jobs/verify", "defaults", json!({"run":{"shell":"pwsh"}})),
@@ -576,16 +592,10 @@ mod tests {
             ("/jobs/verify/steps/2", "if", json!("success()")),
             ("/jobs/verify/steps/2", "working-directory", json!("app")),
         ] {
-            let mut changed = workflow.clone();
-            changed["jobs"]["verify"]["steps"]
-                .as_array_mut()
-                .unwrap()
-                .truncate(3);
-            changed.pointer_mut(path).unwrap()[key] = value;
-            assert!(
-                analyze(&changed.to_string()).unwrap().2.is_empty(),
-                "{path}/{key}"
-            );
+            let mut workflow = verify(&[build()]);
+            workflow.pointer_mut(path).unwrap()[key] = value;
+            let (.., calls) = analyze(&workflow.to_string()).unwrap();
+            assert!(calls.is_empty(), "{path}/{key}");
         }
     }
 }

@@ -83,6 +83,23 @@ esac
         version.trim().strip_prefix("substate ").unwrap().into()
     }
 
+    /// What it left beside the client, of the update or the one before.
+    fn left(&self, extension: &str) -> bool {
+        self.cli.with_extension(extension).exists()
+    }
+
+    /// Fails unless this update is refused, says why and changes nothing.
+    #[track_caller]
+    fn refuses(&self, version: &str, why: &str) {
+        let before = self.version();
+        let result = self.update(version);
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(said.contains(why), "{said}");
+        assert_eq!(self.version(), before);
+        assert!(!self.left("previous") && !self.left("next"));
+    }
+
     fn update(&self, version: &str) -> Output {
         fs::write(self.root.path().join("version"), version).unwrap();
         self.command(&["update"]).output().unwrap()
@@ -93,43 +110,47 @@ esac
 fn same_version_and_older_releases_do_not_download_or_start_a_daemon() {
     let install = Install::new();
     let version = install.version();
-    let result = install.update(&version);
-    assert!(result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("Already up to date"));
-    assert!(install.update("0.0.0").status.success());
-    assert_eq!(install.version(), version);
-    assert!(!install.root.path().join("fixture/daemon.sock").exists());
-    assert!(!install.cli.with_extension("previous").exists());
+    for release in [&version, "0.0.0"] {
+        let result = install.update(release);
+        let said = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && said.contains("Already up to date"));
+        assert_eq!(install.version(), version);
+        assert!(!install.root.path().join("fixture/daemon.sock").exists());
+        assert!(!install.left("previous"));
+    }
+}
+
+const PLATFORM: &str = if cfg!(target_os = "macos") {
+    "darwin-arm64"
+} else {
+    "linux-x86_64"
+};
+
+/// One whose next release is signed, but isn't what the checksums say.
+fn damaged() -> Install {
+    let install = Install::new();
+    let zeros = "0".repeat(64);
+    let sums = format!("{zeros}  substate-client-999.0.0-{PLATFORM}.tar.gz\n");
+    install.publish(sums.as_bytes());
+    fs::write(install.root.path().join("release"), "damaged").unwrap();
+    install
 }
 
 #[test]
-fn failed_verification_never_replaces_the_installation() {
-    let install = Install::new();
-    let version = install.version();
-    let root = install.root.path();
-    let platform = if cfg!(target_os = "macos") {
-        "darwin-arm64"
-    } else {
-        "linux-x86_64"
-    };
-    let sums = format!(
-        "{}  substate-client-999.0.0-{platform}.tar.gz\n",
-        "0".repeat(64)
-    );
-    install.publish(sums.as_bytes());
-    fs::write(root.join("release"), "damaged").unwrap();
-    let result = install.update("999.0.0");
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("checksum mismatch"));
-    // Checksums that the release key did not sign are never used.
-    fs::write(root.join("sums"), sums.replace('0', "1")).unwrap();
-    let result = install.update("999.0.0");
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("signature mismatch"));
-    assert!(!install.update("999.0.0\n.invalid").status.success());
-    assert_eq!(install.version(), version);
-    assert!(!install.cli.with_extension("previous").exists());
-    assert!(!install.cli.with_extension("next").exists());
+fn a_damaged_release_never_replaces_the_installation() {
+    damaged().refuses("999.0.0", "checksum mismatch");
+}
+
+#[test]
+fn checksums_the_release_key_did_not_sign_are_never_used() {
+    let install = damaged();
+    fs::write(install.root.path().join("sums"), "1".repeat(64)).unwrap();
+    install.refuses("999.0.0", "signature mismatch");
+}
+
+#[test]
+fn a_version_that_is_none_is_refused() {
+    damaged().refuses("999.0.0\n.invalid", "");
 }
 
 #[test]
@@ -144,10 +165,10 @@ fn a_package_manager_symlink_is_left_to_its_owner() {
     assert!(install.cli.is_symlink());
 }
 
-// Its checksums are signed, but the executable has no Apple code signature.
-// The macOS installer must reject it. Linux exercises the full signature,
-// checksum, switch and rollback path offline.
-fn uncodesigned_release(install: &Install) {
+/// One whose next release is whole and its checksums signed, but the
+/// executable has no Apple code signature.
+fn uncodesigned() -> Install {
+    let install = Install::new();
     let root = install.root.path();
     let bin = root.join("substate/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -160,49 +181,39 @@ fn uncodesigned_release(install: &Install) {
             protocol.trim()
         ),
     );
-    let platform = if cfg!(target_os = "macos") {
-        "darwin-arm64"
-    } else {
-        "linux-x86_64"
+    let archive = format!("substate-client-999.0.0-{PLATFORM}.tar.gz");
+    let run = |program: &str, args: &[&str]| {
+        let mut command = Command::new(program);
+        let out = command.current_dir(root).args(args).output().unwrap();
+        assert!(out.status.success(), "{program} failed");
+        out.stdout
     };
-    let archive = format!("substate-client-999.0.0-{platform}.tar.gz");
-    assert!(
-        Command::new("tar")
-            .current_dir(root)
-            .args(["-czf", &archive, "substate/bin/substate"])
-            .status()
-            .unwrap()
-            .success()
-    );
-    let mut checksum = if cfg!(target_os = "macos") {
-        let mut cmd = Command::new("shasum");
-        cmd.args(["-a", "256"]);
-        cmd
+    run("tar", &["-czf", &archive, "substate/bin/substate"]);
+    install.publish(&if cfg!(target_os = "macos") {
+        run("shasum", &["-a", "256", &archive])
     } else {
-        Command::new("sha256sum")
-    };
-    let out = checksum.current_dir(root).arg(&archive).output().unwrap();
-    assert!(out.status.success());
-    install.publish(&out.stdout);
+        run("sha256sum", &[&archive])
+    });
     fs::rename(root.join(archive), root.join("release")).unwrap();
+    install
 }
 
 #[test]
-fn the_platform_verifier_controls_activation() {
-    let install = Install::new();
-    let original = install.version();
-    uncodesigned_release(&install);
+#[cfg(target_os = "macos")]
+fn an_update_without_apples_signature_is_refused() {
+    uncodesigned().refuses("999.0.0", "");
+}
+
+// The full signature, checksum, switch and rollback path, offline.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_update_replaces_the_client_and_says_where_the_former_is() {
+    let install = uncodesigned();
+    let former = fs::read(&install.cli).unwrap();
     let response = install.update("999.0.0");
+    let said = String::from_utf8_lossy(&response.stdout);
     let backup = install.cli.with_extension("previous");
-    if cfg!(target_os = "macos") {
-        assert!(!response.status.success());
-        assert!(!backup.exists());
-    } else {
-        assert!(response.status.success());
-        assert_eq!(install.version(), "999.0.0");
-        assert!(String::from_utf8_lossy(&response.stdout).contains(backup.to_str().unwrap()));
-        fs::rename(backup, &install.cli).unwrap();
-    }
-    assert_eq!(install.version(), original);
-    assert!(!install.cli.with_extension("next").exists());
+    assert_eq!(install.version(), "999.0.0", "{response:?}");
+    assert!(said.contains(backup.to_str().unwrap()), "{said}");
+    assert!(fs::read(backup).unwrap() == former && !install.left("next"));
 }

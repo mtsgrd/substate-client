@@ -1139,19 +1139,27 @@ mod tests {
         );
     }
 
+    /// Whether the parser refuses the line.
+    fn refused(line: &str) -> bool {
+        let words = std::iter::once(PROGRAM).chain(line.split(' '));
+        Cli::try_parse_from(words).is_err()
+    }
+
     #[test]
-    fn a_comment_is_written_or_judged_never_both() {
+    fn a_comments_words_are_joined_and_a_judgement_is_passed_on() {
+        let written = [
+            "comment",
+            "src/a.ts:3-9",
+            "Order",
+            "matters.",
+            "--until",
+            "7d",
+            "--session",
+            "s",
+        ];
+        let judged = ["comment", "c41", "--helped", "It did.", "--session", "s"];
         assert_eq!(
-            words(&[
-                "comment",
-                "src/a.ts:3-9",
-                "Order",
-                "matters.",
-                "--until",
-                "7d",
-                "--session",
-                "s"
-            ]),
+            words(&written),
             [
                 "comment",
                 "src/a.ts:3-9",
@@ -1163,53 +1171,44 @@ mod tests {
                 "s"
             ]
         );
-        assert_eq!(
-            words(&["comment", "c41", "--helped", "It did.", "--session", "s"]),
-            ["comment", "c41", "--helped", "It did.", "--session", "s"]
-        );
+        assert_eq!(words(&judged), judged);
+    }
+
+    #[test]
+    fn a_comment_is_written_or_judged_never_both() {
         for line in [
-            &["comment", "c41", "Text", "--keep", "--session", "s"][..],
-            &["comment", "c41", "--keep", "--delete", "--session", "s"],
-            &["comments", "src/", "--review", "--session", "s"],
+            "comment c41 Text --keep --session s",
+            "comment c41 --keep --delete --session s",
+            "comments src/ --review --session s",
         ] {
-            let line = std::iter::once(PROGRAM).chain(line.iter().copied());
-            assert!(Cli::try_parse_from(line).is_err());
+            assert!(refused(line), "{line}");
         }
     }
 
     #[test]
-    fn a_failing_test_is_asked_about_or_said_one_thing_of() {
-        assert_eq!(
-            words(&[
-                "fails",
-                "a > b",
-                "--passed",
-                "--at",
-                "main",
-                "--session",
-                "s"
-            ]),
-            [
-                "fails",
-                "a > b",
-                "--passed",
-                "--at",
-                "main",
-                "--session",
-                "s"
-            ]
-        );
-        assert_eq!(
-            words(&["fails", "--session", "s"]),
-            ["fails", "--session", "s"]
-        );
+    fn a_failing_test_is_asked_about_or_reported() {
+        let passed = [
+            "fails",
+            "a > b",
+            "--passed",
+            "--at",
+            "main",
+            "--session",
+            "s",
+        ];
+        for line in [&passed[..], &["fails", "--session", "s"]] {
+            assert_eq!(words(line), line);
+        }
+    }
+
+    #[test]
+    fn a_failing_test_is_said_one_thing_of() {
         for line in [
-            &["fails", "a", "--passed", "--release", "--session", "s"][..],
-            &["fails", "a", "--release", "--at", "main", "--session", "s"],
-            &["fails", "--passed", "--session", "s"],
+            "fails a --passed --release --session s",
+            "fails a --release --at main --session s",
+            "fails --passed --session s",
         ] {
-            let line = std::iter::once(PROGRAM).chain(line.iter().copied());
-            assert!(Cli::try_parse_from(line).is_err());
+            assert!(refused(line), "{line}");
         }
     }
 

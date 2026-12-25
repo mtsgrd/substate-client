@@ -8,7 +8,7 @@ follows which lines each Git worktree changes and wakes the agent that is
 behind while it is still working:
 
 ```text
-fix-login is ahead of you in line on login.conf lines 1–2, and its branch is
+fix-login is ahead of you in line on login.conf line 1, and its branch is
 pushed. If your CI can land a branch on top of another, build on it now: rebase
 onto its branch, test, and push yours to land right after it. Otherwise push
 yours only after it lands.
@@ -135,7 +135,7 @@ The [privacy page](https://substate.dev/privacy) has the details.
 
 ## How the source is laid out
 
-Four Rust crates, with `unsafe` code denied in all of them:
+Five Rust crates, with `unsafe` code denied in all of them:
 
 - [`client`](crates/client/src/main.rs): the CLI and its local daemon.
 - [`coordination`](crates/coordination/src/lib.rs): who goes first, and the
@@ -143,6 +143,7 @@ Four Rust crates, with `unsafe` code denied in all of them:
 - [`observation`](crates/observation/src/lib.rs): reads Git and watches files.
 - [`protocol`](crates/protocol/src/lib.rs): the [wire types](crates/protocol/src/wire.rs),
   with [example exchanges](tests/fixtures/v1.json).
+- [`testkit`](crates/testkit/src/lib.rs): what the tests build those types with.
 
 The hosted service at substate.dev is not open source. Local sessions don't
 use it.

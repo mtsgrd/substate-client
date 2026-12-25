@@ -103,4 +103,6 @@ Hosted `login`, `start` and `end` report the command name and whether it
 succeeded, with an ID that names no account, machine or repository. Local
 sessions send nothing. To turn it off, set `export SUBSTATE_ANALYTICS=0` in
 the shell that runs Substate or your agent; `DO_NOT_TRACK` works too.
+The service itself counts a new account and the first time it reaches each
+step of setup, under the same ID. That setting doesn't turn those off.
 The [privacy page](https://substate.dev/privacy) covers the website.

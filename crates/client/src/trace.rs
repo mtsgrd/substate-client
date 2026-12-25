@@ -132,28 +132,32 @@ fn append(path: &Path, started: Duration, row: &Diagnostic) -> io::Result<()> {
         .write_all(&line)
 }
 
-#[test]
-fn timeline_rotates_and_persists_only_numeric_handles() {
+/// A timeline that held this many bytes, after a change ten seconds in.
+#[cfg(test)]
+fn timeline(held: u64) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("timeline.jsonl");
-    fs::write(&path, vec![0; SEGMENT as usize]).unwrap();
+    let held = vec![0; usize::try_from(held).unwrap()];
+    fs::write(dir.path().join("timeline.jsonl"), held).unwrap();
     let mut trace = Trace::new(Mode::SubstateOnly, Duration::from_secs(10));
     trace.persist(dir.path());
-    trace.event(
-        Event::Changed,
-        Duration::from_secs(11),
-        Some(&SessionId("private".into())),
-        42,
-    );
-    assert_eq!(
-        fs::metadata(dir.path().join("timeline.previous.jsonl"))
-            .unwrap()
-            .len(),
-        SEGMENT
-    );
-    let text = fs::read_to_string(path).unwrap();
-    assert!(!text.contains("private"));
+    let session = SessionId("private".into());
+    trace.event(Event::Changed, Duration::from_secs(11), Some(&session), 42);
+    dir
+}
+
+#[test]
+fn a_full_timeline_is_put_aside() {
+    let dir = timeline(SEGMENT);
+    let previous = dir.path().join("timeline.previous.jsonl");
+    assert_eq!(fs::metadata(previous).unwrap().len(), SEGMENT);
+}
+
+#[test]
+fn a_timeline_persists_times_and_no_names() {
+    let dir = timeline(0);
+    let text = fs::read_to_string(dir.path().join("timeline.jsonl")).unwrap();
     let row: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(row["started_ms"], 10000);
     assert_eq!(row["elapsed_ms"], 1000);
+    assert!(!text.contains("private"));
 }

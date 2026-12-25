@@ -558,7 +558,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "substate-client"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -572,22 +572,24 @@ dependencies = [
  "substate-coordination",
  "substate-observation",
  "substate-protocol",
+ "substate-testkit",
  "tempfile",
  "ureq",
 ]
 
 [[package]]
 name = "substate-coordination"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "serde",
  "serde_json",
  "substate-protocol",
+ "substate-testkit",
 ]
 
 [[package]]
 name = "substate-observation"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "getrandom 0.4.3",
  "notify",
@@ -597,10 +599,18 @@ dependencies = [
 
 [[package]]
 name = "substate-protocol"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "substate-testkit"
+version = "0.1.19"
+dependencies = [
+ "serde_json",
+ "substate-protocol",
 ]
 
 [[package]]

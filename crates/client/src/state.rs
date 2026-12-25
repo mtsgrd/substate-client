@@ -207,38 +207,54 @@ impl State {
 mod tests {
     use super::*;
 
-    #[test]
-    fn idle_begins_after_grace_and_new_activity_cancels_the_countdown() {
+    /// One session, seen at zero, of the scenario's first two.
+    fn seen() -> (State, [SessionId; 2]) {
         let scenario = Scenario::login();
-        let id = &scenario.sessions[0];
-        let mut now = Duration::ZERO;
-        let mut state = State {
-            scope: Some(scenario.scope.clone()),
-            paired: None,
-            step: 0,
-            sessions: BTreeMap::new(),
-            run: None,
-            idle_floor: now,
-        };
-        assert_eq!(state.until_exit(now), Some(IDLE_TIMEOUT));
-        state.register(id).seen = Some(now);
-        now += GRACE - Duration::from_secs(1);
-        assert!(state.sessions[id].active(now));
-        now += Duration::from_secs(1);
-        assert!(!state.sessions[id].active(now));
-        assert_eq!(state.until_exit(now), Some(IDLE_TIMEOUT));
+        let mut state = State::fresh(Some(&scenario), Duration::ZERO);
+        let ids = [0, 1].map(|n: usize| scenario.sessions[n].clone());
+        state.register(&ids[0]).seen = Some(Duration::ZERO);
+        (state, ids)
+    }
 
-        now += IDLE_TIMEOUT - Duration::from_secs(1);
-        assert_eq!(state.until_exit(now), Some(Duration::from_secs(1)));
-        let second = &scenario.sessions[1];
-        state.register(second).waiting = true;
-        now += IDLE_TIMEOUT * 2;
-        assert_eq!(state.until_exit(now), None);
-        assert!(!state.sessions[id].active(now));
-        assert!(state.sessions[second].active(now));
-        state.end(second, now);
-        assert_eq!(state.until_exit(now), Some(IDLE_TIMEOUT));
-        now += IDLE_TIMEOUT;
-        assert_eq!(state.until_exit(now), Some(Duration::ZERO));
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn the_countdown_begins_at_once_with_nothing_registered() {
+        let state = State::fresh(Some(&Scenario::login()), Duration::ZERO);
+        assert_eq!(state.until_exit(Duration::ZERO), Some(IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn a_session_seen_is_active_until_its_grace_is_over() {
+        let (state, [id, _]) = seen();
+        let active = [GRACE - SECOND, GRACE].map(|now| state.sessions[&id].active(now));
+        assert_eq!(active, [true, false]);
+    }
+
+    #[test]
+    fn the_countdown_begins_as_the_grace_is_over() {
+        let (state, _) = seen();
+        let left = [Duration::ZERO, IDLE_TIMEOUT - SECOND, IDLE_TIMEOUT]
+            .map(|idle| state.until_exit(GRACE + idle));
+        assert_eq!(left, [IDLE_TIMEOUT, SECOND, Duration::ZERO].map(Some));
+    }
+
+    #[test]
+    fn one_waiting_session_holds_the_countdown_and_keeps_no_other_active() {
+        let (mut state, [first, second]) = seen();
+        state.register(&second).waiting = true;
+        let now = IDLE_TIMEOUT * 3;
+        let active = [first, second].map(|id| state.sessions[&id].active(now));
+        assert_eq!((state.until_exit(now), active), (None, [false, true]));
+    }
+
+    #[test]
+    fn the_countdown_begins_again_as_the_last_session_ends() {
+        let (mut state, [_, second]) = seen();
+        state.register(&second).waiting = true;
+        let now = IDLE_TIMEOUT * 3;
+        state.end(&second, now);
+        let left = [now, now + IDLE_TIMEOUT].map(|now| state.until_exit(now));
+        assert_eq!(left, [IDLE_TIMEOUT, Duration::ZERO].map(Some));
     }
 }

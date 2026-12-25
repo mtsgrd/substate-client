@@ -1,5 +1,9 @@
+//! The engine behind one person's sessions, as their clients use it.
 use super::*;
-use substate_protocol::{Advice, MachineId, PersonId, RepositoryId, keys::Operation};
+use substate_protocol::keys::{Operation, Record};
+use substate_protocol::{Advice, MachineId, PersonId, RepositoryId};
+use substate_testkit::keys::{landed, set, state, watch};
+use substate_testkit::{FILE, Work, editing, id, lines, pushed, sha, work};
 
 const KEY: &str = "deploy/web";
 
@@ -12,77 +16,108 @@ fn actor(session: &str) -> Registration {
         },
         person,
         machine: MachineId("laptop".into()),
-        session: SessionId(session.into()),
+        session: id(session),
     }
 }
 
-fn work(id: &str) -> WorkingSet {
-    let mut fixture: serde_json::Value =
-        serde_json::from_str(include_str!("../../../../tests/fixtures/login.json")).unwrap();
-    let mut work: WorkingSet = serde_json::from_value(fixture["steps"][0]["work"].take()).unwrap();
-    work.report = ReportId(id.into());
-    work
+/// The service and the sessions that use it. Each step gives it after that.
+struct Local {
+    service: Memory,
+    /// The last position a step took.
+    position: u64,
+    /// The next report's ID.
+    reports: u32,
 }
 
-fn separate_lines() -> WorkingSet {
-    let mut separate = work("other lines");
-    let lines = separate
-        .files
-        .values_mut()
-        .next()
-        .unwrap()
-        .as_mut()
-        .unwrap();
-    lines[0].start = lines[0].end.checked_add(1).unwrap();
-    lines[0].end = lines[0].start;
-    separate
-}
-
-fn set(status: &str) -> Operation {
-    Operation::Set {
-        key: KEY.into(),
-        value: status.into(),
-        commit: None,
-        detail: None,
-        link: None,
-        if_version: None,
+fn local() -> Local {
+    Local {
+        service: Memory::with_clock(|| 100),
+        position: 0,
+        reports: 0,
     }
+}
+
+impl Local {
+    fn reports(mut self, name: &str, work: WorkingSet) -> Self {
+        self.reports += 1;
+        let report = ReportId(self.reports.to_string());
+        let work = WorkingSet { report, ..work };
+        self.position = self.service.report(&actor(name), work).unwrap();
+        self
+    }
+
+    fn does(mut self, name: &str, op: Operation) -> Self {
+        self.service.keys(&actor(name), op).unwrap();
+        self
+    }
+
+    fn reads(&mut self, name: &str, key: &str) -> Record {
+        self.service
+            .keys(&actor(name), state(key))
+            .unwrap()
+            .remove(0)
+    }
+
+    /// What wakes a session that has heard all up to this position.
+    fn wakes(&self, name: &str, after: u64) -> Option<Batch> {
+        self.service.wait(&actor(name), after).unwrap()
+    }
+}
+
+/// `login` is ahead of `expiry` on the same lines.
+fn overlapping() -> Local {
+    local()
+        .reports("login", pushed(1..=5))
+        .reports("expiry", pushed(1..=5))
+}
+
+fn advice(batch: &Batch) -> Vec<(u64, Advice)> {
+    batch.signals().map(|s| (s.position, s.advice)).collect()
 }
 
 #[test]
-fn retries_are_immutable_and_session_local() {
+fn a_report_sent_again_answers_with_its_first_position() {
     let mut service = Memory::default();
-    let a = actor("login");
-    let mut changed = work("one");
-    changed.files.clear();
-    assert_eq!(service.report(&a, work("one")), Ok(1));
-    assert!(service.report(&a, changed).is_err());
-    assert_eq!(service.report(&actor("expiry"), work("one")), Ok(2));
-    assert_eq!(service.report(&a, work("one")), Ok(1));
-    let batch = service.wait(&a, 0).unwrap().unwrap();
-    assert_eq!(batch.position, 2);
-    assert_eq!(batch.signals().count(), 1);
+    let mut report = |name| service.report(&actor(name), work());
+    let answers = [report("login"), report("expiry"), report("login")];
+    assert_eq!(answers, [Ok(1), Ok(2), Ok(1)]);
+}
+
+#[test]
+fn a_report_id_is_never_taken_for_other_work() {
+    let mut service = Memory::default();
+    service.report(&actor("login"), work()).unwrap();
+    let changed = service.report(&actor("login"), editing(1..=5));
+    assert_eq!(changed, Err(REUSED_REPORT));
+}
+
+#[test]
+fn an_overlap_wakes_both_at_its_position() {
+    let batch = overlapping().wakes("login", 0).unwrap();
+    assert_eq!(
+        (batch.position, advice(&batch)),
+        (2, vec![(2, Advice::Continue)])
+    );
+}
+
+/// `expiry` is on other lines of the file, which `login` is not woken for.
+fn noted() -> Local {
+    local()
+        .reports("login", pushed(1..=5))
+        .reports("expiry", pushed(6..=6))
+}
+
+#[test]
+fn a_note_wakes_no_one() {
+    assert_eq!(noted().wakes("login", 0), None);
 }
 
 #[test]
 fn pending_notes_follow_the_wake_in_the_same_batch() {
-    let mut service = Memory::default();
-    let a = actor("login");
-    let b = actor("expiry");
-    service.report(&a, work("first")).unwrap();
-    service.report(&b, separate_lines()).unwrap();
-    assert_eq!(service.wait(&a, 0), Ok(None));
-    service.report(&b, work("overlap")).unwrap();
-    let batch = service.wait(&a, 0).unwrap().unwrap();
-    // The note waited in the notes key and rides along with the advice.
-    assert_eq!(
-        batch
-            .signals()
-            .map(|s| (s.position, s.advice))
-            .collect::<Vec<_>>(),
-        [(2, Advice::Note), (3, Advice::Continue)]
-    );
-    assert_eq!(service.wait(&a, batch.position), Ok(None));
+    let met = noted().reports("expiry", pushed(1..=5));
+    let batch = met.wakes("login", 0).unwrap();
+    assert_eq!(advice(&batch), [(2, Advice::Note), (3, Advice::Continue)]);
+    assert_eq!(met.wakes("login", batch.position), None);
 }
 
 #[test]
@@ -90,173 +125,135 @@ fn another_persons_scope_is_refused() {
     let mut service = Memory::default();
     let mut other = actor("login");
     other.person = PersonId("other".into());
-    assert!(service.report(&other, work("one")).is_err());
+    assert!(service.report(&other, work()).is_err());
     assert!(service.wait(&other, 0).is_err());
-    assert!(service.keys(&other, set("ready")).is_err());
+    assert!(service.keys(&other, set(KEY, "ready")).is_err());
 }
 
 #[test]
-fn a_status_wakes_its_subscriber_and_a_read_takes_no_position() {
-    let mut service = Memory::with_clock(|| 100);
-    let a = actor("login");
-    let b = actor("expiry");
-    assert_eq!(service.keys(&a, set("ready")), Err("inactive session"));
-    service.report(&a, work("first")).unwrap();
-    service.report(&b, separate_lines()).unwrap();
-    let keys = vec![KEY.to_string()];
-    service
-        .keys(
-            &b,
-            Operation::Subscribe {
-                keys,
-                heard: vec![],
-                read: Default::default(),
-                once: false,
-            },
-        )
-        .unwrap();
+fn a_session_that_has_not_reported_sets_nothing() {
+    let refused = local().service.keys(&actor("login"), set(KEY, "ready"));
+    assert_eq!(refused, Err("inactive session"));
+}
 
-    let records = service.keys(&a, set("ready")).unwrap();
-    assert_eq!(records[0].status, "ready");
-    assert_eq!(records[0].source.at, 100);
-    let batch = service.wait(&b, 0).unwrap().unwrap();
-    assert_eq!(batch.position, records[0].position);
-    // The note about separate lines rides along with the change.
+/// `expiry` watches the key that `login` set, and has a note waiting.
+fn told_of_a_key() -> Local {
+    noted()
+        .does("expiry", watch(&[KEY]))
+        .does("login", set(KEY, "ready"))
+}
+
+#[test]
+fn a_change_wakes_its_watcher_and_brings_the_notes_along() {
+    let batch = told_of_a_key().wakes("expiry", 0).unwrap();
+    let told: Vec<_> = batch
+        .keys
+        .iter()
+        .map(|n| (n.key.as_str(), n.kind))
+        .collect();
+    let notes = ("substate/sessions/expiry/notes", keys::Kind::Noted);
+    assert_eq!(told, [notes, (KEY, keys::Kind::Changed)]);
+}
+
+#[test]
+fn a_read_takes_no_position() {
+    let mut told = told_of_a_key();
+    let record = told.reads("expiry", KEY);
+    assert_eq!((record.status.as_str(), record.source.at), ("ready", 100));
+    assert_eq!(told.wakes("expiry", 0).unwrap().position, record.position);
+    assert_eq!(told.wakes("expiry", record.position), None);
+}
+
+#[test]
+fn ending_frees_those_who_waited() {
+    let ended = overlapping().does("login", Operation::End);
+    let batch = ended.wakes("expiry", 2).unwrap();
+    let freed = batch.signals().next().unwrap();
     assert_eq!(
-        batch
-            .keys
-            .iter()
-            .map(|n| (n.key.as_str(), n.kind))
-            .collect::<Vec<_>>(),
-        [
-            ("substate/sessions/expiry/notes", keys::Kind::Noted),
-            (KEY, keys::Kind::Changed)
-        ]
+        (freed.advice, &freed.report),
+        (Advice::Resume, &expiry_report(3))
     );
-
-    let key = Some(KEY.to_string());
-    let read = service.keys(&b, Operation::State { key }).unwrap();
-    assert_eq!(read, records);
-    assert_eq!(service.wait(&b, batch.position), Ok(None));
+    assert_eq!((batch.position, ended.wakes("login", 0)), (3, None));
 }
 
 #[test]
-fn ending_clears_work_and_forgets_the_sessions_reports() {
-    let mut service = Memory::default();
-    let a = actor("login");
-    let b = actor("expiry");
-    service.report(&a, work("first")).unwrap();
-    service.report(&b, work("overlap")).unwrap();
-    let before = service.wait(&b, 0).unwrap().unwrap();
-    assert_eq!(before.signals().next().unwrap().advice, Advice::Yield);
-
-    service.keys(&a, Operation::End).unwrap();
-    let after = service.wait(&b, before.position).unwrap().unwrap();
-    assert_eq!(after.position, 3);
-    assert_eq!(after.signals().next().unwrap().advice, Advice::Resume);
-    assert_eq!(after.signals().next().unwrap().report, expiry_report(3));
-    assert_eq!(service.wait(&a, 0), Ok(None));
-
-    // A repeated End changes nothing. The returning session starts afresh,
-    // so an ID it used before the End names new work.
-    service.keys(&a, Operation::End).unwrap();
-    assert_eq!(service.wait(&b, after.position), Ok(None));
-    assert_eq!(service.report(&a, work("first")), Ok(4));
-    assert_eq!(service.keys(&a, set("ready")).unwrap()[0].position, 5);
+fn ending_again_changes_nothing() {
+    let twice = overlapping()
+        .does("login", Operation::End)
+        .does("login", Operation::End);
+    assert_eq!(twice.wakes("expiry", 3), None);
 }
 
 #[test]
-fn advice_is_a_key_of_the_sessions_own_that_only_it_is_told() {
+fn a_session_that_returns_starts_afresh() {
     let mut service = Memory::default();
-    let a = actor("login");
-    let b = actor("expiry");
-    service.report(&a, work("first")).unwrap();
-    service.report(&b, work("overlap")).unwrap();
-    let advice = "substate/sessions/expiry/advice";
-    let read = |service: &mut Memory, who: &Registration| {
-        let key = Some(advice.to_string());
-        service.keys(who, Operation::State { key }).unwrap()
+    let login = actor("login");
+    service.report(&login, work()).unwrap();
+    service.keys(&login, Operation::End).unwrap();
+    // The same ID as before the end names new work.
+    assert_eq!(service.report(&login, work()), Ok(3));
+    assert_eq!(
+        service.keys(&login, set(KEY, "ready")).unwrap()[0].position,
+        4
+    );
+}
+
+const ADVICE: &str = "substate/sessions/expiry/advice";
+
+#[test]
+fn advice_is_a_key_that_ending_clears() {
+    let mut ended = overlapping().does("expiry", Operation::End);
+    assert_eq!(overlapping().reads("login", ADVICE).status, "yield");
+    assert_eq!(ended.reads("login", ADVICE).status, "cleared");
+}
+
+#[test]
+fn only_the_session_advised_is_told_what_was_said() {
+    let watched = overlapping().does("login", watch(&["substate/sessions/*/advice"]));
+    let told = |name, after| {
+        let mut keys = watched.wakes(name, after).unwrap().keys;
+        keys.retain(|notice| notice.key == ADVICE);
+        keys.remove(0).told.len()
     };
-    assert_eq!(read(&mut service, &a)[0].status, "yield");
-
-    // Another session may watch it: it hears that the key changed, never
-    // what was said.
-    let keys = vec!["substate/sessions/*/advice".to_string()];
-    service
-        .keys(
-            &a,
-            Operation::Subscribe {
-                keys,
-                heard: vec![],
-                read: Default::default(),
-                once: false,
-            },
-        )
-        .unwrap();
-    service.report(&b, work("again")).unwrap();
-    let mine = service.wait(&b, 0).unwrap().unwrap();
-    assert_eq!(mine.keys[0].key, advice);
-    assert!(!mine.keys[0].told.is_empty());
-    let theirs = service.wait(&a, 2).unwrap().unwrap();
-    let seen: Vec<_> = theirs.keys.iter().filter(|n| n.key == advice).collect();
-    assert_eq!(seen.len(), 1);
-    assert!(seen[0].told.is_empty() && theirs.signals().next().is_none());
-
-    // Ending clears it with the rest of the session's keys.
-    service.keys(&b, Operation::End).unwrap();
-    assert_eq!(read(&mut service, &a)[0].status, "cleared");
+    // `login` hears that the key changed, never what it says.
+    assert_eq!((told("expiry", 0), told("login", 2)), (1, 0));
 }
 
-#[test]
-fn a_landing_your_ci_reports_tells_whoever_shares_its_lines_and_moves_the_head() {
-    use crate::testing::{lines, working_set};
-    let mut service = Memory::default();
-    let on = |branch: &str, path: &str, (start, end)| WorkingSet {
-        branch: Some(branch.into()),
+/// CI says `login` landed, which `expiry` shares lines with.
+fn landed_login() -> Local {
+    let on = |branch: &str, work: WorkingSet| WorkingSet {
         default_branch: Some("main".into()),
-        ..working_set(
-            branch,
-            "base",
-            BTreeMap::from([(path.to_owned(), Some(vec![lines(start, end)]))]),
-        )
+        ..work.branch(branch)
     };
-    service
-        .report(&actor("login"), on("login", "src/auth.rs", (1, 5)))
-        .unwrap();
-    service
-        .report(&actor("expiry"), on("expiry", "src/auth.rs", (3, 8)))
-        .unwrap();
-    let before = service
-        .report(&actor("billing"), on("billing", "src/billing.rs", (1, 5)))
-        .unwrap();
-    let landed = "c".repeat(40);
-    let report = Operation::Set {
-        key: "land/login".into(),
-        value: "landed".into(),
-        commit: Some(landed.clone()),
-        detail: None,
-        link: None,
-        if_version: None,
-    };
-    service.keys(&actor("login"), report).unwrap();
+    let three = local()
+        .reports("login", on("login", editing(1..=5)))
+        .reports("expiry", on("expiry", editing(3..=8)))
+        .reports(
+            "billing",
+            on("billing", work().and("src/billing.rs", 1..=5)),
+        );
+    three.does("login", landed("login", 'c'))
+}
 
-    let batch = service.wait(&actor("expiry"), before).unwrap().unwrap();
+#[test]
+fn a_landing_your_ci_reports_tells_whoever_shares_its_lines() {
+    let batch = landed_login().wakes("expiry", 3).unwrap();
     let notices: Vec<_> = batch.notices().collect();
-    assert_eq!(notices.len(), 1, "{notices:?}");
     let notice = notices[0];
+    assert_eq!((notices.len(), notice.branch.as_str()), (1, "main"));
     assert_eq!(
-        (notice.branch.as_str(), notice.head.as_str()),
-        ("main", landed.as_str())
+        (&notice.head, notice.path.as_deref()),
+        (&sha('c'), Some(FILE))
     );
+    assert_eq!(notice.lines, Some(lines(3..=5)));
+}
+
+#[test]
+fn a_landing_moves_the_head_and_wakes_no_one_else() {
+    let mut landed = landed_login();
+    assert_eq!(landed.wakes("billing", 3), None);
     assert_eq!(
-        (notice.path.as_deref(), notice.lines),
-        (Some("src/auth.rs"), Some(lines(3, 5)))
+        landed.reads("billing", "substate/heads/main").commit,
+        Some(sha('c'))
     );
-    // Who changed none of its lines hears nothing, but sees where main is.
-    assert_eq!(service.wait(&actor("billing"), before), Ok(None));
-    let head = Operation::State {
-        key: Some("substate/heads/main".into()),
-    };
-    let record = service.keys(&actor("billing"), head).unwrap().remove(0);
-    assert_eq!(record.commit, Some(landed));
 }

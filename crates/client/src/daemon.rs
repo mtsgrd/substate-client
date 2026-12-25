@@ -1578,48 +1578,59 @@ fn serve<S: Connection>(
     }
 }
 
-#[test]
-fn restart_rechecks_evidence_and_exits_cleanly_after_idle_timeout() -> io::Result<()> {
-    use std::fs;
-    use substate_client::IDLE_TIMEOUT;
+/// When a daemon starts again, well after the grace of its last session.
+#[cfg(test)]
+const RESTART: Duration = Duration::from_secs(3600);
 
-    let root = tempfile::tempdir()?;
-    let dir = root.path().join("idle");
-    let home = Home::open(dir.clone())?;
+/// The home a daemon left, whose first session had heard three steps and
+/// was waiting. No socket of that daemon is still live.
+#[cfg(test)]
+fn left(dir: &std::path::Path, scenario: &Scenario) -> io::Result<Home> {
+    let home = Home::open(dir.join("home"))?;
     let path = home.checkpoint(true);
-    let scenario = Scenario::login();
-    let mut before = State::load(&path, Some(&scenario), Duration::ZERO)?;
-    let id = &scenario.sessions[0];
-    let session = before.register(id);
+    let mut state = State::load(&path, Some(scenario), Duration::ZERO)?;
+    let session = state.register(&scenario.sessions[0]);
     session.cursor = 3;
     session.waiting = true;
     session.seen = Some(Duration::ZERO);
-    before.step = 3;
-    before.save(&path)?;
+    state.step = 3;
+    state.save(&path)?;
+    Ok(home)
+}
 
-    // The restart happens well after grace. Advance time to idle expiry
-    // without sleeping. No socket from the previous process is still live.
-    let restart = Duration::from_secs(3600);
-    let restored = State::load(&path, Some(&scenario), restart)?;
-    assert!(!restored.sessions[id].waiting);
-    assert_eq!(restored.until_exit(restart), Some(IDLE_TIMEOUT));
-    let mut time = restart;
-    serve(
-        home,
-        || {
-            let now = time;
-            time = restart + IDLE_TIMEOUT;
-            now
-        },
-        Some(&scenario),
-        Mode::Fixture,
-        |state| FakeService::recover(&scenario, state.step),
-    )?;
-    assert!(!dir.join("daemon.sock").exists());
-    let after = State::load(&path, Some(&scenario), time)?;
-    assert!(!after.sessions[id].active(time));
-    assert_eq!(after.sessions[id].cursor, 3);
-    fs::remove_dir_all(dir)
+#[test]
+fn a_restart_takes_no_session_to_be_waiting_still() -> io::Result<()> {
+    let (dir, scenario) = (tempfile::tempdir()?, Scenario::login());
+    let path = left(dir.path(), &scenario)?.checkpoint(true);
+    let state = State::load(&path, Some(&scenario), RESTART)?;
+    let exit = Some(substate_client::IDLE_TIMEOUT);
+    assert!(!state.sessions[&scenario.sessions[0]].waiting);
+    assert_eq!(state.until_exit(RESTART), exit);
+    Ok(())
+}
+
+/// Serves this home until nothing has happened for the idle timeout, and
+/// gives what it left. Time goes on without sleeping.
+#[cfg(test)]
+fn idled(home: Home, scenario: &Scenario) -> io::Result<(State, Duration)> {
+    let path = home.checkpoint(true);
+    let end = RESTART + substate_client::IDLE_TIMEOUT;
+    let mut times = [RESTART].into_iter().chain(std::iter::repeat(end));
+    let clock = || times.next().unwrap_or(end);
+    let recover = |state: &mut State| FakeService::recover(scenario, state.step);
+    serve(home, clock, Some(scenario), Mode::Fixture, recover)?;
+    Ok((State::load(&path, Some(scenario), end)?, end))
+}
+
+#[test]
+fn a_daemon_exits_cleanly_after_the_idle_timeout() -> io::Result<()> {
+    let (dir, scenario) = (tempfile::tempdir()?, Scenario::login());
+    let home = left(dir.path(), &scenario)?;
+    let (state, end) = idled(home, &scenario)?;
+    let session = &state.sessions[&scenario.sessions[0]];
+    assert_eq!((session.cursor, session.active(end)), (3, false));
+    assert!(!dir.path().join("home/daemon.sock").exists());
+    Ok(())
 }
 
 #[cfg(test)]

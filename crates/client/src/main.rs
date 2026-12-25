@@ -935,40 +935,65 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_listening_watch_names_itself_to_rearm_and_a_read_does_not() {
-        let line = super::rearm(&["watch", "--role", "fixer", "--session", "a"]).unwrap();
+    fn a_listening_watch_names_itself_to_rearm() {
+        let words = ["watch", "--role", "fixer", "--session", "a"];
+        let line = super::rearm(&words).unwrap();
         assert!(line.ends_with("substate watch --role fixer --session a"));
+    }
+
+    #[test]
+    fn a_read_has_nothing_to_rearm() {
         assert!(super::rearm(&["watch", "--now", "--session", "a"]).is_none());
+        assert!(super::rearm(&["watch-file", "src/a.rs", "--json"]).is_none());
+    }
+
+    #[test]
+    fn a_named_key_is_left_out_of_what_to_rearm() {
         for named in [&["deploy/web", "ci/*"][..], &["--once", "deploy/web"]] {
             let words = [&["watch"], named, &["--session", "a"]].concat();
             let line = super::rearm(&words).unwrap();
             assert!(line.contains("substate watch --session a\n"), "{line}");
             assert!(line.ends_with("name the key again."), "{line}");
         }
-        assert!(super::rearm(&["watch-file", "src/a.rs", "--json"]).is_none());
     }
+
+    const BOTH: [&str; 5] = ["watch", "--session", "a", "--session", "b"];
 
     #[test]
     fn a_watch_a_newer_listener_took_over_rearms_only_what_it_kept() {
         use super::Gone::{Ended, Taken};
-        let words = ["watch", "--session", "a", "--session", "b"];
-        let line = super::rearm_without(&words, &[Ended("a".into())]);
-        assert!(line.ends_with("substate watch --session b"), "{line}");
-        let line = super::rearm_without(&words, &[Ended("a".into()), Taken("b".into())]);
-        assert_eq!(
-            line,
-            "A newer listener now waits for b. Ended: a. Don't rearm this one."
-        );
-        let line = super::rearm_without(&words, &[Taken("a".into())]);
-        assert!(line.ends_with("substate watch --session b"), "{line}");
-        let line = super::rearm_without(&words, &[Taken("a".into()), Taken("b".into())]);
-        assert_eq!(
-            line,
-            "A newer listener now waits for a, b. Don't rearm this one."
-        );
-        let line = super::rearm_without(&["watch"], &[Taken("a".into())]);
+        for (words, gone, kept) in [
+            (&BOTH[..], &[Ended("a".into())][..], " --session b"),
+            (&BOTH, &[Taken("a".into())], " --session b"),
+            (&["watch"], &[], ""),
+        ] {
+            let line = super::rearm_without(words, gone);
+            let expected = format!("in the background: substate watch{kept}");
+            assert!(line.ends_with(&expected), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_watch_with_nothing_left_says_who_waits_now() {
+        use super::Gone::{Ended, Taken};
+        let taken = || Taken("b".into());
+        for (gone, expected) in [
+            (
+                [Ended("a".into()), taken()],
+                "A newer listener now waits for b. Ended: a. Don't rearm this one.",
+            ),
+            (
+                [Taken("a".into()), taken()],
+                "A newer listener now waits for a, b. Don't rearm this one.",
+            ),
+        ] {
+            assert_eq!(super::rearm_without(&BOTH, &gone), expected);
+        }
+    }
+
+    #[test]
+    fn a_watch_of_the_checkouts_session_ends_once_that_is_taken() {
+        let line = super::rearm_without(&["watch"], &[super::Gone::Taken("a".into())]);
         assert!(line.starts_with("A newer listener"), "{line}");
-        let line = super::rearm_without(&["watch"], &[]);
-        assert!(line.ends_with("background: substate watch"), "{line}");
     }
 }

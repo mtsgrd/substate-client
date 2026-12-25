@@ -14,15 +14,9 @@ checksum() {
     else sha256sum "$1"; fi
 }
 
-# Releases after 0.4.2 sign SHA256SUMS with this Ed25519 key (base64
+# Releases sign SHA256SUMS with this Ed25519 key (base64
 # SubjectPublicKeyInfo). substate update reads this line from its own copy.
 key=MCowBQYDK2VwAyEAi1aaCAAR5EuvdKBWfOM5Q5eGqhamZ7tWwUwFUB6hg3M=
-# The last unsigned release, pinned by its Linux archive digest.
-pinned() {
-    case "$1" in
-        0.4.2-linux-x86_64) echo 38e2d268679399f769d3d935d9e3ad53d3a2519174f3c164415a70ce770c6930 ;;
-    esac
-}
 # macOS ships LibreSSL, and OpenSSL before 3.0 cannot verify Ed25519 files.
 ed25519() {
     command -v openssl >/dev/null 2>&1 || return 1
@@ -121,16 +115,13 @@ main() {
         return
     fi
     name=substate-client-$version-$platform.tar.gz
-    expected=$(pinned "$version-$platform")
-    if [ -z "$expected" ]; then
-        sums=${SUBSTATE_RELEASE_SUMS:-}
-        if [ -z "$sums" ]; then
-            sums=$tmp/SHA256SUMS
-            fetch "$releases/download/v$version/SHA256SUMS" "$sums"
-            [ "$platform" = darwin-arm64 ] || authenticate "$sums"
-        fi
-        expected=$(awk -v name="$name" '$2 == name { print $1 }' "$sums")
+    sums=${SUBSTATE_RELEASE_SUMS:-}
+    if [ -z "$sums" ]; then
+        sums=$tmp/SHA256SUMS
+        fetch "$releases/download/v$version/SHA256SUMS" "$sums"
+        [ "$platform" = darwin-arm64 ] || authenticate "$sums"
     fi
+    expected=$(awk -v name="$name" '$2 == name { print $1 }' "$sums")
     fetch "$releases/download/v$version/$name" "$tmp/$name"
     actual=$(cd "$tmp" && checksum "$name" | cut -d ' ' -f 1)
     [ -n "$expected" ] && [ "$actual" = "$expected" ] || fail 'Archive checksum mismatch.'

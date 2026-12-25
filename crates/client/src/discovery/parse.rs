@@ -68,8 +68,8 @@ jobs:
         with: {ref: '010', fetch-depth: 2}
 "#;
         let root = workflow(text).unwrap();
-        assert_eq!(root["on"]["push"]["paths"][0], "**/*.rs");
         let steps = &root["jobs"]["ci"]["steps"];
+        assert_eq!(root["on"]["push"]["paths"][0], "**/*.rs");
         assert_eq!(
             steps[0]["run"],
             "echo '&anchor *alias !!tag'\ntest -f ok && echo \"ready\"\n"
@@ -100,11 +100,8 @@ jobs:
     #[test]
     fn limits_size_and_depth_before_building_the_tree() {
         let nested = format!("jobs: {{ci: {}0{}}}", "[".repeat(200), "]".repeat(200));
-        assert!(workflow(&nested).is_none());
-        let large = format!(
-            "jobs: {{}} #{}",
-            "a".repeat(super::super::MAX_BYTES as usize)
-        );
-        assert!(workflow(&large).is_none());
+        let filler = "a".repeat(super::super::MAX_BYTES as usize);
+        let large = format!("jobs: {{}} #{filler}");
+        assert_eq!([nested, large].map(|text| workflow(&text)), [None, None]);
     }
 }

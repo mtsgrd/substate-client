@@ -424,25 +424,29 @@ mod tests {
         manage(home, &home.join(".tool"), action).map(|_| ())
     }
 
-    #[test]
-    fn upgrades_or_removes_only_an_exact_previous_release() {
+    /// What an action says of a guide that held this, and what is left. The
+    /// text `bundled v1` is a previous release.
+    fn updated(held: &[u8], action: Action) -> (Option<&'static str>, Option<Vec<u8>>) {
+        let released = "27c2b45c9eccb85da2568339dd4931a330320928f0ebfc966f98e548031320ee";
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("SKILL.md");
-        let old = b"bundled v1\n";
-        let sha = "27c2b45c9eccb85da2568339dd4931a330320928f0ebfc966f98e548031320ee";
-        let run = |action| update(temp.path(), action, &[(old.len() as u64, sha)]);
-        fs::write(&path, old).unwrap();
-        assert_eq!(run(Install).unwrap(), "updated");
-        assert_eq!(fs::read(&path).unwrap(), GUIDE);
-        assert_eq!(run(Install).unwrap(), "already installed");
-        fs::write(&path, b"bundled v2\n").unwrap();
-        for action in [Install, Uninstall] {
-            assert!(run(action).is_err());
-            assert_eq!(fs::read(&path).unwrap(), b"bundled v2\n");
+        fs::write(&path, held).unwrap();
+        let said = update(temp.path(), action, &[(11, released)]);
+        (said.ok(), fs::read(path).ok())
+    }
+
+    #[test]
+    fn upgrades_or_removes_only_an_exact_previous_release() {
+        let (old, edited) = (&b"bundled v1\n"[..], &b"bundled v2\n"[..]);
+        for (held, action, said, left) in [
+            (old, Install, Some("updated"), Some(GUIDE)),
+            (GUIDE, Install, Some("already installed"), Some(GUIDE)),
+            (old, Uninstall, Some("uninstalled"), None),
+            (edited, Install, None, Some(edited)),
+            (edited, Uninstall, None, Some(edited)),
+        ] {
+            assert_eq!(updated(held, action), (said, left.map(<[u8]>::to_vec)));
         }
-        fs::write(&path, old).unwrap();
-        assert_eq!(run(Uninstall).unwrap(), "uninstalled");
-        assert!(!path.exists());
     }
 
     #[test]
@@ -468,36 +472,41 @@ mod tests {
 
     #[test]
     fn refuses_redirects_at_every_level_even_to_a_matching_skill() {
-        let temp = tempfile::tempdir().unwrap();
-        let other = temp.path().join("other");
-        fs::create_dir(&other).unwrap();
-        apply(&other, Install).unwrap();
-        let relative = format!(".tool/skills/{NAME}/SKILL.md");
-        let mut path = temp.path().to_owned();
-        for part in Path::new(&relative) {
-            path.push(part);
-            symlink(other.join(path.strip_prefix(temp.path()).unwrap()), &path).unwrap();
-            assert!(apply(temp.path(), Install).is_err());
-            assert!(apply(temp.path(), Uninstall).is_err());
-            fs::remove_file(&path).unwrap();
-            fs::create_dir(&path).unwrap();
+        let skill = PathBuf::from(format!(".tool/skills/{NAME}/SKILL.md"));
+        for path in skill.ancestors().filter(|path| *path != Path::new("")) {
+            let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            apply(other.path(), Install).unwrap();
+            fs::create_dir_all(home.path().join(path).parent().unwrap()).unwrap();
+            symlink(other.path().join(path), home.path().join(path)).unwrap();
+            assert!(apply(home.path(), Install).is_err());
+            assert!(apply(home.path(), Uninstall).is_err());
+            assert_eq!(fs::read(other.path().join(&skill)).unwrap(), GUIDE);
         }
-        assert_eq!(fs::read(other.join(relative)).unwrap(), GUIDE);
+    }
+
+    /// A home with the skill in it, and where.
+    fn installed() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        apply(home.path(), Install).unwrap();
+        let skill = home.path().join(format!(".tool/skills/{NAME}/SKILL.md"));
+        (home, skill)
     }
 
     #[test]
-    fn refuses_a_shared_writable_skill_directory_or_a_hard_link() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        apply(home, Install).unwrap();
-        let folder = home.join(".tool/skills");
-        let skill = folder.join(NAME).join("SKILL.md");
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(apply(home, Uninstall).is_err());
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::hard_link(&skill, home.join("linked")).unwrap();
-        assert!(apply(home, Install).is_err());
-        assert!(apply(home, Uninstall).is_err());
+    fn refuses_a_skill_directory_others_can_write() {
+        let (home, skill) = installed();
+        let shared = fs::Permissions::from_mode(0o777);
+        fs::set_permissions(home.path().join(".tool/skills"), shared).unwrap();
+        assert!(apply(home.path(), Uninstall).is_err());
+        assert!(skill.exists());
+    }
+
+    #[test]
+    fn refuses_a_hard_link() {
+        let (home, skill) = installed();
+        fs::hard_link(&skill, home.path().join("linked")).unwrap();
+        assert!(apply(home.path(), Install).is_err());
+        assert!(apply(home.path(), Uninstall).is_err());
         assert!(skill.exists());
     }
 }

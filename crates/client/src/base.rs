@@ -103,35 +103,51 @@ mod tests {
         git(dir, &["rev-parse", "HEAD"]).1
     }
 
-    #[test]
-    fn a_moved_branch_is_named_with_the_files_both_sides_changed() {
+    /// Runs each command in turn, words parted by spaces.
+    fn run(root: &Path, commands: &[&str]) {
+        for command in commands {
+            let words: Vec<_> = command.split(' ').collect();
+            assert!(git(root, &words).0, "{command}");
+        }
+    }
+
+    /// A checkout of `topic`, which lacks main's later commits to a.rs and
+    /// b.rs, with main's head.
+    fn behind() -> (tempfile::TempDir, String) {
         let dir = repo();
         let root = dir.path();
         commit(root, "a.rs", "1");
-        assert!(git(root, &["switch", "-qc", "topic"]).0);
-        assert!(git(root, &["switch", "-q", "main"]).0);
+        run(root, &["branch topic"]);
         commit(root, "a.rs", "2");
         let head = commit(root, "b.rs", "2");
-        assert!(git(root, &["switch", "-q", "topic"]).0);
-        std::fs::write(root.join("a.rs"), "mine").unwrap();
-        let said = warning(root, "main", &head).unwrap();
-        assert!(
-            said.starts_with("main has 2 commits this checkout lacks"),
-            "{said}"
+        run(root, &["switch -q topic"]);
+        (dir, head)
+    }
+
+    #[test]
+    fn a_moved_branch_is_named_with_the_files_both_sides_changed() {
+        let (dir, head) = behind();
+        std::fs::write(dir.path().join("a.rs"), "mine").unwrap();
+        let said = warning(dir.path(), "main", &head).unwrap();
+        let expected = format!(
+            "main has 2 commits this checkout lacks, up to {}. Rebase before editing further. \
+             They change files you changed: a.rs.",
+            &head[..7]
         );
-        assert!(
-            said.ends_with("They change files you changed: a.rs."),
-            "{said}"
-        );
-        assert!(git(root, &["checkout", "--", "a.rs"]).0);
-        assert!(git(root, &["rebase", "-q", "main"]).0);
-        assert_eq!(warning(root, "main", &head), None);
-        let unknown = "f".repeat(40);
-        assert!(
-            warning(root, "main", &unknown)
-                .unwrap()
-                .contains("hasn't fetched")
-        );
+        assert_eq!(said, expected);
+    }
+
+    #[test]
+    fn a_rebased_checkout_lacks_nothing() {
+        let (dir, head) = behind();
+        run(dir.path(), &["rebase -q main"]);
+        assert_eq!(warning(dir.path(), "main", &head), None);
+    }
+
+    #[test]
+    fn a_head_not_fetched_yet_is_said_to_be() {
+        let said = warning(repo().path(), "main", &substate_testkit::sha('f')).unwrap();
+        assert!(said.contains("hasn't fetched"), "{said}");
     }
 
     /// A checkout of `topic`, whose one commit to a.rs landed on main under
@@ -139,15 +155,14 @@ mod tests {
     fn landed() -> (tempfile::TempDir, String, String) {
         let dir = repo();
         let root = dir.path();
-        let run = |args: &[&str]| assert!(git(root, args).0, "{args:?}");
         commit(root, "a.rs", "1");
-        run(&["switch", "-qc", "topic"]);
+        run(root, &["switch -qc topic"]);
         let own = commit(root, "a.rs", "2");
-        run(&["switch", "-q", "main"]);
+        run(root, &["switch -q main"]);
         let before = commit(root, "b.rs", "1");
-        run(&["cherry-pick", &own]);
+        run(root, &[&format!("cherry-pick {own}")]);
         let after = commit(root, "c.rs", "1");
-        run(&["switch", "-q", "topic"]);
+        run(root, &["switch -q topic"]);
         (dir, before, after)
     }
 
@@ -159,14 +174,18 @@ mod tests {
     }
 
     #[test]
-    fn only_work_begun_since_a_landing_is_named() {
+    fn an_edit_begun_since_a_landing_is_named() {
         let (dir, _, head) = landed();
-        let root = dir.path();
-        let said = || warning(root, "main", &head).unwrap();
-        std::fs::write(root.join("a.rs"), "3").unwrap();
-        assert!(said().ends_with("you changed: a.rs."));
-        assert!(git(root, &["checkout", "--", "a.rs"]).0);
-        commit(root, "c.rs", "mine");
-        assert!(said().ends_with("you changed: c.rs."));
+        std::fs::write(dir.path().join("a.rs"), "3").unwrap();
+        let said = warning(dir.path(), "main", &head).unwrap();
+        assert!(said.ends_with("you changed: a.rs."), "{said}");
+    }
+
+    #[test]
+    fn a_commit_made_since_a_landing_is_named_alone() {
+        let (dir, _, head) = landed();
+        commit(dir.path(), "c.rs", "mine");
+        let said = warning(dir.path(), "main", &head).unwrap();
+        assert!(said.ends_with("you changed: c.rs."), "{said}");
     }
 }

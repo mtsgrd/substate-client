@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 [workspace.package]
 license = "Apache-2.0"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -21,6 +21,7 @@ tempfile = "3"
 substate-protocol = { path = "crates/protocol" }
 substate-observation = { path = "crates/observation" }
 substate-coordination = { path = "crates/coordination" }
+substate-testkit = { path = "crates/testkit" }
 getrandom04 = { package = "getrandom", version = "0.4" }
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 [workspace.lints.rust]

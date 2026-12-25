@@ -196,74 +196,87 @@ mod tests {
 
     #[test]
     fn nobody_else_is_no_word_that_it_is_yours() {
-        assert_eq!(say(vec![report(0, "b3", false)], None, "b3"), "alone");
         // One who has seen it pass since is not one it fails for.
         let passes = vec![report(1, "b4", true), report(1, "b3", false)];
-        assert_eq!(say(passes, None, "b3"), "alone");
+        for seen in [vec![report(0, "b3", false)], passes] {
+            assert_eq!(say(seen, None, "b3"), "alone");
+        }
     }
 
     #[test]
     fn others_count_by_where_they_started_and_what_they_changed() {
         let (alike, same, later) = (report(1, "b3", false), sharing(2, "b3"), sharing(3, "b4"));
-        let all = vec![same.clone(), alike, later];
-        assert_eq!(say(all, None, "b3"), "not yours s1");
         let elsewhere = report(4, "b5", false);
-        let two = vec![same, elsewhere.clone()];
-        assert_eq!(say(two, None, "b3"), "same files s2");
-        assert_eq!(say(vec![elsewhere], None, "b3"), "elsewhere s4");
+        for (seen, expected) in [
+            (vec![same.clone(), alike, later], "not yours s1"),
+            (vec![same, elsewhere.clone()], "same files s2"),
+            (vec![elsewhere], "elsewhere s4"),
+        ] {
+            assert_eq!(say(seen, None, "b3"), expected);
+        }
     }
 
     #[test]
     fn the_default_branch_has_it_only_at_a_commit_yours_holds() {
         let clean = || report(1, "4", false);
-        assert_eq!(say(vec![clean()], None, "b5"), "default 4");
-        assert_eq!(say(vec![clean()], None, "b3"), "elsewhere s1");
-        let dirty = Run {
-            edited: true,
-            ..run("4")
-        };
-        let edited = Report {
-            run: dirty,
-            ..clean()
-        };
-        assert_eq!(say(vec![edited], None, "b4"), "not yours s1");
+        let mut edited = clean();
+        edited.run.edited = true;
         // Its own clean run shows it as well as another's.
-        assert_eq!(say(vec![report(0, "3", false)], None, "3"), "default 3");
+        let own = report(0, "3", false);
+        for (seen, commit, expected) in [
+            (clean(), "b5", "default 4"),
+            (clean(), "b3", "elsewhere s1"),
+            (edited, "b4", "not yours s1"),
+            (own, "3", "default 3"),
+        ] {
+            assert_eq!(say(vec![seen], None, commit), expected);
+        }
     }
 
     #[test]
     fn passing_and_failing_at_one_commit_goes_both_ways() {
-        let both = vec![report(1, "4", true), report(2, "4", false)];
-        assert_eq!(say(both, None, "b5"), "both 4");
-        let branch = vec![report(1, "b3", true), report(1, "b3", false)];
-        assert_eq!(say(branch, None, "b5"), "both b3");
-        // It passes where both of them started, and still fails for both.
-        let seen = vec![report(1, "b4", false)];
-        assert_eq!(say(seen, Some(over("4", None)), "b4"), "both 4");
-        // Flaky once, on another commit than the one that broke it.
-        let broken = vec![
-            report(1, "5", false),
-            report(2, "3", true),
-            report(3, "3", false),
-        ];
-        assert_eq!(say(broken, None, "b6"), "default 5");
+        let both = |commit| vec![report(1, commit, true), report(2, commit, false)];
+        assert_eq!(say(both("4"), None, "b5"), "both 4");
+        assert_eq!(say(both("b3"), None, "b5"), "both b3");
     }
 
     #[test]
-    fn what_is_over_counts_until_it_fails_there_again() {
-        let fix = || Some(over("5", Some("Rounding.")));
-        let old = || vec![report(1, "b4", false), report(2, "4", false)];
-        assert_eq!(say(old(), fix(), "b4"), "fixed 5");
-        // Not fetched here yet, so this branch can't have it.
-        let ahead = Some(over("new", Some("Rounding.")));
-        assert_eq!(say(old(), ahead, "b4"), "fixed new");
-        // With the fix, what failed without it says nothing.
-        assert_eq!(say(old(), fix(), "b6"), "alone");
-        let passes = Some(over("5", None));
-        assert_eq!(say(old(), passes, "b6"), "alone, passes at 5");
-        let again = vec![report(3, "7", false)];
-        assert_eq!(say(again.clone(), fix(), "b7"), "default 7");
-        assert_eq!(say(again, fix(), "b4"), "elsewhere s3");
+    fn passing_where_both_started_and_still_failing_goes_both_ways() {
+        let seen = vec![report(1, "b4", false)];
+        assert_eq!(say(seen, Some(over("4", None)), "b4"), "both 4");
+    }
+
+    #[test]
+    fn a_test_flaky_once_is_broken_by_a_later_commit() {
+        let flaky = [report(2, "3", true), report(3, "3", false)];
+        let seen = [&[report(1, "5", false)], &flaky[..]].concat();
+        assert_eq!(say(seen, None, "b6"), "default 5");
+    }
+
+    #[test]
+    fn a_fix_counts_where_it_is_missing() {
+        // One not fetched here yet can't be in this branch.
+        for commit in ["5", "new"] {
+            let seen = vec![report(1, "b4", false), report(2, "4", false)];
+            let fix = Some(over(commit, Some("Rounding.")));
+            assert_eq!(say(seen, fix, "b4"), format!("fixed {commit}"));
+        }
+    }
+
+    #[test]
+    fn with_the_fix_what_failed_without_it_says_nothing() {
+        for (cause, expected) in [(Some("Rounding."), "alone"), (None, "alone, passes at 5")] {
+            let seen = vec![report(1, "b4", false), report(2, "4", false)];
+            assert_eq!(say(seen, Some(over("5", cause)), "b6"), expected);
+        }
+    }
+
+    #[test]
+    fn a_fix_no_longer_counts_once_it_fails_there_again() {
+        for (commit, expected) in [("b7", "default 7"), ("b4", "elsewhere s3")] {
+            let fix = Some(over("5", Some("Rounding.")));
+            assert_eq!(say(vec![report(3, "7", false)], fix, commit), expected);
+        }
     }
 
     #[test]

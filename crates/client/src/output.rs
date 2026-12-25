@@ -328,7 +328,7 @@ pub fn news(wake: &str, printed: &mut Vec<String>) -> bool {
 }
 
 pub fn render(signal: &Signal) -> String {
-    let path = location(&signal.path, signal.lines);
+    let path = location(&signal.path, signal.lines.map(Lines::changed));
     instruction(signal, &path, &|_, _| None)
 }
 
@@ -401,7 +401,10 @@ fn notice(n: &Notice, lookup: &Lookup<'_>) -> String {
     match n.kind {
         Kind::Landed => {
             let change = n.path.as_ref().map_or_else(String::new, |path| {
-                format!(" and changed {}", location(path, n.lines))
+                format!(
+                    " and changed {}",
+                    location(path, n.lines.map(Lines::changed))
+                )
             });
             format!("{head} landed on {branch}{change}. {}", hint(hints::LANDED))
         }
@@ -453,7 +456,7 @@ fn places(signals: &[(usize, Signal)], label: impl Fn(&Signal) -> Option<String>
                 paths.push((&s.path, std::collections::BTreeSet::new(), label(s)));
                 paths.len() - 1
             });
-        if let Some(r) = s.lines {
+        if let Some(r) = s.lines.map(Lines::changed) {
             paths[i].1.insert((r.start.get(), r.end.get()));
         }
     }

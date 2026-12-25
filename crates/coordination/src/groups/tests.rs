@@ -1,206 +1,274 @@
+//! Who runs and who waits as jobs of one queue come and go.
 use super::*;
+use Delivery::{Possible, Unsent};
 use State::{Running, Uncertain, Waiting};
+use substate_testkit::queues::{DEPLOY, clear, finish, job, number, run};
 
-fn runner() -> MachineId {
-    MachineId("runner".into())
+fn machine(name: &str) -> MachineId {
+    MachineId(name.into())
 }
 
-fn job(n: usize) -> String {
-    format!("{n:032x}")
+/// Queues whose jobs all run on one machine, `runner`. Each step gives the
+/// queues after it.
+#[derive(Default)]
+struct Queues(Workspace);
+
+/// Jobs from 1 on, of the queue `deploy`.
+fn queue(limit: u32, jobs: usize) -> Queues {
+    (1..=jobs).fold(Queues::default(), |queues, n| {
+        queues.takes(&run(DEPLOY, limit, n))
+    })
 }
 
-fn run_in(name: &str, limit: u32, n: usize) -> Request {
-    Request::Run {
-        name: name.into(),
-        limit,
-        job: job(n),
-        session: None,
+impl Queues {
+    fn takes(mut self, request: &Request) -> Self {
+        self.0.apply(&machine("runner"), request).unwrap();
+        self
+    }
+
+    fn finishes(self, n: usize) -> Self {
+        self.takes(&finish(n))
+    }
+
+    /// Why a machine's request is refused, which must change nothing.
+    fn refuses(&mut self, from: &str, request: &Request) -> &'static str {
+        let before = serde_json::to_string(&self.0).unwrap();
+        let reason = self.0.apply(&machine(from), request).unwrap_err();
+        assert_eq!(serde_json::to_string(&self.0).unwrap(), before);
+        reason
+    }
+
+    /// Whether the machine losing contact changes the job.
+    fn lost(&mut self, from: &str, n: usize, grant: Delivery) -> Result<bool, &'static str> {
+        self.0.disconnect(&machine(from), DEPLOY, &job(n), grant)
+    }
+
+    fn loses(mut self, n: usize, grant: Delivery) -> Self {
+        self.lost("runner", n, grant).unwrap();
+        self
+    }
+
+    /// Saved and read back, as by a server that starts again.
+    fn restarted(self) -> Self {
+        let saved = serde_json::to_vec(&self.0).unwrap();
+        let mut queues: Workspace = serde_json::from_slice(&saved).unwrap();
+        assert!(queues.needs_recovery());
+        queues.recover();
+        assert!(!queues.needs_recovery());
+        Self(queues)
+    }
+
+    fn jobs(&self) -> Vec<(usize, State)> {
+        let jobs = self.0.list().remove(0).jobs.into_iter();
+        jobs.map(|j| (number(&j.id), j.state)).collect()
     }
 }
 
-fn finish(n: usize) -> Request {
-    Request::Finish {
-        name: "deploy".into(),
-        job: job(n),
+#[test]
+fn jobs_share_a_limit_even_on_one_machine_and_run_in_order() {
+    let queue = queue(2, 5).finishes(2);
+    let jobs = [(1, Running), (3, Running), (4, Waiting), (5, Waiting)];
+    assert_eq!(queue.jobs(), jobs);
+}
+
+#[test]
+fn a_waiter_that_leaves_loses_its_turn() {
+    let queue = queue(2, 5).finishes(2).loses(4, Possible).finishes(1);
+    assert_eq!(queue.jobs(), [(3, Running), (5, Running)]);
+}
+
+#[test]
+fn the_list_never_names_the_machine() {
+    let list = serde_json::to_string(&queue(2, 5).0.list()).unwrap();
+    assert!(!list.contains("runner"), "{list}");
+}
+
+#[test]
+fn a_request_for_a_job_in_another_state_is_refused() {
+    assert_eq!(
+        queue(2, 3).refuses("runner", &run(DEPLOY, 2, 3)),
+        "duplicate job"
+    );
+    assert_eq!(queue(2, 3).refuses("runner", &finish(3)), "job not running");
+    // A running job is cleared by no one.
+    queue(2, 3).refuses("runner", &clear(1));
+}
+
+#[test]
+fn only_a_jobs_own_machine_speaks_for_it() {
+    assert_eq!(queue(1, 3).lost("other", 1, Possible), Err(DENIED));
+    assert_eq!(
+        queue(1, 3).loses(1, Possible).refuses("other", &finish(1)),
+        DENIED
+    );
+}
+
+#[test]
+fn a_job_that_lost_contact_holds_its_slot() {
+    let queue = queue(1, 3).loses(1, Possible);
+    assert_eq!(queue.jobs(), [(1, Uncertain), (2, Waiting), (3, Waiting)]);
+    assert_eq!(queue.0.runner(DEPLOY, &job(1)), Some(&machine("runner")));
+}
+
+#[test]
+fn losing_contact_changes_a_job_once() {
+    let mut queue = queue(1, 3);
+    let twice = [1, 1].map(|n| queue.lost("runner", n, Possible));
+    assert_eq!(twice, [Ok(true), Ok(false)]);
+    assert_eq!(queue.finishes(1).lost("runner", 1, Possible), Ok(false));
+}
+
+#[test]
+fn an_uncertain_job_ends_as_its_runner_finishes_it_or_anyone_clears_it() {
+    for end in [finish(1), clear(1)] {
+        let from = machine(if matches!(end, Request::Clear { .. }) {
+            "other"
+        } else {
+            "runner"
+        });
+        let mut queue = queue(1, 2).loses(1, Possible);
+        queue.0.apply(&from, &end).unwrap();
+        assert_eq!(queue.jobs(), [(2, Running)]);
     }
 }
 
-fn clear(n: usize) -> Request {
-    Request::Clear {
-        name: "deploy".into(),
-        job: job(n),
+#[test]
+fn only_a_grant_known_to_be_unsent_is_cancelled() {
+    for (grant, jobs) in [
+        (Unsent, vec![(3, Running)]),
+        (Possible, vec![(2, Uncertain), (3, Waiting)]),
+    ] {
+        let promoted = queue(1, 3).finishes(1);
+        assert_eq!(promoted.loses(2, grant).jobs(), jobs);
     }
 }
 
-fn queue(limit: u32, jobs: usize) -> Workspace {
-    let mut w = Workspace::default();
-    for i in 1..=jobs {
-        w.apply(&runner(), &run_in("deploy", limit, i)).unwrap();
+#[test]
+fn an_uncertain_job_stays_so_whatever_is_said_of_its_grant() {
+    let queue = queue(1, 1).loses(1, Possible).loses(1, Unsent);
+    assert_eq!(queue.jobs(), [(1, Uncertain)]);
+}
+
+/// Two were running and two waited as the server stopped.
+fn restarted() -> Queues {
+    let restarted = queue(2, 4).loses(1, Possible).restarted();
+    restarted.takes(&run(DEPLOY, 2, 5))
+}
+
+#[test]
+fn a_restart_drops_waiters_and_never_grants_a_slot_by_timeout() {
+    assert_eq!(
+        restarted().jobs(),
+        [(1, Uncertain), (2, Uncertain), (5, Waiting)]
+    );
+}
+
+#[test]
+fn a_job_that_finishes_after_a_restart_frees_its_slot() {
+    assert_eq!(
+        restarted().finishes(2).jobs(),
+        [(1, Uncertain), (5, Running)]
+    );
+}
+
+#[test]
+fn a_run_with_no_limit_is_refused_and_creates_no_queue() {
+    let mut none = Queues::default();
+    none.refuses("runner", &run(DEPLOY, 0, 1));
+    assert!(none.0.is_empty());
+}
+
+fn two_queues() -> Queues {
+    queue(1, 1).takes(&run("test", 2, 2))
+}
+
+#[test]
+fn the_first_run_creates_a_queue_with_a_key_of_its_own() {
+    let key = serde_json::json!({"limit": 1, "running": [job(1)], "waiting": [], "uncertain": []});
+    assert_eq!(two_queues().0.keys()[DEPLOY].value, key);
+    assert_eq!(two_queues().0.list()[1].jobs[0].state, Running);
+}
+
+#[test]
+fn a_job_is_in_one_queue_only() {
+    let reason = two_queues().refuses("runner", &run("test", 2, 1));
+    assert_eq!(reason, "duplicate job");
+}
+
+#[test]
+fn the_last_job_ends_its_queue() {
+    let mut left = two_queues().finishes(1);
+    assert!(left.0.keys().into_keys().eq(["test"]));
+    assert_eq!(left.refuses("runner", &finish(1)), UNKNOWN_GROUP);
+    assert!(queue(1, 1).loses(1, Unsent).0.is_empty());
+}
+
+#[test]
+fn a_higher_limit_starts_waiting_jobs() {
+    let raised = queue(1, 3).takes(&run(DEPLOY, 3, 4));
+    let jobs = [(1, Running), (2, Running), (3, Running), (4, Waiting)];
+    assert_eq!(raised.jobs(), jobs);
+}
+
+#[test]
+fn a_lower_limit_leaves_running_jobs_their_slots() {
+    let lowered = queue(3, 4).takes(&run(DEPLOY, 1, 5)).finishes(1);
+    let jobs = [(2, Running), (3, Running), (4, Waiting), (5, Waiting)];
+    assert_eq!(
+        (lowered.jobs(), lowered.0.list()[0].limit),
+        (jobs.into(), 1)
+    );
+}
+
+/// As many jobs as fit, in as many queues.
+fn full() -> Queues {
+    let most = queue(1, MAX_JOBS - MAX_GROUPS + 1);
+    (1..MAX_GROUPS).fold(most, |full, n| {
+        full.takes(&run(&format!("test{n}"), 1, MAX_JOBS + n))
+    })
+}
+
+#[test]
+fn a_store_full_of_jobs_or_of_queues_takes_no_more() {
+    let another = run("another", 1, 0);
+    assert_eq!(full().refuses("runner", &another), "queue full");
+    assert_eq!(
+        full().finishes(1).refuses("runner", &another),
+        "too many queues"
+    );
+}
+
+#[test]
+fn a_job_that_ends_makes_room_for_one() {
+    let refilled = full().finishes(1).takes(&run(DEPLOY, 1, 0));
+    assert_eq!(refilled.jobs().len(), MAX_JOBS - MAX_GROUPS + 1);
+}
+
+impl Queues {
+    fn at(mut self, now: i64) -> Self {
+        self.0.stamp(now);
+        self
     }
-    w
-}
 
-fn check(w: &Workspace, expected: &[(usize, State)]) {
-    let entries: Vec<_> = expected
-        .iter()
-        .map(|&(n, state)| Job { id: job(n), state })
-        .collect();
-    assert_eq!(w.list()[0].jobs, entries);
-}
-
-#[test]
-fn jobs_share_a_limit_even_on_one_machine_and_wake_in_order() {
-    let mut w = queue(2, 5);
-    w.apply(&runner(), &finish(2)).unwrap();
-    check(
-        &w,
-        &[(1, Running), (3, Running), (4, Waiting), (5, Waiting)],
-    );
-    let wire = serde_json::to_string(&w.list()).unwrap();
-    assert!(!wire.contains("runner"));
-    assert_eq!(
-        w.apply(&runner(), &run_in("deploy", 2, 3)),
-        Err("duplicate job")
-    );
-    assert_eq!(w.apply(&runner(), &finish(4)), Err("job not running"));
-    assert!(w.apply(&runner(), &clear(1)).is_err());
-    assert_eq!(serde_json::to_string(&w.list()).unwrap(), wire);
-    w.disconnect(&runner(), "deploy", &job(4), Delivery::Possible)
-        .unwrap();
-    w.apply(&runner(), &finish(1)).unwrap();
-    check(&w, &[(3, Running), (5, Running)]);
-}
-
-#[test]
-fn uncertainty_holds_capacity_until_verified_stop_or_runner_finish() {
-    let mut w = queue(1, 3);
-    let other = MachineId("other".into());
-    let close = |w: &mut Workspace, machine: &MachineId, n| {
-        w.disconnect(machine, "deploy", &job(n), Delivery::Possible)
-    };
-    assert_eq!(close(&mut w, &other, 1), Err(DENIED));
-    assert_eq!(close(&mut w, &runner(), 1), Ok(true));
-    assert_eq!(close(&mut w, &runner(), 1), Ok(false));
-    assert_eq!(w.apply(&other, &finish(1)), Err(DENIED));
-    check(&w, &[(1, Uncertain), (2, Waiting), (3, Waiting)]);
-    assert_eq!(w.runner("deploy", &job(1)), Some(&runner()));
-    w.apply(&runner(), &finish(1)).unwrap();
-    assert_eq!(close(&mut w, &runner(), 1), Ok(false));
-    assert_eq!(close(&mut w, &runner(), 2), Ok(true));
-    w.apply(&other, &clear(2)).unwrap();
-    check(&w, &[(3, Running)]);
-}
-
-#[test]
-fn only_a_known_unsent_grant_can_be_cancelled_after_promotion() {
-    let mut w = queue(1, 3);
-    w.apply(&runner(), &finish(1)).unwrap();
-    w.disconnect(&runner(), "deploy", &job(2), Delivery::Unsent)
-        .unwrap();
-    check(&w, &[(3, Running)]);
-    w.disconnect(&runner(), "deploy", &job(3), Delivery::Possible)
-        .unwrap();
-    w.disconnect(&runner(), "deploy", &job(3), Delivery::Unsent)
-        .unwrap();
-    check(&w, &[(3, Uncertain)]);
-}
-
-#[test]
-fn restart_drops_waiters_and_never_grants_a_slot_by_timeout() {
-    let mut w = queue(2, 4);
-    w.disconnect(&runner(), "deploy", &job(1), Delivery::Possible)
-        .unwrap();
-    let mut restored: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
-    assert!(restored.needs_recovery());
-    restored.recover();
-    assert!(!restored.needs_recovery());
-    restored.recover();
-    restored.apply(&runner(), &run_in("deploy", 2, 5)).unwrap();
-    check(&restored, &[(1, Uncertain), (2, Uncertain), (5, Waiting)]);
-    restored.apply(&runner(), &finish(2)).unwrap();
-    check(&restored, &[(1, Uncertain), (5, Running)]);
-}
-
-#[test]
-fn the_first_run_creates_a_queue_and_the_last_job_ends_it() {
-    let mut w = Workspace::default();
-    assert!(w.apply(&runner(), &run_in("deploy", 0, 1)).is_err());
-    assert!(w.is_empty());
-    w.apply(&runner(), &run_in("deploy", 1, 1)).unwrap();
-    w.apply(&runner(), &run_in("test", 2, 2)).unwrap();
-    assert_eq!(
-        w.apply(&runner(), &run_in("test", 2, 1)),
-        Err("duplicate job")
-    );
-    assert_eq!(w.list()[1].jobs[0].state, Running);
-    assert_eq!(
-        w.keys()["deploy"].value,
-        serde_json::json!({"limit":1,"running":[job(1)],"waiting":[],"uncertain":[]})
-    );
-    w.apply(&runner(), &finish(1)).unwrap();
-    assert_eq!(w.keys().keys().collect::<Vec<_>>(), ["test"]);
-    assert_eq!(w.apply(&runner(), &finish(1)), Err(UNKNOWN_GROUP));
-    w.disconnect(&runner(), "test", &job(2), Delivery::Unsent)
-        .unwrap();
-    assert!(w.is_empty());
-}
-
-#[test]
-fn a_new_limit_replaces_the_old_and_running_jobs_keep_their_slots() {
-    let mut w = queue(1, 3);
-    w.apply(&runner(), &run_in("deploy", 3, 4)).unwrap();
-    check(
-        &w,
-        &[(1, Running), (2, Running), (3, Running), (4, Waiting)],
-    );
-    w.apply(&runner(), &run_in("deploy", 1, 5)).unwrap();
-    w.apply(&runner(), &finish(1)).unwrap();
-    check(
-        &w,
-        &[(2, Running), (3, Running), (4, Waiting), (5, Waiting)],
-    );
-    assert_eq!(w.list()[0].limit, 1);
-}
-
-#[test]
-fn capacity_bounds_fail_closed_and_free_up_after_completion() {
-    let mut w = queue(1, MAX_JOBS - MAX_GROUPS + 1);
-    for i in 1..MAX_GROUPS {
-        w.apply(&runner(), &run_in(&format!("test{i}"), 1, MAX_JOBS + i))
-            .unwrap();
+    fn since(&self) -> Vec<Option<i64>> {
+        self.0
+            .entries(DEPLOY)
+            .iter()
+            .map(|entry| entry.since)
+            .collect()
     }
-    assert_eq!(
-        w.apply(&runner(), &run_in("another", 1, 0)),
-        Err("queue full")
-    );
-    w.apply(&runner(), &finish(1)).unwrap();
-    assert_eq!(
-        w.apply(&runner(), &run_in("another", 1, 0)),
-        Err("too many queues")
-    );
-    w.apply(&runner(), &run_in("deploy", 1, 0)).unwrap();
-    assert_eq!(w.list()[0].jobs.len(), MAX_JOBS - MAX_GROUPS + 1);
 }
 
 #[test]
 fn a_job_is_dated_by_when_it_started_waiting_then_running() {
-    let mut w = queue(1, 2);
-    let since = |w: &Workspace| {
-        w.entries("deploy")
-            .iter()
-            .map(|e| e.since)
-            .collect::<Vec<_>>()
-    };
-    w.stamp(10);
-    w.stamp(20);
-    assert_eq!(since(&w), [Some(10), Some(10)]);
-    w.apply(&runner(), &finish(1)).unwrap();
-    w.stamp(30);
-    assert_eq!(since(&w), [Some(30)]);
-    // Nobody saw it stop, so it is still as old as its start.
-    w.disconnect(&runner(), "deploy", &job(2), Delivery::Possible)
-        .unwrap();
-    w.stamp(40);
-    assert_eq!(since(&w), [Some(30)]);
-    assert!(w.entries("other").is_empty());
+    let waited = queue(1, 2).at(10).at(20);
+    assert_eq!(waited.since(), [Some(10); 2]);
+    assert_eq!(waited.finishes(1).at(30).since(), [Some(30)]);
+}
+
+#[test]
+fn a_job_that_lost_contact_is_as_old_as_its_start() {
+    let queue = queue(1, 1).at(30).loses(1, Possible).at(40);
+    assert_eq!(queue.since(), [Some(30)]);
+    assert_eq!(queue.0.entries("other").len(), 0);
 }

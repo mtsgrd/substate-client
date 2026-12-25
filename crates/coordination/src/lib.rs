@@ -374,6 +374,19 @@ impl Coordinator {
             .map(|(id, _)| id)
     }
 
+    /// Who was told to wait, and on which file it still changes.
+    pub fn waiting(&self) -> BTreeSet<(SessionId, String)> {
+        self.held
+            .keys()
+            .filter(|(id, path)| {
+                self.sessions
+                    .get(id)
+                    .is_some_and(|files| files.contains_key(path))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Compute the current view without replaying deliveries. The position
     /// and report here are placeholders, never a delivery cursor.
     pub fn current(&self, session: &SessionId) -> Vec<Signal> {

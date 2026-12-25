@@ -65,6 +65,20 @@ pub struct Lines {
     pub end: NonZeroU32,
 }
 
+impl Lines {
+    /// These lines of a working set or an overlap as people read them, without
+    /// the line after them that `WorkingSet::files` reports too. An overlap of
+    /// one line is where two changes only touch, and stays.
+    #[must_use]
+    pub fn changed(self) -> Self {
+        let last = NonZeroU32::new(self.end.get() - 1);
+        Self {
+            end: last.map_or(self.end, |last| last.max(self.start)),
+            ..self
+        }
+    }
+}
+
 /// What a session reports of its work. A client can be newer than the server,
 /// above all once a deploy is rolled back, and so can a report the server
 /// saved. So a report's unknown fields are skipped, here and in what it holds,

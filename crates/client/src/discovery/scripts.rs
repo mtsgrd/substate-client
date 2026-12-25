@@ -89,13 +89,19 @@ mod tests {
     }
 
     #[test]
-    fn accepts_simple_sequences_and_leaves_cycles_to_the_graph() {
-        assert_eq!(
-            calls("node check.js && npm run test:unit &&pnpm run lint&& yarn run e2e\n"),
-            ["test:unit", "lint", "e2e"]
-        );
+    fn accepts_simple_sequences() {
+        let command = "node check.js && npm run test:unit &&pnpm run lint&& yarn run e2e\n";
+        assert_eq!(calls(command), ["test:unit", "lint", "e2e"]);
+    }
+
+    #[test]
+    fn leaves_cycles_to_the_graph() {
         let graph = analyze(r#"{"scripts":{"a":"npm run b","b":"npm run a"}}"#).unwrap();
         assert_eq!(graph.links.len(), 2);
+    }
+
+    #[test]
+    fn a_package_without_scripts_has_no_nodes() {
         assert!(analyze("{}").unwrap().nodes.is_empty());
     }
 

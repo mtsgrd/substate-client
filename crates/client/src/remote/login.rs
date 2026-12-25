@@ -94,7 +94,7 @@ fn approve(
     }
     writeln!(
         out,
-        "Open {origin}/app and sign in. Choose Personal > Setup > Enter code and enter {} to approve this machine.",
+        "Open {origin}/app/start, sign in and enter {} to approve this machine.",
         challenge.user_code
     )
     .and_then(|()| out.flush())
@@ -230,80 +230,91 @@ mod tests {
         .unwrap();
         assert!(grant.token == "machine-grant");
         assert_eq!(elapsed, Duration::from_secs(4));
-        assert!(output.get_ref() == b"Open https://127.0.0.1:8080/app and sign in. Choose Personal > Setup > Enter code and enter XY24-ABCD to approve this machine.\n");
+        assert!(output.get_ref() == b"Open https://127.0.0.1:8080/app/start, sign in and enter XY24-ABCD to approve this machine.\n");
     }
 
     #[test]
-    fn no_poll_at_or_after_expiry_or_for_an_unsafe_challenge() {
-        let mut count = 0;
-        let mut elapsed = Duration::ZERO;
-        let mut output = Vec::new();
-        let result = approve(
-            challenge(),
-            "https://substate.dev",
-            &mut output,
-            |delay| {
-                elapsed += delay;
-                elapsed
-            },
-            |_| {
-                count += 1;
-                Ok(None)
-            },
-        );
-        assert_eq!(result.err(), Some(EXPIRED));
-        assert_eq!(count, 2);
-        output.clear();
-        for malformed in [
-            Challenge {
-                user_code: "ABCD-\nEFG".into(),
-                ..challenge()
-            },
-            Challenge {
-                interval: 0,
-                ..challenge()
-            },
-            Challenge {
-                expires_in: u64::MAX,
-                ..challenge()
-            },
-        ] {
-            let result = approve(
-                malformed,
-                "",
-                &mut output,
-                |_| unreachable!(),
-                |_| unreachable!(),
-            );
+    fn no_poll_at_or_after_expiry() {
+        let (mut polls, mut elapsed) = (0, Duration::ZERO);
+        let wait = |delay| {
+            elapsed += delay;
+            elapsed
+        };
+        let poll = |_: &Poll| {
+            polls += 1;
+            Ok(None)
+        };
+        let result = approve(challenge(), "", &mut Vec::new(), wait, poll);
+        assert_eq!((result.err(), polls), (Some(EXPIRED), 2));
+    }
+
+    #[test]
+    fn an_unsafe_challenge_is_neither_shown_nor_polled() {
+        let changes: [fn(&mut Challenge); 3] = [
+            |challenge| challenge.user_code = "ABCD-\nEFG".into(),
+            |challenge| challenge.interval = 0,
+            |challenge| challenge.expires_in = u64::MAX,
+        ];
+        for change in changes {
+            let (mut challenge, mut output) = (challenge(), Vec::new());
+            change(&mut challenge);
+            let (wait, poll) = (|_| unreachable!(), |_: &Poll| unreachable!());
+            let result = approve(challenge, "", &mut output, wait, poll);
             assert_eq!(result.err(), Some(INVALID));
+            assert!(output.is_empty());
         }
-        assert!(output.is_empty());
     }
 
-    #[test]
-    fn a_private_grant_reopens_with_its_binding_and_cannot_be_overwritten() {
-        let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        let mut machine = Machine {
-            token: "machine-grant".into(),
+    fn machine(token: &str) -> Machine {
+        Machine {
+            token: token.into(),
             endpoint: Endpoint::Hosted,
             repository: RepositoryId("local-original".into()),
             cloud: None,
-        };
-        install(home, &machine).unwrap();
-        let path = home.join(PAIRED);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(fs::read_dir(home).unwrap().count(), 1);
-        machine.token = "replacement".into();
-        assert!(install(home, &machine).is_err());
-        let remote = Remote::open(home).unwrap();
+        }
+    }
+
+    /// A home this machine was given a grant in.
+    fn granted() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        install(home.path(), &machine("machine-grant")).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_grant_is_kept_in_one_private_file() {
+        let home = granted();
+        let mode = fs::metadata(home.path().join(PAIRED))
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_grant_reopens_with_its_binding() {
+        let home = granted();
+        let remote = Remote::open(home.path()).unwrap();
+        let repository = remote.repository_id().unwrap();
         assert!(remote.token().unwrap() == "machine-grant");
-        assert_eq!(remote.repository_id(), Some(&machine.repository));
+        assert_eq!(repository.0, "local-original");
         assert_eq!(remote.transport.origin, "https://substate.dev");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Remote::open(home).is_err());
+    }
+
+    #[test]
+    fn a_grant_cannot_be_overwritten() {
+        let home = granted();
+        let replaced = install(home.path(), &machine("replacement"));
+        let remote = Remote::open(home.path()).unwrap();
+        assert!(replaced.is_err());
+        assert!(remote.token().unwrap() == "machine-grant");
+    }
+
+    #[test]
+    fn a_grant_others_can_read_is_not_used() {
+        let home = granted();
+        let shared = fs::Permissions::from_mode(0o644);
+        fs::set_permissions(home.path().join(PAIRED), shared).unwrap();
+        assert!(Remote::open(home.path()).is_err());
     }
 }

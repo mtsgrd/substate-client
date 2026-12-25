@@ -250,32 +250,25 @@ mod tests {
 
     #[test]
     fn group_admission_reports_a_missing_group_and_never_grants_on_disconnect() {
+        let job = "11".repeat(16);
         let request = Request::Run {
             name: "test".into(),
             limit: 1,
-            job: "11".repeat(16),
+            job: job.clone(),
             session: None,
         };
-        for missing in [true, false] {
+        let gone = b"HTTP/1.1 404 Error\r\nContent-Length: 0\r\n\r\n".to_vec();
+        let cut = [HEADERS, b"data: waiting\n\ndata: granted\n"].concat();
+        for (reply, missing) in [(gone, true), (cut, false)] {
             let (client, server) = fixture(true);
-            let entry =
-                std::thread::spawn(move || client.admit("test", 1, &"11".repeat(16), None, || {}));
-            let mut stream = receive(&server, groups::PAIRED, true, true, &request);
-            if missing {
-                stream
-                    .write_all(b"HTTP/1.1 404 Error\r\nContent-Length: 0\r\n\r\n")
-                    .unwrap();
-            } else {
-                stream.write_all(HEADERS).unwrap();
-                stream
-                    .write_all(b"data: waiting\n\ndata: granted\n")
-                    .unwrap();
-            }
-            drop(stream);
-            let Err(error) = entry.join().unwrap() else {
-                panic!("unexpected admission")
-            };
-            assert_eq!(error.to_string().contains("substate/queues/NAME"), missing);
+            let refused = std::thread::scope(|scope| {
+                let entry = scope.spawn(|| client.admit("test", 1, &job, None, || {}));
+                let mut stream = receive(&server, groups::PAIRED, true, true, &request);
+                stream.write_all(&reply).unwrap();
+                drop(stream);
+                entry.join().unwrap().err().unwrap().to_string()
+            });
+            assert_eq!(refused.contains("substate/queues/NAME"), missing);
         }
     }
 

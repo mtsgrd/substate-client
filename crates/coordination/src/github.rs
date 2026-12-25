@@ -6,7 +6,7 @@ mod pulls;
 pub mod rows;
 
 use checks::Branch;
-use serde::{Deserialize, Serialize};
+pub use checks::PUSHES;
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::github::{Change, Fact, Notice, Operation, Record, Status};
 use substate_protocol::keys::{self, About, BuiltIn, HEADS, HEALTH, built_in_key};
@@ -15,7 +15,7 @@ use substate_protocol::{SessionId, WorkingSet};
 type Active = BTreeMap<SessionId, WorkingSet>;
 type Deliveries = Vec<(SessionId, Notice)>;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct State {
     default_branch: String,
     branches: BTreeMap<String, Branch>,
@@ -23,7 +23,6 @@ pub struct State {
     informed: BTreeSet<SessionId>,
     health_position: u64,
     /// Open pull requests with a review or a place in the merge queue.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pulls: BTreeMap<u64, pulls::Pull>,
 }
 
@@ -77,6 +76,7 @@ impl State {
                 if !state.advance(before, head, position) {
                     return deliveries;
                 }
+                state.trim();
                 if target.default {
                     let deleted = state.head.is_none();
                     if was_green || deleted {
@@ -107,7 +107,9 @@ impl State {
                 ..
             } => {
                 let result = (*status, at.as_deref());
-                if !state.check(head, name, result, *updated_at, position) {
+                let decided = state.check(head, name, result, *updated_at, position);
+                state.trim();
+                if !decided {
                     return deliveries;
                 }
             }

@@ -22,6 +22,11 @@ impl Install {
         Self { path, candidate }
     }
 
+    /// What it holds now, or one beside it with this extension.
+    fn held(&self, extension: &str) -> Option<String> {
+        fs::read_to_string(self.path.with_extension(extension)).ok()
+    }
+
     pub fn apply(&self, base: &Path) -> io::Result<()> {
         activate(
             &File::open(&self.path)?,
@@ -33,56 +38,79 @@ impl Install {
     }
 }
 
-#[test]
-fn previous_backups_survive_another_upgrade() {
-    let dir = tempfile::tempdir().unwrap();
-    let install = Install::new(dir.path());
-    let previous = install.path.with_extension("previous");
-    fs::write(&previous, "earlier backup").unwrap();
-    let new = fs::read(&install.candidate).unwrap();
-    install.apply(&dir.path().join("unused")).unwrap();
-    assert_eq!(fs::read(&install.path).unwrap(), new);
-    assert_eq!(fs::read(&previous).unwrap(), b"earlier backup");
-    let rollback = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("substate.previous-")
-        })
-        .unwrap();
-    fs::rename(rollback, &install.path).unwrap();
-    assert_eq!(fs::read(&install.path).unwrap(), b"original");
+/// What the installed client holds before any update.
+const ORIGINAL: Option<&str> = Some("original");
+
+/// The update, as `Install::new` downloads it.
+fn update() -> Option<String> {
+    Some(format!("#!/bin/sh\necho {PROTOCOL}\n"))
 }
 
 #[test]
-fn a_job_stages_the_update_and_retry_uses_the_fresh_candidate() {
+fn an_upgrade_leaves_an_earlier_backup_and_makes_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let install = Install::new(dir.path());
-    let home = dir.path().join("unused");
+    fs::write(install.path.with_extension("previous"), "earlier").unwrap();
+    install.apply(&dir.path().join("unused")).unwrap();
+    let backup = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains("substate.previous-"));
+    assert_eq!(install.held(""), update());
+    assert_eq!(install.held("previous").as_deref(), Some("earlier"));
+    assert_eq!(fs::read_to_string(backup.unwrap()).unwrap(), "original");
+}
+
+/// One whose update was staged, because a job was running it.
+fn staged(dir: &Path) -> Install {
+    let install = Install::new(dir);
     let lease = File::open(&install.path).unwrap();
     lease.lock_shared().unwrap();
-    install.apply(&home).unwrap();
-    let next = install.path.with_extension("next");
-    let bytes = fs::read(&next).unwrap();
-    assert_eq!(fs::read(&install.path).unwrap(), b"original");
-    assert!(!install.path.with_extension("previous").exists());
+    install.apply(&dir.join("unused")).unwrap();
     // Another test can fork while this descriptor is open.
     lease.unlock().unwrap();
-    drop(lease);
+    // The retry downloads it again.
     fs::remove_file(&install.candidate).unwrap();
-    executable::copy(&next, &install.candidate);
-    let old_stage = next.metadata().unwrap();
-    install.apply(&home).unwrap();
-    assert!(!next.exists());
-    assert!(!same(&old_stage, &install.path.metadata().unwrap()));
-    assert_eq!(fs::read(&install.path).unwrap(), bytes);
-    assert_eq!(
-        fs::read(install.path.with_extension("previous")).unwrap(),
-        b"original"
-    );
+    executable::copy(&install.path.with_extension("next"), &install.candidate);
+    install
+}
+
+#[test]
+fn an_update_is_staged_while_a_job_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = staged(dir.path());
+    assert_eq!(install.held("").as_deref(), ORIGINAL);
+    assert_eq!(install.held("next"), update());
+    assert_eq!(install.held("previous"), None);
+}
+
+#[test]
+fn a_retry_uses_the_fresh_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = staged(dir.path());
+    let stage = install.path.with_extension("next").metadata().unwrap();
+    install.apply(&dir.path().join("unused")).unwrap();
+    let held = ["", "next", "previous"].map(|name| install.held(name));
+    assert_eq!(held, [update(), None, ORIGINAL.map(Into::into)]);
+    assert!(!same(&stage, &install.path.metadata().unwrap()));
+}
+
+/// Whether this asks another repository's daemon for its version, which it
+/// answers as one of an old release would.
+fn asked(base: &Path, act: impl FnOnce() + Send) -> bool {
+    let other = Home::open(base.join("r-123456789abc")).unwrap();
+    let socket = UnixListener::bind(other.path().join("daemon.sock")).unwrap();
+    std::thread::scope(|scope| {
+        let client = scope.spawn(act);
+        let (stream, _) = socket.accept().unwrap();
+        let limit = Duration::from_secs(3);
+        stream.set_read_timeout(Some(limit)).unwrap();
+        let mut text = String::new();
+        std::io::BufRead::read_line(&mut BufReader::new(&stream), &mut text).unwrap();
+        crate::send(&stream, &crate::Reply::Text("old 0.1.1".into())).unwrap();
+        client.join().unwrap();
+        matches!(serde_json::from_str(&text), Ok(Request::Compatibility))
+    })
 }
 
 #[test]
@@ -90,46 +118,39 @@ fn a_legacy_daemon_in_another_repository_prevents_the_switch() {
     let dir = tempfile::tempdir().unwrap();
     let install = Install::new(dir.path());
     let base = Home::open(dir.path().join("private")).unwrap();
-    let other = Home::open(base.path().join("r-123456789abc")).unwrap();
-    let socket = UnixListener::bind(other.path().join("daemon.sock")).unwrap();
-    std::thread::scope(|scope| {
-        let client = scope.spawn(|| install.apply(base.path()));
-        let (stream, _) = socket.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut text = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut text).unwrap();
-        assert!(matches!(
-            serde_json::from_str(&text),
-            Ok(Request::Compatibility)
-        ));
-        crate::send(&stream, &crate::Reply::Text("old 0.1.1".into())).unwrap();
-        client.join().unwrap().unwrap();
-    });
-    assert_eq!(fs::read(&install.path).unwrap(), b"original");
-    assert!(install.path.with_extension("next").is_file());
-    assert!(!install.path.with_extension("previous").exists());
+    let asked = asked(base.path(), || install.apply(base.path()).unwrap());
+    let held = ["", "next", "previous"].map(|name| install.held(name));
+    assert_eq!(held, [ORIGINAL.map(Into::into), update(), None]);
+    assert!(asked);
+}
+
+/// One whose update can't say which daemons it works with.
+fn incompatible(dir: &Path) -> Install {
+    let install = Install::new(dir);
+    fs::write(&install.candidate, "#!/bin/sh\necho unsupported\n").unwrap();
+    install
 }
 
 #[test]
-fn incompatible_clients_and_unrelated_staged_files_are_never_activated() {
+fn an_incompatible_update_is_staged_and_never_activated() {
     let dir = tempfile::tempdir().unwrap();
-    let install = Install::new(dir.path());
-    let base = dir.path().join("absent");
-    let next = install.path.with_extension("next");
-    fs::write(&install.candidate, "#!/bin/sh\necho unsupported\n").unwrap();
-    symlink("missing", &next).unwrap();
-    assert!(install.apply(&base).is_err());
-    assert!(next.is_symlink());
-    fs::remove_file(&next).unwrap();
-    install.apply(&base).unwrap();
+    let install = incompatible(dir.path());
+    install.apply(&dir.path().join("absent")).unwrap();
     assert_eq!(
-        fs::read(&next).unwrap(),
-        fs::read(&install.candidate).unwrap()
+        install.held("next"),
+        fs::read_to_string(&install.candidate).ok()
     );
-    assert_eq!(fs::read(&install.path).unwrap(), b"original");
+    assert_eq!(install.held("").as_deref(), ORIGINAL);
+}
+
+#[test]
+fn an_update_is_never_staged_over_something_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = incompatible(dir.path());
+    let next = install.path.with_extension("next");
+    symlink("missing", &next).unwrap();
+    assert!(install.apply(&dir.path().join("absent")).is_err());
+    assert!(next.is_symlink());
 }
 
 #[test]
@@ -138,24 +159,28 @@ fn the_installer_declares_a_valid_release_key() {
     spki(line.unwrap()).unwrap();
 }
 
+/// A new key: what signs with it, and what checks that.
+fn key() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let der = [&SPKI[..], pair.public_key().as_ref()].concat();
+    (pair, spki(&STANDARD.encode(der)).unwrap())
+}
+
 #[test]
 fn only_the_release_key_can_sign_the_checksums() {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let random = ring::rand::SystemRandom::new();
-    let pair = || {
-        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
-        Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
-    };
-    let (release, other) = (pair(), pair());
-    let key = |pair: &Ed25519KeyPair| {
-        let der = [&SPKI[..], pair.public_key().as_ref()].concat();
-        spki(&STANDARD.encode(der)).unwrap()
-    };
     let sums = b"0000  substate-client-1.0.0-linux-x86_64.tar.gz\n";
+    let ((release, public), (_, other)) = (key(), key());
     let signature = release.sign(sums);
-    signed(key(&release), sums, signature.as_ref()).unwrap();
-    assert!(signed(key(&other), sums, signature.as_ref()).is_err());
-    assert!(signed(key(&release), b"1111  substate", signature.as_ref()).is_err());
-    assert!(signed(key(&release), sums, &signature.as_ref()[1..]).is_err());
+    let signature = signature.as_ref();
+    assert!(signed(public, sums, signature).is_ok());
+    assert!(signed(other, sums, signature).is_err());
+    assert!(signed(public, b"1111  substate", signature).is_err());
+    assert!(signed(public, sums, &signature[1..]).is_err());
+}
+
+#[test]
+fn a_release_key_of_another_kind_is_refused() {
     assert!(spki("AAAA").is_err());
 }

@@ -264,8 +264,7 @@ impl<F: Eq> Tracker<F> {
 mod tests {
     use super::*;
     use substate_protocol::ReportId;
-
-    const PATH: &str = "private/module.rs";
+    use substate_testkit::{FILE, Unknown, Work, editing, lines, work};
 
     /// Use positions as handles here, so a row reads as (signal, event).
     fn rows(events: Vec<(Link, Event)>) -> Vec<(u64, Event)> {
@@ -276,60 +275,14 @@ mod tests {
             .collect()
     }
 
-    impl Tracker {
-        fn wake(&mut self, signal: &Signal, work: &WorkingSet) -> Vec<(u64, Event)> {
-            rows(self.wake_with(signal, signal.position, work, |_, _, _| None))
-        }
-
-        fn observe(&mut self, work: &WorkingSet) -> Vec<(u64, Event)> {
-            rows(self.observe_with(work, |_, _, _| None))
-        }
-    }
-
-    fn lines(start: u32, end: u32) -> Lines {
-        Lines {
-            start: start.try_into().unwrap(),
-            end: end.try_into().unwrap(),
-        }
-    }
-
-    fn work(ranges: &[Lines]) -> WorkingSet {
-        let mut files = BTreeMap::new();
-        if !ranges.is_empty() {
-            files.insert(PATH.into(), Some(ranges.to_vec()));
-        }
-        WorkingSet {
-            repository_name: None,
-            task_title: None,
-            session_name: None,
-            doing: None,
-            tool: None,
-            tool_session: None,
-            insertions: Default::default(),
-            git: None,
-            cherry_picks: Default::default(),
-            bases: Default::default(),
-            rebased: Default::default(),
-            landed: None,
-            pushed: false,
-            branch: None,
-            default_branch: None,
-            commits: Vec::new(),
-            checkout: None,
-            origins: Default::default(),
-            report: ReportId("private-report".into()),
-            base: "private-base".into(),
-            files,
-        }
-    }
-
+    /// Advice on lines 2 to 5 of the file.
     fn signal(advice: Advice, position: u64) -> Signal {
         Signal {
             position,
             report: ReportId("private-wake".into()),
             advice,
-            path: PATH.into(),
-            lines: Some(lines(2, 5)),
+            path: FILE.into(),
+            lines: Some(lines(2..=5)),
             other: None,
             branch: None,
             repeat: false,
@@ -340,139 +293,174 @@ mod tests {
         }
     }
 
+    /// Edits to just the lines the advice is about, and to others.
+    fn disputed() -> WorkingSet {
+        editing(2..=5)
+    }
+
+    fn elsewhere() -> WorkingSet {
+        editing(6..=9)
+    }
+
+    /// Given this advice, at position 1, while its work was this.
+    fn told(advice: Advice, work: &WorkingSet) -> Tracker {
+        let mut tracker = Tracker::default();
+        tracker.wake(&signal(advice, 1), work);
+        tracker
+    }
+
+    impl Tracker {
+        fn wake(&mut self, signal: &Signal, work: &WorkingSet) -> Vec<(u64, Event)> {
+            rows(self.wake_with(signal, signal.position, work, |_, _, _| None))
+        }
+
+        /// What each of these says of the session, one after another.
+        fn sees<const N: usize>(&mut self, works: [WorkingSet; N]) -> [Vec<(u64, Event)>; N] {
+            works.map(|work| rows(self.observe_with(&work, |_, _, _| None)))
+        }
+    }
+
     #[test]
-    fn only_a_change_in_disputed_coverage_can_prove_edits() {
+    fn only_a_change_on_the_disputed_lines_proves_an_edit() {
         for (advice, event) in [
             (Advice::Yield, Event::EditedAgain),
             (Advice::Continue, Event::EditedAgain),
             (Advice::Resume, Event::Resumed),
         ] {
-            let mut t = Tracker::default();
-            t.wake(&signal(advice, 7), &work(&[lines(1, 3)]));
-            let mut retry = work(&[lines(3, 3), lines(1, 2), lines(2, 2)]);
-            retry.report = ReportId("retry".into());
-            assert!(t.observe(&retry).is_empty());
-            let next = work(&[lines(1, 4)]);
-            assert_eq!(t.observe(&next), [(7, event)]);
-            assert!(t.observe(&next).is_empty());
+            let mut session = told(advice, &editing(1..=3));
+            let same = WorkingSet {
+                report: ReportId("retry".into()),
+                ..editing([3..=3, 1..=2, 2..=2])
+            };
+            let seen = session.sees([same, editing(1..=4), editing(1..=4)]);
+            assert_eq!(seen, [vec![], vec![(1, event)], vec![]], "{advice:?}");
         }
     }
 
     #[test]
-    fn moving_and_returning_are_separate_from_delivery() {
-        let mut t = Tracker::default();
-        let original = work(&[lines(2, 5)]);
-        let elsewhere = work(&[lines(6, 9)]);
-        t.wake(&signal(Advice::Yield, 1), &original);
-        assert_eq!(t.observe(&elsewhere), [(1, Event::Moved)]);
-        assert_eq!(
-            t.wake(&signal(Advice::Resume, 2), &elsewhere),
-            [(1, Event::YieldCleared)]
-        );
-        assert!(t.observe(&elsewhere).is_empty());
-        assert_eq!(
-            t.observe(&original),
-            [(2, Event::Resumed), (1, Event::Resumed)]
-        );
-
-        t.wake(&signal(Advice::Yield, 3), &original);
-        let mut other = original.clone();
-        other.files.insert("other".into(), Some(vec![lines(1, 1)]));
-        assert_eq!(t.observe(&other), [(3, Event::Moved)]);
+    fn work_on_other_lines_or_another_file_is_moving() {
+        for next in [elsewhere(), disputed().and("other", 1..=1)] {
+            let seen = told(Advice::Yield, &disputed()).sees([next]);
+            assert_eq!(seen, [[(1, Event::Moved)]]);
+        }
     }
 
     #[test]
-    fn a_gap_or_incomparable_lines_never_claim_action() {
-        let mut t = Tracker::default();
-        let current = work(&[lines(2, 5)]);
-        let mut different_base = current.clone();
-        different_base.base = "changed".into();
-        let mut uncertain = current.clone();
-        uncertain.files.insert(PATH.into(), None);
-        for next in [different_base, uncertain, work(&[lines(2, 3)])] {
-            t.wake(&signal(Advice::Resume, 4), &current);
-            assert_eq!(t.observe(&next), [(4, Event::Unknown)]);
+    fn a_yield_is_cleared_though_the_session_moved() {
+        let mut session = told(Advice::Yield, &disputed());
+        session.sees([elsewhere()]);
+        let cleared = session.wake(&signal(Advice::Resume, 2), &elsewhere());
+        assert_eq!(cleared, [(1, Event::YieldCleared)]);
+    }
+
+    #[test]
+    fn returning_to_the_lines_resumes_and_staying_away_does_not() {
+        let mut session = told(Advice::Yield, &disputed());
+        session.sees([elsewhere()]);
+        session.wake(&signal(Advice::Resume, 2), &elsewhere());
+        let resumed = vec![(2, Event::Resumed), (1, Event::Resumed)];
+        let seen = session.sees([elsewhere(), disputed()]);
+        assert_eq!(seen, [vec![], resumed]);
+    }
+
+    #[test]
+    fn work_that_cannot_be_compared_claims_no_action() {
+        for next in [disputed().on("changed"), editing(Unknown), editing(2..=3)] {
+            let seen = told(Advice::Resume, &disputed()).sees([next]);
+            assert_eq!(seen, [[(1, Event::Unknown)]]);
         }
-        let mut possible = signal(Advice::Possible, 5);
+    }
+
+    #[test]
+    fn advice_that_names_no_lines_claims_no_action() {
+        let mut possible = signal(Advice::Possible, 1);
         possible.lines = None;
-        t.wake(&possible, &current);
-        assert_eq!(t.observe(&work(&[])), [(5, Event::Unknown)]);
-        t.wake(&signal(Advice::Yield, 6), &current);
-        assert_eq!(rows(t.gap()), [(6, Event::Unknown)]);
-        assert!(t.gap().is_empty());
-        assert!(t.observe(&work(&[])).is_empty());
+        let mut session = Tracker::default();
+        session.wake(&possible, &disputed());
+        assert_eq!(session.sees([work()]), [[(1, Event::Unknown)]]);
     }
 
     #[test]
-    fn later_advice_replaces_a_watch_and_never_exports_identifiers() {
-        let mut t = Tracker::default();
-        let before = work(&[]);
-        t.wake(&signal(Advice::Continue, 1), &before);
-        assert_eq!(
-            t.wake(&signal(Advice::Resume, 2), &before),
-            [(1, Event::Superseded)]
-        );
-        t.wake(&signal(Advice::Note, 3), &before);
-        let result = t.observe(&work(&[lines(2, 2)]));
-        assert_eq!(
-            serde_json::to_string(&result).unwrap(),
-            r#"[[2,"resumed"]]"#
-        );
+    fn a_gap_ends_what_was_followed() {
+        let mut session = told(Advice::Yield, &disputed());
+        let [first, second] = [(); 2].map(|()| rows(session.gap()));
+        assert_eq!([first, second], [vec![(1, Event::Unknown)], vec![]]);
+        assert_eq!(session.sees([work()]), [[]]);
     }
 
     #[test]
-    fn a_yield_is_followed_past_the_first_move_until_later_advice() {
-        let mut t = Tracker::default();
-        let original = work(&[lines(2, 5)]);
-        t.wake(&signal(Advice::Yield, 1), &original);
-        for (next, expected) in [
-            (work(&[lines(2, 5), lines(8, 9)]), &[(1, Event::Moved)][..]),
-            (work(&[lines(2, 5), lines(8, 10)]), &[]),
-            (work(&[lines(2, 6)]), &[]),
-            (work(&[]), &[]),
-            (original.clone(), &[(1, Event::EditedAgain)]),
-            (work(&[]), &[]),
+    fn later_advice_replaces_what_was_followed() {
+        for (first, second) in [
+            (Advice::Continue, Advice::Resume),
+            (Advice::Yield, Advice::Yield),
         ] {
-            assert_eq!(t.observe(&next), expected);
+            let mut session = told(first, &work());
+            let replaced = session.wake(&signal(second, 2), &work());
+            assert_eq!(replaced, [(1, Event::Superseded)], "{first:?}");
         }
-        // Already edited again. Only its clearance is still of interest.
-        assert_eq!(
-            t.wake(&signal(Advice::Resume, 2), &original),
-            [(1, Event::YieldCleared)]
-        );
-        assert_eq!(rows(t.gap()), [(2, Event::Unknown), (1, Event::Unknown)]);
-        assert!(t.pending.is_empty());
-        t.wake(&signal(Advice::Yield, 3), &original);
-        assert_eq!(
-            t.wake(&signal(Advice::Yield, 4), &original),
-            [(3, Event::Superseded)]
-        );
     }
 
     #[test]
-    fn same_hunk_changes_require_comparable_local_evidence() {
-        #[derive(PartialEq, Eq)]
-        struct Opaque(u8);
-        let work = work(&[lines(2, 5)]);
-        let mut t = Tracker::<Opaque>::default();
-        for (advice, expected) in [
+    fn a_note_replaces_nothing_and_no_identifier_is_exported() {
+        let mut session = told(Advice::Resume, &work());
+        session.wake(&signal(Advice::Note, 2), &work());
+        let seen = serde_json::to_string(&session.sees([editing(2..=2)])).unwrap();
+        assert_eq!(seen, r#"[[[1,"resumed"]]]"#);
+    }
+
+    #[test]
+    fn a_yield_is_followed_past_the_first_move() {
+        let seen = told(Advice::Yield, &disputed()).sees([
+            editing([2..=5, 8..=9]),
+            editing([2..=5, 8..=10]),
+            editing(2..=6),
+            work(),
+            disputed(),
+            work(),
+        ]);
+        let (moved, again) = (vec![(1, Event::Moved)], vec![(1, Event::EditedAgain)]);
+        assert_eq!(seen, [moved, vec![], vec![], vec![], again, vec![]]);
+    }
+
+    #[test]
+    fn a_yield_edited_again_waits_only_for_its_clearance() {
+        let mut session = told(Advice::Yield, &disputed());
+        session.sees([elsewhere(), disputed()]);
+        let cleared = session.wake(&signal(Advice::Resume, 2), &disputed());
+        let left = rows(session.gap());
+        assert_eq!(cleared, [(1, Event::YieldCleared)]);
+        assert_eq!(left, [(2, Event::Unknown), (1, Event::Unknown)]);
+        assert!(session.pending.is_empty());
+    }
+
+    /// Other text on the disputed lines, for a look at them and no others.
+    #[derive(PartialEq, Eq)]
+    struct Text(u8);
+
+    fn reads(text: u8) -> impl Fn(&str, &str, Lines) -> Option<Text> {
+        move |base, path, range| {
+            ((base, path, range) == ("main", FILE, lines(2..=5))).then_some(Text(text))
+        }
+    }
+
+    #[test]
+    fn a_change_within_the_same_lines_shows_in_their_text() {
+        for (advice, event) in [
             (Advice::Continue, Event::EditedAgain),
             (Advice::Resume, Event::Resumed),
         ] {
-            t.wake_with(&signal(advice, 7), 7, &work, |_, _, _| Some(Opaque(1)));
-            assert!(t.observe_with(&work, |_, _, _| Some(Opaque(1))).is_empty());
-            let actual = t.observe_with(&work, |base, path, range| {
-                assert_eq!((base, path, range), (work.base.as_str(), PATH, lines(2, 5)));
-                Some(Opaque(2))
-            });
-            assert_eq!(rows(actual), [(7, expected)]);
+            let mut session = Tracker::default();
+            session.wake_with(&signal(advice, 1), 1, &disputed(), reads(1));
+            let seen = [1, 2].map(|text| rows(session.observe_with(&disputed(), reads(text))));
+            assert_eq!(seen, [vec![], vec![(1, event)]]);
         }
-        t.wake_with(&signal(Advice::Resume, 8), 8, &work, |_, _, _| {
-            Some(Opaque(1))
-        });
-        assert_eq!(
-            rows(t.observe_with(&work, |_, _, _| None)),
-            [(8, Event::Unknown)]
-        );
+    }
+
+    #[test]
+    fn text_that_can_no_longer_be_read_claims_no_action() {
+        let mut session = Tracker::default();
+        session.wake_with(&signal(Advice::Resume, 1), 1, &disputed(), reads(1));
+        let seen = rows(session.observe_with(&disputed(), |_, _, _| None));
+        assert_eq!(seen, [(1, Event::Unknown)]);
     }
 }

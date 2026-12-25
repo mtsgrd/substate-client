@@ -111,32 +111,46 @@ mod worktrees {
     include!("../../../tests/fixtures/worktrees.rs");
 }
 
-#[test]
-fn checkout_id_survives_aliases_and_branch_changes_but_separates_linked_trees() {
-    use worktrees::{Repo, git};
-    let repo = Repo::new();
-    let main = checkout_session(&repo.main, None, None).unwrap();
-    let linked = checkout_session(&repo.linked, None, None).unwrap();
-    assert_ne!(main, linked);
-    let runs = ["one", "two"].map(|run| checkout_session(&repo.main, Some(run), None).unwrap());
-    assert_ne!(runs[0], runs[1]);
-    assert!(!runs.contains(&main));
-    let agents = ["one", "two"].map(|id| checkout_session(&repo.main, None, Some(id)).unwrap());
-    assert_ne!(agents[0], agents[1]);
-    assert!(!agents.contains(&main) && !agents.contains(&runs[0]));
-    let suffix = linked.0.strip_prefix("auto-").unwrap();
-    assert!(substate_protocol::is_object_id(suffix));
+#[cfg(test)]
+fn own(root: &std::path::Path) -> SessionId {
+    checkout_session(root, None, None).unwrap()
+}
 
+#[test]
+fn each_worktree_run_and_agent_has_a_session_of_its_own() {
+    let repo = worktrees::Repo::new();
+    let mut ids = vec![own(&repo.main), own(&repo.linked)];
+    for name in ["one", "two"] {
+        ids.push(checkout_session(&repo.main, Some(name), None).unwrap());
+        ids.push(checkout_session(&repo.main, None, Some(name)).unwrap());
+    }
+    let distinct = std::collections::BTreeSet::from_iter(&ids);
+    assert_eq!(distinct.len(), ids.len());
+}
+
+#[test]
+fn a_checkouts_session_says_nothing_of_it() {
+    let id = own(&worktrees::Repo::new().linked);
+    let suffix = id.0.strip_prefix("auto-").unwrap();
+    assert!(substate_protocol::is_object_id(suffix));
+}
+
+#[test]
+fn a_checkouts_session_is_the_same_through_an_alias() {
+    let repo = worktrees::Repo::new();
     let alias = repo.main.join("private-alias");
     std::os::unix::fs::symlink(&repo.linked, &alias).unwrap();
-    assert_eq!(
-        linked,
-        checkout_session(&alias.join("src"), None, None).unwrap()
-    );
-    git(&repo.linked, &["switch", "--detach", &repo.base]);
-    assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
-    git(&repo.linked, &["switch", "-c", "private-branch"]);
-    assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
+    assert_eq!(own(&alias.join("src")), own(&repo.linked));
+}
+
+#[test]
+fn a_checkouts_session_is_the_same_on_any_branch() {
+    let repo = worktrees::Repo::new();
+    let before = own(&repo.linked);
+    for to in [["--detach", &repo.base], ["-c", "private-branch"]] {
+        worktrees::git(&repo.linked, &[&["switch"], &to[..]].concat());
+        assert_eq!(own(&repo.linked), before);
+    }
 }
 
 #[test]

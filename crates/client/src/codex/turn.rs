@@ -235,21 +235,28 @@ impl Changes {
     }
 }
 
+#[cfg(test)]
+fn ended(id: &Value, at: &Value) -> Value {
+    json!({"id":id, "itemsView":"notLoaded", "status":"completed", "completedAt":at})
+}
+
 #[test]
 fn only_a_new_completion_can_retry_a_rejected_reminder() {
-    let mut turn = json!({
-        "id":"a", "itemsView":"notLoaded", "status":"completed", "completedAt":123,
-    });
+    let turn = ended(&json!("a"), &json!(123));
+    let rejected = completion(&turn, None).unwrap();
+    for (id, at, retried) in [
+        (json!("a"), json!(123), None),
+        (json!("a"), json!(124), None),
+        (json!("b"), Value::Null, None),
+        (json!("b"), json!(123), Some(json!("b"))),
+    ] {
+        assert_eq!(completion(&ended(&id, &at), Some(&rejected)), retried);
+    }
+}
+
+#[test]
+fn a_turn_without_an_id_is_known_by_its_completion() {
+    let turn = ended(&Value::Null, &json!(123));
     let rejected = completion(&turn, None).unwrap();
     assert_eq!(completion(&turn, Some(&rejected)), None);
-    turn["completedAt"] = json!(124);
-    assert_eq!(completion(&turn, Some(&rejected)), None);
-    turn["id"] = json!("b");
-    turn["completedAt"] = Value::Null;
-    assert_eq!(completion(&turn, Some(&rejected)), None);
-    turn["completedAt"] = json!(123);
-    assert_eq!(completion(&turn, Some(&rejected)), Some(json!("b")));
-    turn["id"] = Value::Null;
-    let fallback = completion(&turn, None).unwrap();
-    assert_eq!(completion(&turn, Some(&fallback)), None);
 }

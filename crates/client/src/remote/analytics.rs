@@ -201,35 +201,46 @@ mod tests {
     fn a_home_keeps_one_private_install_value() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let first = install(home.path()).unwrap();
-        assert_eq!(install(home.path()), Some(first));
-        let file = home.path().join(INSTALL);
-        assert_eq!(
-            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        // Removing the file is how a person resets it.
-        fs::remove_file(&file).unwrap();
-        assert_ne!(install(home.path()), Some(first));
-        // A file that is not such a value is never sent or replaced.
-        fs::write(&file, b"short").unwrap();
-        assert_eq!(install(home.path()), None);
+        let [first, second] = [(); 2].map(|()| install(home.path()).unwrap());
+        let file = fs::metadata(home.path().join(INSTALL)).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]
-    fn a_home_counts_under_its_account_until_another_login() {
+    fn removing_the_file_resets_the_value() {
         let home = tempfile::tempdir().unwrap();
-        let home = home.path();
-        let own = identity(home).unwrap();
-        assert_eq!(Some(own), install(home));
-        let account = home.join(KEPT_ACCOUNT);
-        assert_eq!(keep(&account, [7; 16]), Some([7; 16]));
-        // The first value kept wins, and the install's own stays beside it.
-        assert_eq!(keep(&account, [8; 16]), Some([7; 16]));
-        assert_eq!(identity(home), Some([7; 16]));
-        assert_eq!(install(home), Some(own));
-        forget_account(home);
-        assert_eq!(identity(home), Some(own));
+        let first = install(home.path()).unwrap();
+        fs::remove_file(home.path().join(INSTALL)).unwrap();
+        assert_ne!(install(home.path()).unwrap(), first);
+    }
+
+    #[test]
+    fn a_file_that_holds_no_such_value_is_never_sent_or_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(INSTALL);
+        fs::write(&file, b"short").unwrap();
+        assert_eq!(install(home.path()), None);
+        assert_eq!(fs::read(file).unwrap(), b"short");
+    }
+
+    #[test]
+    fn a_home_counts_under_the_first_account_kept_beside_its_own_value() {
+        let home = tempfile::tempdir().unwrap();
+        let own = identity(home.path());
+        let kept = [7, 8].map(|n| keep(&home.path().join(KEPT_ACCOUNT), [n; 16]));
+        assert_eq!(kept, [Some([7; 16]); 2]);
+        assert_eq!(identity(home.path()), Some([7; 16]));
+        assert_eq!(install(home.path()), own);
+    }
+
+    #[test]
+    fn a_home_counts_under_its_own_value_after_another_login() {
+        let home = tempfile::tempdir().unwrap();
+        let own = install(home.path());
+        keep(&home.path().join(KEPT_ACCOUNT), [7; 16]);
+        forget_account(home.path());
+        assert_eq!(identity(home.path()), own);
     }
 
     #[test]

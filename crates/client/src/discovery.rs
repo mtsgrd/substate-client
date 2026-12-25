@@ -382,29 +382,41 @@ jobs:
         );
     }
 
-    #[test]
-    fn reads_only_committed_blobs_and_suppresses_duplicate_publishers() {
+    /// A repository that holds these workflows, staged.
+    fn staged(workflows: &[(&str, &str)]) -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let workflows = root.join(".github/workflows");
-        fs::create_dir_all(&workflows).unwrap();
-        command(root, &["init"]);
-        let preview = workflows.join("preview.yml");
-        fs::write(&preview, WORKFLOW).unwrap();
-        command(root, &["add", "."]);
-        assert!(suggestion(root).is_none());
-        command(root, &["commit", "-m", "fixture"]);
-        fs::write(&preview, "not the committed content").unwrap();
-        let duplicate = workflows.join("other.yaml");
-        fs::write(&duplicate, WORKFLOW).unwrap();
-        let message = suggestion(root).unwrap();
+        command(temp.path(), &["init"]);
+        write(temp.path(), workflows);
+        command(temp.path(), &["add", "."]);
+        temp
+    }
+
+    fn write(root: &Path, workflows: &[(&str, &str)]) {
+        let dir = root.join(".github/workflows");
+        fs::create_dir_all(&dir).unwrap();
+        for (name, text) in workflows {
+            fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_what_is_committed_is_read() {
+        let repo = staged(&[("preview.yml", WORKFLOW)]);
+        let before = suggestion(repo.path());
+        command(repo.path(), &["commit", "-m", "fixture"]);
+        let later = [("preview.yml", "not committed"), ("other.yaml", WORKFLOW)];
+        write(repo.path(), &later);
+        let message = suggestion(repo.path()).unwrap();
+        assert_eq!(before, None);
         assert!(message.contains("preview → login") && message.ends_with(REVIEW));
-        command(root, &["add", ".github/workflows/other.yaml"]);
-        command(root, &["commit", "-m", "ambiguous"]);
-        assert!(suggestion(root).is_none());
-        fs::write(&duplicate, "#".repeat(33 * 1024)).unwrap();
-        command(root, &["add", ".github/workflows/other.yaml"]);
-        command(root, &["commit", "-m", "oversize"]);
-        assert!(suggestion(root).is_none());
+    }
+
+    #[test]
+    fn a_second_publisher_or_an_oversize_workflow_suggests_nothing() {
+        for other in [WORKFLOW, &"#".repeat(33 * 1024)] {
+            let repo = staged(&[("preview.yml", WORKFLOW), ("other.yaml", other)]);
+            command(repo.path(), &["commit", "-m", "fixture"]);
+            assert_eq!(suggestion(repo.path()), None);
+        }
     }
 }

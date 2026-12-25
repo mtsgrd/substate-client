@@ -408,16 +408,27 @@ impl Drop for Bound {
     }
 }
 
+#[cfg(test)]
+fn taken(home: &Home) -> bool {
+    matches!(home.bind(), Err(e) if e.kind() == ErrorKind::WouldBlock)
+}
+
+#[test]
+fn a_home_has_one_owner_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::open(dir.path().join("home")).unwrap();
+    let _bound = home.bind().unwrap();
+    assert!(taken(&home));
+}
+
 #[test]
 fn restart_while_a_child_still_has_the_owner_descriptor() {
     let dir = tempfile::tempdir().unwrap();
     let home = Home::open(dir.path().join("home")).unwrap();
     let bound = home.bind().unwrap();
     let inherited = bound.owner.try_clone().unwrap();
-    assert!(matches!(home.bind(), Err(e) if e.kind() == ErrorKind::WouldBlock));
     drop(bound);
-    let restarted = home.bind().unwrap();
+    let _restarted = home.bind().unwrap();
     drop(inherited);
-    assert!(matches!(home.bind(), Err(e) if e.kind() == ErrorKind::WouldBlock));
-    drop(restarted);
+    assert!(taken(&home));
 }

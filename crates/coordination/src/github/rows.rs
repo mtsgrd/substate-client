@@ -19,8 +19,9 @@ pub struct Rows {
 pub struct Branch {
     pub head: Option<String>,
     pub position: u64,
-    /// As JSON, each commit pushed with its checks.
+    /// As JSON, each of the latest commits pushed with its checks.
     pub pushes: String,
+    /// The latest last.
     pub superseded: Vec<String>,
 }
 
@@ -43,7 +44,7 @@ impl State {
                 head: branch.head.clone(),
                 position: branch.position,
                 pushes: serde_json::to_string(&branch.pushes)?,
-                superseded: branch.superseded.iter().cloned().collect(),
+                superseded: branch.superseded.clone(),
             };
             Ok((name.clone(), row))
         });
@@ -76,7 +77,7 @@ impl State {
                 head: row.head.clone(),
                 position: row.position,
                 pushes: serde_json::from_str(&row.pushes)?,
-                superseded: row.superseded.iter().cloned().collect(),
+                superseded: row.superseded.clone(),
             };
             Ok((name.clone(), branch))
         });

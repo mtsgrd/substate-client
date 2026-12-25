@@ -172,8 +172,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn a_store_is_the_same_after_its_rows_are_read_back() {
+    /// A store with something in every field.
+    fn store() -> Store {
         let source = json!({"kind": "session", "id": "a", "at": 1});
         let saved = json!({
             "entries": {
@@ -199,13 +199,21 @@ mod tests {
             "landed": {"b": ["2", "1"]},
             "position": 0,
         });
-        let store: Store = serde_json::from_value(saved).unwrap();
-        let rows = store.rows().unwrap();
-        assert!(rows.keys["gone"].cleared && !rows.keys["deploy/web"].cleared);
-        assert_eq!(rows.wakes.len(), 4);
+        serde_json::from_value(saved).unwrap()
+    }
+
+    #[test]
+    fn rows_say_what_the_database_looks_keys_up_by() {
+        let rows = store().rows().unwrap();
+        let cleared = ["gone", "deploy/web"].map(|key| rows.keys[key].cleared);
+        assert_eq!((cleared, rows.wakes.len()), ([true, false], 4));
         assert_eq!(rows.landed["b"], ["2", "1"]);
-        let back = Store::from_rows(&rows).unwrap();
-        let json = |store| serde_json::to_value(store).unwrap();
-        assert_eq!(json(back), json(store));
+    }
+
+    #[test]
+    fn a_store_is_the_same_after_its_rows_are_read_back() {
+        let back = Store::from_rows(&store().rows().unwrap()).unwrap();
+        let [back, store] = [back, store()].map(|store| serde_json::to_value(store).unwrap());
+        assert_eq!(back, store);
     }
 }

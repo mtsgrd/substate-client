@@ -93,80 +93,99 @@ impl Coordinator {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::testing::{lines, working_set};
-    use substate_protocol::{ReportId, WorkingSet};
+    use super::Tally;
+    use crate::testing::{Team, team};
+    use substate_protocol::WorkingSet;
+    use substate_testkit::{Work, pushed, sha};
 
-    const NONE: Tally = Tally {
-        shared: 0,
-        picked: 0,
-        independent: 0,
-        unattributed: 0,
-        incomparable: 0,
-        decisions: 0,
-    };
+    /// `one` committed the file, and only what follows is counted.
+    fn after_one() -> Team {
+        team().commits("one", 'a', 1..=3).uncounted()
+    }
 
-    fn work(base: &str, commit: Option<char>) -> WorkingSet {
-        let files = [("a".to_owned(), Some(vec![lines(1, 3)]))].into();
-        WorkingSet {
-            pushed: true,
-            origins: commit
-                .map(|c| ("a".to_owned(), c.to_string().repeat(40)))
-                .into_iter()
-                .collect(),
-            ..working_set("r", base, files)
-        }
+    /// `two` holds `one`'s commit under another ID, as cherry-picked.
+    fn picked(team: Team) -> Team {
+        let copy = WorkingSet {
+            cherry_picks: [(sha('b'), sha('a'))].into(),
+            ..pushed(1..=3).committed('b')
+        };
+        team.reports("two", copy)
     }
 
     #[test]
-    fn copied_work_stays_quiet_until_an_independent_edit() {
-        let (one, two) = (SessionId("one".into()), SessionId("two".into()));
-        let mut c = Coordinator::default();
-        c.apply(&one, 1, work("base", Some('a')));
-        let mut copy = work("base", Some('b'));
-        copy.cherry_picks.insert("b".repeat(40), "a".repeat(40));
-        assert!(c.apply(&two, 2, copy.clone()).is_empty());
-        assert_eq!(c.take_tally(), Tally { picked: 1, ..NONE });
-        assert!(c.apply(&two, 3, copy).is_empty());
-        assert_eq!(c.take_tally(), NONE);
-        assert_eq!(c.apply(&two, 4, work("base", None)).len(), 2);
-        assert_eq!(c.take_tally().unattributed, 1);
+    fn a_cherry_picked_commit_is_quiet_and_counted_once() {
+        let once = picked(after_one());
+        assert_eq!(once.told(), []);
+        assert_eq!(
+            once.clone().tally(),
+            Tally {
+                picked: 1,
+                ..Tally::default()
+            }
+        );
+        assert_eq!(picked(once.uncounted()).tally(), Tally::default());
     }
 
     #[test]
-    fn evidence_is_counted_by_kind_once_per_change() {
-        let (one, two) = (SessionId("1".into()), SessionId("2".into()));
-        let mut c = Coordinator::default();
-        c.apply(&one, 1, work("base", Some('a')));
-        for (position, next, expected) in [
-            (2, work("base", Some('a')), Tally { shared: 1, ..NONE }),
-            (3, work("base", Some('a')), NONE),
+    fn an_edit_to_a_cherry_picked_commit_competes() {
+        let edited = picked(after_one()).uncounted().pushes("two", 1..=3);
+        assert_eq!(edited.told().len(), 2);
+        assert_eq!(edited.tally().unattributed, 1);
+    }
+
+    #[test]
+    fn evidence_is_counted_by_kind() {
+        let none = Tally::default();
+        for (work, kind) in [
+            (pushed(1..=3).committed('a'), Tally { shared: 1, ..none }),
             (
-                4,
-                work("base", Some('b')),
+                pushed(1..=3).committed('b'),
                 Tally {
                     independent: 1,
                     decisions: 2,
-                    ..NONE
+                    ..none
                 },
             ),
-            // The same overlap with weaker evidence. No new advice.
             (
-                5,
-                work("base", None),
+                pushed(1..=3),
                 Tally {
                     unattributed: 1,
-                    ..NONE
+                    decisions: 2,
+                    ..none
+                },
+            ),
+            (
+                pushed(1..=3).on("other"),
+                Tally {
+                    incomparable: 1,
+                    decisions: 2,
+                    ..none
                 },
             ),
         ] {
-            c.take_tally();
-            c.apply(&two, position, next);
-            assert_eq!(c.take_tally(), expected, "{position}");
+            assert_eq!(after_one().reports("two", work).tally(), kind);
         }
-        c.apply(&two, 6, work("other", None));
-        assert_eq!(c.take_tally().incomparable, 1);
-        c.expire(&two, 7, ReportId("end".into()));
-        assert_eq!(c.take_tally().incomparable, 0);
+    }
+
+    #[test]
+    fn evidence_is_counted_once_per_change() {
+        let shared = after_one().commits("two", 'a', 1..=3).uncounted();
+        assert_eq!(shared.commits("two", 'a', 1..=3).tally(), Tally::default());
+    }
+
+    #[test]
+    fn weaker_evidence_of_the_same_overlap_is_no_new_decision() {
+        let independent = after_one().commits("two", 'b', 1..=3).uncounted();
+        let weaker = Tally {
+            unattributed: 1,
+            ..Tally::default()
+        };
+        assert_eq!(independent.pushes("two", 1..=3).tally(), weaker);
+    }
+
+    #[test]
+    fn leaving_counts_no_evidence() {
+        let other = after_one().reports("two", pushed(1..=3).on("other"));
+        assert_eq!(other.uncounted().leaves("two").tally().incomparable, 0);
     }
 }

@@ -355,19 +355,25 @@ fn show(service: &Service, comments: &[(&Comment, Option<&str>)]) -> io::Result<
 }
 
 #[test]
-fn a_target_is_a_path_with_lines_or_a_comment() {
-    let lines = |start: u32, end: u32| {
-        Some(Lines {
-            start: start.try_into().unwrap(),
-            end: end.try_into().unwrap(),
-        })
-    };
-    assert_eq!(target("src/a.ts:3-9").unwrap(), ("src/a.ts", lines(3, 9)));
-    assert_eq!(target("src/a.ts:3").unwrap(), ("src/a.ts", lines(3, 3)));
-    assert_eq!(target("src/a:b.ts").unwrap(), ("src/a:b.ts", None));
+fn a_target_is_a_path_and_maybe_its_lines() {
+    use substate_testkit::lines;
+    for (text, expected) in [
+        ("src/a.ts:3-9", ("src/a.ts", Some(lines(3..=9)))),
+        ("src/a.ts:3", ("src/a.ts", Some(lines(3..=3)))),
+        ("src/a:b.ts", ("src/a:b.ts", None)),
+    ] {
+        assert_eq!(target(text).unwrap(), expected);
+    }
     assert!(target("src/a.ts:9-3").is_err() && target("src/a.ts:0").is_err());
-    assert_eq!(number("c41"), Some(41));
-    assert_eq!(number("config"), None);
+}
+
+#[test]
+fn a_comment_is_named_by_its_number() {
+    assert_eq!(["c41", "config"].map(number), [Some(41), None]);
+}
+
+#[test]
+fn a_comment_stays_for_days_or_until_its_branch_lands() {
     assert_eq!(until("7d").unwrap(), Until::Days(7));
     assert_eq!(until("landed").unwrap(), Until::Landed);
     assert!(until("7").is_err());

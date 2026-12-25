@@ -144,10 +144,10 @@ fn failed_attempts_share_a_batch_and_only_its_own_cursor_can_cover_it() {
     expect(&out, "... still unconfirmed", "2 of 4 (50%)");
 }
 
-#[test]
-fn delivery_keeps_folded_failed_and_unfinished_work_apart() {
+/// One batch printed late in a second one, and a third never printed.
+fn deliveries() -> String {
     use Event::*;
-    let text = timeline(
+    report(&[&timeline(
         1,
         Mode::SubstateOnly,
         &[
@@ -164,26 +164,38 @@ fn delivery_keeps_folded_failed_and_unfinished_work_apart() {
             (1300, 2, 2, 2, Acknowledged),
             (2000, 3, 3, 3, Expected),
         ],
-    );
-    let out = report(&[&text]);
+    )])
+}
+
+#[test]
+fn delivery_keeps_folded_failed_and_unfinished_work_apart() {
+    let out = deliveries();
     expect(&out, "batches first seen by the client", "3");
     expect(&out, "... with no local change at that position", "1");
     expect(&out, "printed at that position", "1 of 3 (33%)");
     expect(&out, "... or folded into a later batch", "1");
     expect(&out, "never confirmed printed", "1 of 3 (33%)");
+}
+
+#[test]
+fn a_failed_offer_counts_against_confirmed_output() {
+    let out = deliveries();
     expect(&out, "output confirmed per offer", "1 of 2 (50%)");
     expect(&out, "offers that failed", "1");
-    expect(
-        &out,
-        "time: change to first seen",
-        "n=2 p50 0.100s p90 0.200s max 0.200s, no end seen 0",
-    );
-    expect(
-        &out,
-        "time: first seen to printed",
-        "n=2 p50 0.300s p90 1.000s max 1.000s, no end seen 1",
-    );
-    expect(&out, "all service counters", "not recorded");
+}
+
+#[test]
+fn delivery_times_say_how_many_have_no_end() {
+    let out = deliveries();
+    let seen = "n=2 p50 0.100s p90 0.200s max 0.200s, no end seen 0";
+    let printed = "n=2 p50 0.300s p90 1.000s max 1.000s, no end seen 1";
+    expect(&out, "time: change to first seen", seen);
+    expect(&out, "time: first seen to printed", printed);
+}
+
+#[test]
+fn a_report_without_the_services_counters_says_so() {
+    expect(&deliveries(), "all service counters", "not recorded");
 }
 
 fn mixed_yield_report() -> String {
@@ -317,81 +329,79 @@ fn connections_pair_only_within_one_run() {
     );
 }
 
-#[test]
-fn service_presence_uses_only_the_latest_snapshot_and_honours_missing_counters() {
-    let snapshot = |started_ms, counters| {
-        serde_json::to_string(&Totals {
-            mode: Mode::Hosted,
-            started_ms,
-            elapsed_ms: 20,
-            counters,
-            timings: Default::default(),
-        })
-        .unwrap()
+/// The service's counters as it wrote them in one run.
+fn snapshot(started_ms: u64, counters: &[(Counter, u64)]) -> String {
+    let totals = Totals {
+        mode: Mode::Hosted,
+        started_ms,
+        elapsed_ms: 20,
+        counters: counters.iter().copied().collect(),
+        timings: Default::default(),
     };
-    let legacy = snapshot(1, [(Counter::PairGranted, 2)].into());
-    let old = snapshot(
-        2,
-        [
-            (Counter::ConnectedSessions, 4),
-            (Counter::PairedSessionConnected, 3),
-        ]
-        .into(),
-    );
-    let new = snapshot(
-        3,
-        [
-            (Counter::ConnectedSessions, 0),
-            (Counter::PairedSessionConnected, 1),
-        ]
-        .into(),
-    );
-    let latest = "connected sessions at latest snapshot";
-    let paired = "paired sessions first connected";
-    let out = report(&[&new, &old]);
-    expect(&out, latest, "0");
-    expect(&out, paired, "4");
-    let out = report(&[&legacy]);
-    expect(&out, latest, "not recorded");
-    expect(&out, paired, "not recorded");
-    let out = report(&[&legacy, &old, &new]);
-    expect(&out, latest, "0");
-    expect(&out, paired, "4 (2 of 3 runs recorded)");
+    serde_json::to_string(&totals).unwrap()
 }
 
 #[test]
-fn synthetic_runs_stay_separate_and_unreadable_rows_are_counted() {
+fn service_presence_is_the_latest_snapshots_and_misses_no_run() {
+    let legacy = snapshot(1, &[(Counter::PairGranted, 2)]);
+    let presence = |started, connected, paired| {
+        let counters = [
+            (Counter::ConnectedSessions, connected),
+            (Counter::PairedSessionConnected, paired),
+        ];
+        snapshot(started, &counters)
+    };
+    let (old, new) = (presence(2, 4, 3), presence(3, 0, 1));
+    for (runs, latest, paired) in [
+        (&[&new, &old][..], "0", "4"),
+        (&[&legacy], "not recorded", "not recorded"),
+        (&[&legacy, &old, &new], "0", "4 (2 of 3 runs recorded)"),
+    ] {
+        let out = report(&runs.iter().map(|run| run.as_str()).collect::<Vec<_>>());
+        expect(&out, "connected sessions at latest snapshot", latest);
+        expect(&out, "paired sessions first connected", paired);
+    }
+}
+
+/// What a fixture's service counted.
+fn synthetic() -> String {
+    let empty = || vec![0; BUCKETS.len() + 1];
     let mut totals = Totals {
         mode: Mode::Fixture,
         started_ms: 1,
         elapsed_ms: 2,
         counters: Counter::ALL.iter().map(|&c| (c, 0)).collect(),
-        timings: Timing::ALL
-            .iter()
-            .map(|&t| (t, vec![0; BUCKETS.len() + 1]))
-            .collect(),
+        timings: Timing::ALL.iter().map(|&t| (t, empty())).collect(),
     };
     totals.counters.insert(Counter::SharedHistory, 3);
     totals.counters.insert(Counter::IndependentCommits, 1);
-    totals.timings.insert(Timing::Request, {
-        let mut slots = vec![0; BUCKETS.len() + 1];
-        (slots[3], slots[BUCKETS.len()]) = (9, 1);
-        slots
-    });
-    let totals = serde_json::to_string(&totals).unwrap();
-    let real = timeline(1, Mode::SubstateOnly, &[(0, 1, 1, 1, Event::Changed)]);
-    let smoke = timeline(2, Mode::HostedSmoke, &[(0, 1, 1, 1, Event::Changed)]);
+    let mut requests = empty();
+    (requests[3], requests[BUCKETS.len()]) = (9, 1);
+    totals.timings.insert(Timing::Request, requests);
+    serde_json::to_string(&totals).unwrap()
+}
+
+#[test]
+fn a_fixtures_counters_and_timings_are_reported() {
+    let (out, handling) = (report(&[&synthetic()]), "handling: session request");
+    expect(&out, "... suppressed: one shared commit", "3 of 4 (75%)");
+    expect(&out, handling, "n=10 p50 <=10ms p90 <=10ms max >5000ms");
+}
+
+#[test]
+fn synthetic_runs_stay_separate_from_real_ones() {
+    let run = |started, mode| timeline(started, mode, &[(0, 1, 1, 1, Event::Changed)]);
+    let (real, smoke) = (run(1, Mode::SubstateOnly), run(2, Mode::HostedSmoke));
+    let out = report(&[&real, &smoke, &synthetic()]);
+    let (before, checks) = out.split_once("Fixtures and automated checks").unwrap();
+    let sections = out.split("\n\n").filter(|s| s.contains("rows"));
+    assert_eq!(sections.count(), 3, "{out}");
+    assert!(checks.contains("shared commit"));
+    assert!(!before.contains("shared commit"));
+}
+
+#[test]
+fn unreadable_rows_are_counted() {
     let future = r#"{"mode":"substate_only","event":"invented"}"#;
-    let out = report(&[&real, &smoke, &totals, future]);
-    let sections: Vec<_> = out.split("\n\n").filter(|s| s.contains("rows")).collect();
-    assert_eq!(sections.len(), 3, "{out}");
-    let checks = &out[out.find("Fixtures and automated checks").unwrap()..];
-    expect(checks, "... suppressed: one shared commit", "3 of 4 (75%)");
-    expect(
-        checks,
-        "handling: session request",
-        "n=10 p50 <=10ms p90 <=10ms max >5000ms",
-    );
-    assert!(!out[..out.find("Fixtures").unwrap()].contains("shared commit"));
-    assert!(out.contains("1 lines could not be read"));
+    assert!(report(&[future]).contains("1 lines could not be read"));
 }

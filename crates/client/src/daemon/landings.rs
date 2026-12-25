@@ -38,17 +38,23 @@ mod tests {
         })
     }
 
-    #[test]
-    fn only_a_landing_the_session_lacks_wakes_it() {
-        let own = || told(Kind::Landed, "own");
-        let mut batch = Batch::told("a", 1, vec![own(), own()]);
+    /// What is left of landings at these heads for a session that has `own`.
+    fn left(heads: &[&str]) -> Batch {
+        let landings = heads.iter().map(|head| told(Kind::Landed, head)).collect();
+        let mut batch = Batch::told("a", 1, landings);
         drop_own(&mut batch, |commit| commit == "own");
-        assert!(batch.keys.is_empty());
+        batch
+    }
 
-        let others = told(Kind::Landed, "other");
-        let mut batch = Batch::told("a", 1, vec![own(), others.clone()]);
-        drop_own(&mut batch, |commit| commit == "own");
-        assert_eq!(batch, Batch::told("a", 1, vec![others]));
+    #[test]
+    fn a_landing_the_session_has_is_dropped_with_its_key() {
+        assert!(left(&["own", "own"]).keys.is_empty());
+    }
+
+    #[test]
+    fn a_landing_the_session_lacks_is_kept() {
+        let others = Batch::told("a", 1, vec![told(Kind::Landed, "other")]);
+        assert_eq!(left(&["own", "other"]), others);
     }
 
     #[test]

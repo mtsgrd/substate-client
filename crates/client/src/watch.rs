@@ -289,26 +289,25 @@ mod tests {
     }
 
     #[test]
-    fn a_cleared_key_prints_null_and_keeps_its_version() {
-        let key = "demo";
-        let mut r = record(1);
-        r.key = key.into();
-        r.value = Some(json!({"text":"first\nsecond","nested":[null,false]}));
-        let mut out = vec![];
-        emit(key, None, &mut out).unwrap();
-        emit(key, Some(&r), &mut out).unwrap();
-        r.version = 2;
-        r.value = None;
-        emit(key, Some(&r), &mut out).unwrap();
-        let rows: Vec<serde_json::Value> = std::str::from_utf8(&out)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(rows[0], json!({"key":key,"value":null,"version":0}));
-        assert_eq!(rows[1]["value"]["text"], "first\nsecond");
-        assert_eq!(rows[1]["detail"], "Published");
-        assert_eq!(rows[2]["version"], 2);
-        assert!(rows[2]["value"].is_null());
+    fn a_key_prints_its_value_on_one_line_and_null_once_cleared() {
+        let value = json!({"text":"first\nsecond","nested":[null,false]});
+        for (held, version) in [(None, 0), (Some(Some(value)), 1), (Some(None), 2)] {
+            let expected = json!([held.clone().flatten(), version]);
+            let held = held.map(|value| Record {
+                value,
+                ..record(version)
+            });
+            let mut out = vec![];
+            emit("demo", held.as_ref(), &mut out).unwrap();
+            let printed: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(json!([printed["value"], printed["version"]]), expected);
+            assert_eq!(out.iter().filter(|&&byte| byte == b'\n').count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_key_prints_what_its_writer_said_of_it() {
+        let printed = serde_json::to_value(project("demo", Some(&record(1)))).unwrap();
+        assert_eq!(printed["detail"], "Published");
     }
 }

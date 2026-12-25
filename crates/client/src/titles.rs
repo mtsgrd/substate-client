@@ -165,25 +165,34 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
     )
 }
 
+#[cfg(test)]
+fn set(title: &str) -> String {
+    serde_json::json!({"type":"custom-title","customTitle":title,"sessionId":"s"}).to_string()
+}
+
 #[test]
 fn the_latest_title_the_person_set_is_taken_and_no_other_line() {
     let ai = r#"{"type":"ai-title","aiTitle":"Written","sessionId":"s"}"#;
-    let set = |title: &str| {
-        serde_json::json!({"type":"custom-title","customTitle":title,"sessionId":"s"}).to_string()
-    };
-    let read = |lines: &[&str]| title(lines.join("\n").as_bytes());
     // A message that quotes a record is not one.
     let quoted = serde_json::json!({"type":"user","message":set("Quoted")}).to_string();
-    assert_eq!(read(&[&quoted]), None);
-    assert_eq!(read(&[ai, &quoted]).as_deref(), Some("Written"));
-    let (first, second) = (set("First"), set("Second\n  name"));
-    assert_eq!(
-        read(&[&first, &second, ai, "{\"type\":\"custom-title\",\"cus"]).as_deref(),
-        Some("Second name")
-    );
-    assert_eq!(read(&[&set(" ")]), None);
-    let long = "é".repeat(200);
-    assert_eq!(read(&[&set(&long)]), Some("é".repeat(120)));
+    let cut = r#"{"type":"custom-title","cus"#;
+    for (lines, expected) in [
+        (&[quoted.as_str()][..], None),
+        (&[ai, &quoted], Some("Written")),
+        (
+            &[&set("First"), &set("Second\n  name"), ai, cut],
+            Some("Second name"),
+        ),
+        (&[&set(" ")], None),
+    ] {
+        assert_eq!(title(lines.join("\n").as_bytes()).as_deref(), expected);
+    }
+}
+
+#[test]
+fn a_long_title_is_cut() {
+    let long = set(&"é".repeat(200));
+    assert_eq!(title(long.as_bytes()), Some("é".repeat(120)));
 }
 
 #[test]

@@ -37,68 +37,71 @@ mod tests {
         }
     }
 
-    fn proposal() -> (Plan, Candidate) {
+    /// What would be proposed, the commit it is for and the evidence for it.
+    struct Case {
+        plan: Plan,
+        head: &'static str,
+        source: Candidate,
+    }
+
+    fn case() -> Case {
         let row = report();
-        let source = Candidate {
-            path: row.path.clone(),
-            line: row.line,
-            key: Some(row.key.clone()),
-            kind: "status".into(),
-        };
-        (
-            Plan {
+        Case {
+            head: HEAD,
+            source: Candidate {
+                path: row.path.clone(),
+                line: row.line,
+                key: Some(row.key.clone()),
+                kind: "status".into(),
+            },
+            plan: Plan {
                 version: 1,
                 revision: HEAD.into(),
                 reports: vec![row],
             },
-            source,
-        )
+        }
+    }
+
+    /// Whether it is still accepted after this change.
+    fn accepted(change: impl FnOnce(&mut Case)) -> bool {
+        let mut case = case();
+        change(&mut case);
+        validate(&case.plan, case.head, &[case.source]).is_ok()
     }
 
     #[test]
     fn exact_current_evidence_only() {
-        let (plan, mut source) = proposal();
-        let check = |candidate: &Candidate| validate(&plan, HEAD, std::slice::from_ref(candidate));
-        check(&source).unwrap();
-        assert!(validate(&plan, "old", std::slice::from_ref(&source)).is_err());
-        source.line += 1;
-        assert!(check(&source).is_err());
-        source.line -= 1;
-        source.path = "other.sh".into();
-        assert!(check(&source).is_err());
-        source.path = report().path;
-        source.key = Some("deploy/api".into());
-        assert!(check(&source).is_err());
-        source.key = None;
-        assert!(check(&source).is_err());
+        assert!(accepted(|_| ()));
+        assert!(!accepted(|case| case.head = "old"));
+        assert!(!accepted(|case| case.source.line += 1));
+        assert!(!accepted(|case| case.source.path = "other.sh".into()));
+        assert!(!accepted(|case| case.source.key = Some("deploy/api".into())));
+        assert!(!accepted(|case| case.source.key = None));
     }
 
     #[test]
-    fn reject_invalid_even_when_a_source_matches() {
-        let (mut plan, source) = proposal();
-        let mut sources = [source];
+    fn reject_an_invalid_plan_even_when_a_source_matches() {
+        assert!(!accepted(|case| case.plan.reports.push(report())));
+        assert!(!accepted(|case| case.plan.reports.clear()));
+        assert!(!accepted(|case| case.plan.version = 2));
+    }
+
+    #[test]
+    fn reject_an_invalid_label_or_key_even_when_a_source_matches() {
         for label in ["", "label\nline", "deploy\u{202e}web", &"x".repeat(121)] {
-            plan.reports[0].label = label.into();
-            assert!(validate(&plan, HEAD, &sources).is_err());
+            assert!(!accepted(|case| case.plan.reports[0].label = label.into()));
         }
-        plan.reports = vec![report(), report()];
-        assert!(validate(&plan, HEAD, &sources).is_err());
-        plan.reports.clear();
-        assert!(validate(&plan, HEAD, &sources).is_err());
-        plan.reports.push(report());
-        plan.version = 2;
-        assert!(validate(&plan, HEAD, &sources).is_err());
-        plan.version = 1;
         for key in ["Lease/build", "bad key"] {
-            plan.reports[0].key = key.into();
-            sources[0].key = Some(key.into());
-            assert!(validate(&plan, HEAD, &sources).is_err());
+            assert!(!accepted(|case| {
+                case.plan.reports[0].key = key.into();
+                case.source.key = Some(key.into());
+            }));
         }
     }
 
     #[test]
     fn unknown_actions_are_not_ignored() {
-        let mut value = serde_json::to_value(proposal().0).unwrap();
+        let mut value = serde_json::to_value(case().plan).unwrap();
         value["reports"][0]["run"] = true.into();
         assert!(serde_json::from_value::<Plan>(value).is_err());
     }

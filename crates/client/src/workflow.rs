@@ -290,100 +290,154 @@ mod tests {
         assert_eq!(split_id("actions/../ci.yml#job"), None);
     }
 
+    fn link(from: &str, to: &str, relation: Relation) -> Link {
+        Link {
+            from: from.into(),
+            to: to.into(),
+            relation,
+        }
+    }
+
     fn fragment() -> Fragment {
-        let link = Link {
-            from: "build".into(),
-            to: "ci:test".into(),
-            relation: Relation::Needs,
-        };
+        let needs = link("build", "ci:test", Relation::Needs);
         Fragment {
             nodes: vec!["ci:test".into(), "build".into()],
-            links: vec![link.clone(), link],
+            links: vec![needs.clone(), needs],
         }
     }
 
-    #[test]
-    fn stable_json_preserves_distinct_relations_but_deduplicates_links() {
+    fn graph(sources: impl IntoIterator<Item = (&'static str, &'static str, Fragment)>) -> Graph {
         let mut graph = Graph::default();
-        let mut source = fragment();
-        source.links.push(Link {
-            relation: Relation::Output("url".into()),
-            ..source.links[0].clone()
-        });
-        graph.add("npm", "package.json", source.clone()).unwrap();
-        source.nodes.reverse();
-        source.links.reverse();
-        let mut other = Graph::default();
-        other.add("npm", "package.json", source).unwrap();
-        assert_eq!(graph, other);
-        let a = "npm/package.json#build";
-        let b = "npm/package.json#ci:test";
-        assert_eq!(
-            serde_json::to_value(graph).unwrap(),
-            json!({
-                "version": 1,
-                "nodes": [
-                    {"id": a, "adapter": "npm", "path": "package.json", "name": "build"},
-                    {"id": b, "adapter": "npm", "path": "package.json", "name": "ci:test"}
-                ],
-                "edges": [
-                    {"from": a, "to": b, "kind": "output", "output": "url"},
-                    {"from": a, "to": b, "kind": "needs"}
-                ]
-            })
-        );
-    }
-
-    #[test]
-    fn cross_source_paths_are_transitive_and_cannot_create_cycles() {
-        let mut graph = Graph::default();
+        for (adapter, path, fragment) in sources {
+            graph.add(adapter, path, fragment).unwrap();
+        }
         graph
-            .add("actions", ".github/workflows/ci.yml", fragment())
-            .unwrap();
-        graph.add("npm", "package.json", fragment()).unwrap();
-        let a = "actions/.github/workflows/ci.yml#build";
-        let b = "actions/.github/workflows/ci.yml#ci:test";
-        let c = "npm/package.json#build";
-        let d = "npm/package.json#ci:test";
-        assert_eq!(graph.downstream(a), Some(vec![b]));
-        assert_eq!(graph.downstream("unknown"), None);
-        graph.connect(b, c, Relation::Invokes).unwrap();
-        graph.connect(b, c, Relation::Invokes).unwrap();
-        assert_eq!(graph.links().count(), 3);
-        assert_eq!(graph.downstream(a), Some(vec![b, c, d]));
-        assert_eq!(graph.upstream(d), Some(vec![a, b, c]));
-        assert_eq!(graph.upstream(a), Some(vec![]));
-        let before = graph.clone();
-        assert!(graph.connect(d, a, Relation::Needs).is_err());
-        assert!(graph.connect(a, "missing", Relation::Needs).is_err());
-        assert_eq!(graph, before);
+    }
+
+    /// Linked by an output as well.
+    fn twice() -> Fragment {
+        let mut source = fragment();
+        let output = Relation::Output("url".into());
+        source.links.push(link("build", "ci:test", output));
+        source
     }
 
     #[test]
-    fn malformed_sources_do_not_partially_register() {
-        let mut graph = Graph::default();
-        graph.add("a", "ci.yml", fragment()).unwrap();
-        let before = graph.clone();
-        assert!(graph.add("a", "ci.yml", fragment()).is_err());
-        for path in ["", "/tmp/file", "a//b", "../ci", "a/./b", "x#y", "x\ny"] {
-            assert!(graph.add("a", path, fragment()).is_err());
-        }
-        let mut cycle = fragment();
-        cycle.links.push(Link {
-            from: "ci:test".into(),
-            to: "build".into(),
-            relation: Relation::Invokes,
+    fn json_keeps_distinct_relations_and_one_of_each() {
+        let (a, b) = ("npm/package.json#build", "npm/package.json#ci:test");
+        let expected = json!({
+            "version": 1,
+            "nodes": [
+                {"id": a, "adapter": "npm", "path": "package.json", "name": "build"},
+                {"id": b, "adapter": "npm", "path": "package.json", "name": "ci:test"}
+            ],
+            "edges": [
+                {"from": a, "to": b, "kind": "output", "output": "url"},
+                {"from": a, "to": b, "kind": "needs"}
+            ]
         });
-        assert!(graph.add("a", "next", cycle).is_err());
-        let mut dangling = fragment();
+        let graph = graph([("npm", "package.json", twice())]);
+        assert_eq!(serde_json::to_value(graph).unwrap(), expected);
+    }
+
+    #[test]
+    fn the_order_of_a_source_changes_nothing() {
+        let mut reversed = twice();
+        reversed.nodes.reverse();
+        reversed.links.reverse();
+        let [one, other] =
+            [twice(), reversed].map(|source| graph([("npm", "package.json", source)]));
+        assert_eq!(one, other);
+    }
+
+    const BUILD: &str = "actions/.github/workflows/ci.yml#build";
+    const TEST: &str = "actions/.github/workflows/ci.yml#ci:test";
+    const NPM_BUILD: &str = "npm/package.json#build";
+    const NPM_TEST: &str = "npm/package.json#ci:test";
+
+    /// The workflow's test runs the package's build.
+    fn joined() -> Graph {
+        let mut graph = graph([
+            ("actions", ".github/workflows/ci.yml", fragment()),
+            ("npm", "package.json", fragment()),
+        ]);
+        for _ in 0..2 {
+            graph.connect(TEST, NPM_BUILD, Relation::Invokes).unwrap();
+        }
+        graph
+    }
+
+    #[test]
+    fn a_source_alone_reaches_only_its_own() {
+        let graph = graph([
+            ("actions", ".github/workflows/ci.yml", fragment()),
+            ("npm", "package.json", fragment()),
+        ]);
+        assert_eq!(graph.downstream(BUILD), Some(vec![TEST]));
+        assert_eq!(graph.downstream("unknown"), None);
+    }
+
+    #[test]
+    fn paths_across_sources_are_transitive() {
+        let graph = joined();
+        assert_eq!(graph.links().count(), 3);
+        assert_eq!(
+            graph.downstream(BUILD),
+            Some(vec![TEST, NPM_BUILD, NPM_TEST])
+        );
+        assert_eq!(graph.upstream(NPM_TEST), Some(vec![BUILD, TEST, NPM_BUILD]));
+        assert_eq!(graph.upstream(BUILD), Some(vec![]));
+    }
+
+    #[test]
+    fn a_cycle_or_an_unknown_node_connects_nothing() {
+        for (from, to) in [(NPM_TEST, BUILD), (BUILD, "missing")] {
+            let mut graph = joined();
+            assert!(graph.connect(from, to, Relation::Needs).is_err());
+            assert_eq!(graph, joined());
+        }
+    }
+
+    /// Refused, and nothing of it kept.
+    fn refused(path: &str, source: Fragment) -> bool {
+        let before = graph([("a", "ci.yml", fragment())]);
+        let mut after = before.clone();
+        after.add("a", path, source).is_err() && after == before
+    }
+
+    #[test]
+    fn a_source_is_refused_for_its_path() {
+        for path in [
+            "ci.yml",
+            "",
+            "/tmp/file",
+            "a//b",
+            "../ci",
+            "a/./b",
+            "x#y",
+            "x\ny",
+        ] {
+            assert!(refused(path, fragment()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_source_with_a_cycle_or_a_dangling_link_is_refused() {
+        let (mut cycle, mut dangling) = (fragment(), fragment());
+        let back = link("ci:test", "build", Relation::Invokes);
+        cycle.links.push(back);
         dangling.nodes.pop();
-        assert!(graph.add("a", "next", dangling).is_err());
+        assert!(refused("next", cycle));
+        assert!(refused("next", dangling));
+    }
+
+    #[test]
+    fn a_source_is_refused_for_a_name() {
         for name in ["", "..", "node#id", "unsafe\n", "build", &"a".repeat(129)] {
             let mut source = fragment();
             source.nodes.push(name.to_owned());
-            assert!(graph.add("a", "next", source).is_err());
+            assert!(refused("next", source), "{name}");
         }
-        assert_eq!(graph, before);
     }
 
     #[test]

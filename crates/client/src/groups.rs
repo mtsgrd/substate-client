@@ -168,10 +168,11 @@ fn completion_preserves_raw_arguments_and_waits_for_the_childs_exit() {
 
 #[test]
 fn failed_exec_and_confirmed_signal_exit_relinquish_the_slot() {
-    let mut count = 0;
-    let mut finish = || count += 1;
-    assert!(execute(&["/nonexistent/substate-fixture".into()], &mut finish).is_err());
-    let killed = ["/bin/sh".into(), "-c".into(), "kill -TERM $$".into()];
-    assert_eq!(execute(&killed, &mut finish).unwrap(), 143);
-    assert_eq!(count, 2);
+    let killed = ["/bin/sh", "-c", "kill -TERM $$"].map(OsString::from);
+    let missing = ["/nonexistent/substate-fixture".into()];
+    for (command, code) in [(&missing[..], None), (&killed, Some(143))] {
+        let mut finished = false;
+        let exit = execute(command, || finished = true);
+        assert_eq!((exit.ok(), finished), (code, true));
+    }
 }

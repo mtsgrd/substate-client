@@ -61,6 +61,15 @@ impl Target<'_> {
                 let b = Ranges::new(b, None, 0);
                 for lines in Ranges::segments([&a, &b].into_iter()) {
                     if a.first(lines.start).is_some() && b.first(lines.start).is_some() {
+                        // The push names only lines it changed. Where it ends
+                        // first, add the one after them, as a report has it.
+                        let next = lines.end.saturating_add(1);
+                        let end = if a.first(next).is_some() {
+                            next
+                        } else {
+                            lines.end
+                        };
+                        let lines = Lines { end, ..lines };
                         out.push((
                             session.clone(),
                             Notice {

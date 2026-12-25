@@ -286,7 +286,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_paths_and_incomplete_or_cyclic_evidence() {
+    fn rejects_bad_paths() {
         for path in [
             "",
             "/src/file",
@@ -299,16 +299,20 @@ mod tests {
         ] {
             assert!(!valid_path(path));
         }
-        assert!(parse("wrong.rs", OUTPUT.as_bytes()).is_err());
-        assert!(parse("lib/src/lib.rs", format!("{OUTPUT}\ntruncated").as_bytes()).is_err());
-        assert!(
-            parse(
-                "lib/src/lib.rs",
-                OUTPUT.repeat(2).replace("}{", "}\n{").as_bytes()
-            )
-            .is_err()
-        );
+    }
+
+    #[test]
+    fn rejects_another_files_incomplete_or_cyclic_evidence() {
+        let truncated = format!("{OUTPUT}\ntruncated");
+        let repeated = OUTPUT.repeat(2).replace("}{", "}\n{");
         let cyclic = OUTPUT.replace("@@dep//:external", "//lib:out");
-        assert!(parse("lib/src/lib.rs", cyclic.as_bytes()).is_err());
+        for (path, output) in [
+            ("wrong.rs", OUTPUT),
+            ("lib/src/lib.rs", &truncated),
+            ("lib/src/lib.rs", &repeated),
+            ("lib/src/lib.rs", &cyclic),
+        ] {
+            assert!(parse(path, output.as_bytes()).is_err());
+        }
     }
 }

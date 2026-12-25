@@ -1113,47 +1113,106 @@ fn bound(
     }
 }
 
-#[test]
-fn what_a_session_is_doing_stays_until_it_says_otherwise() {
-    let fixture = substate_client::fixture::Scenario::login();
-    let work = &fixture.steps[0].work;
-    let mut binding = bound(&fixture, None);
-    let shown = |binding: &Binding| {
-        let report = binding.pending_report(work, None, &SessionId("login".into()));
-        let report = report.unwrap();
-        (report.doing.map(|d| d.text), report.tool)
-    };
-    let says = |text: &str, agent: &str| Said {
+/// One that says these, one after another.
+#[cfg(test)]
+fn saying(said: impl IntoIterator<Item = Said>) -> Binding {
+    let mut binding = bound(&substate_client::fixture::Scenario::login(), None);
+    for said in said {
+        binding.said(said, None).unwrap();
+    }
+    binding
+}
+
+/// What it reports of the scenario's first work.
+#[cfg(test)]
+fn reported(binding: &Binding) -> WorkingSet {
+    let work = &substate_client::fixture::Scenario::login().steps[0].work;
+    let report = binding.pending_report(work, None, &SessionId("login".into()));
+    report.unwrap()
+}
+
+#[cfg(test)]
+fn doing(text: &str) -> Said {
+    Said {
         doing: Some(text.into()),
-        agent: Some(agent.into()),
         ..Said::default()
-    };
-    binding.said(says("Fix the test", "a/"), None).unwrap();
-    binding.said(Said::default(), None).unwrap();
-    let fixing = (Some("Fix the test".into()), Some(Tool::ClaudeCode));
-    assert_eq!(shown(&binding), fixing);
-    // Codex in Claude Code, or the other way round: which can't be told.
-    binding.said(says("", "a/b"), None).unwrap();
-    assert_eq!(shown(&binding), (None, None));
+    }
+}
+
+/// Said from this agent, `CLAUDE/CODEX`, in this surface.
+#[cfg(test)]
+fn by(agent: &str, surface: impl Into<Option<Surface>>) -> Said {
+    Said {
+        agent: Some(agent.into()),
+        surface: surface.into(),
+        ..Said::default()
+    }
 }
 
 #[test]
-fn what_a_session_is_doing_goes_old_once_it_moves_on() {
-    let fixture = substate_client::fixture::Scenario::login();
-    let mut binding = bound(&fixture, None);
-    let says = |text: &str| Said {
-        doing: Some(text.into()),
-        ..Said::default()
+fn what_a_session_is_doing_stays_until_it_says_otherwise() {
+    let first = Said {
+        agent: Some("a/".into()),
+        ..doing("Fix the test")
     };
-    assert!(!binding.moved_on(None));
-    binding.said(says("Fix the test"), None).unwrap();
-    assert_eq!(binding.old_line(), None);
-    assert!(binding.moved_on(None) && !binding.moved_on(None));
-    // Listening again without a new line doesn't make the old one true.
-    binding.said(Said::default(), None).unwrap();
+    let report = reported(&saying([first, Said::default()]));
+    assert_eq!(report.doing.unwrap().text, "Fix the test");
+    assert_eq!(report.tool, Some(Tool::ClaudeCode));
+}
+
+#[test]
+fn what_a_session_is_doing_is_taken_back_by_an_empty_line() {
+    let report = reported(&saying([doing("Fix the test"), doing("")]));
+    assert_eq!(report.doing, None);
+}
+
+#[test]
+fn one_agent_in_another_names_no_tool() {
+    // Codex in Claude Code, or the other way round: which can't be told.
+    assert_eq!(
+        reported(&saying([by("a/", None), by("a/b", None)])).tool,
+        None
+    );
+}
+
+/// One that said it was fixing the test, and has moved on.
+#[cfg(test)]
+fn moved() -> Binding {
+    let mut binding = saying([doing("Fix the test")]);
+    binding.moved_on(None);
+    binding
+}
+
+#[test]
+fn what_a_session_is_doing_goes_old_once_as_it_moves_on() {
+    let mut binding = saying([doing("Fix the test")]);
+    let before = binding.old_line().is_some();
+    let moved = [(); 2].map(|()| binding.moved_on(None));
+    assert_eq!((before, moved), (false, [true, false]));
     assert_eq!(binding.old_line(), Some("Fix the test"));
-    binding.said(says("Land it"), None).unwrap();
-    assert_eq!(binding.old_line(), None);
+}
+
+#[test]
+fn a_session_that_said_nothing_has_nothing_to_go_old() {
+    assert!(!saying([]).moved_on(None));
+}
+
+#[test]
+fn only_a_new_line_replaces_an_old_one() {
+    // Listening again without one doesn't make the old one true.
+    for (said, old) in [
+        (Said::default(), Some("Fix the test")),
+        (doing("Land it"), None),
+    ] {
+        let mut binding = moved();
+        binding.said(said, None).unwrap();
+        assert_eq!(binding.old_line(), old);
+    }
+}
+
+#[test]
+fn a_session_switches_only_as_it_goes_on_to_another_branch() {
+    let mut binding = saying([doing("Land it")]);
     binding.doing_on = Some("fix".into());
     binding.run.before = Some("main".into());
     // Still seen on the branch before, there, in a rebase, and gone on.
@@ -1162,159 +1221,138 @@ fn what_a_session_is_doing_goes_old_once_it_moves_on() {
     assert_eq!(switched, [false, false, false, true]);
 }
 
+/// One whose first work is reported under another ID, and that work.
+#[cfg(test)]
+fn renamed() -> (Binding, WorkingSet) {
+    let fixture = substate_client::fixture::Scenario::login();
+    let work = fixture.steps[0].work.clone();
+    let revision = (work.report.clone(), ReportId("renamed".into()));
+    (bound(&fixture, Some(revision)), work)
+}
+
 #[test]
-fn retry_uses_the_same_report_id_and_labels_stay_personal() {
-    use substate_client::fixture::Scenario;
-    let fixture = Scenario::login();
-    let mut work = fixture.steps[0].work.clone();
-    let mut binding = bound(
-        &fixture,
-        Some((work.report.clone(), ReportId("renamed".into()))),
-    );
-    let name = SessionId("login".into());
-    let report = binding.pending_report(&work, None, &name).unwrap();
-    assert_eq!(report.report.0, "renamed");
-    assert_eq!(report.session_name.as_deref(), Some("login"));
-    assert_eq!(report.checkout, binding.checkout);
-    assert_eq!(
-        binding.pending_report(&work, None, &name),
-        Some(report.clone())
-    );
-    binding.run.published = Some(report.report);
-    assert!(binding.pending_report(&work, None, &name).is_none());
-    // The tool's own name goes first, and the given one is kept beneath it.
-    let title = |binding: &Binding| {
-        let report = binding.pending_report(&work, None, &name);
-        report.and_then(|r| r.task_title)
-    };
-    binding.run.published = None;
+fn a_retry_reports_the_same_until_it_is_published() {
+    let (mut binding, work) = renamed();
+    let [first, retry] = [(); 2].map(|()| reported(&binding));
+    binding.run.published = Some(first.report.clone());
+    let published = binding.pending_report(&work, None, &SessionId("login".into()));
+    assert_eq!(first.report.0, "renamed");
+    assert_eq!(first.session_name.as_deref(), Some("login"));
+    assert_eq!(first.checkout, binding.checkout);
+    assert_eq!((retry, published), (first, None));
+}
+
+#[test]
+fn a_tools_own_name_for_a_session_goes_before_the_given_one() {
     let named = |title: &str| Said {
         title: Some(title.into()),
         ..Said::default()
     };
-    binding.said(named("Name in the tool"), None).unwrap();
-    assert_eq!(title(&binding).as_deref(), Some("Name in the tool"));
-    binding.said(named(""), None).unwrap();
-    assert_eq!(title(&binding).as_deref(), Some("Personal title"));
-    binding.said(named("Name in the tool"), None).unwrap();
-    work.report = ReportId("new-observation".into());
-    work.task_title = Some("private title".into());
-    work.repository_name = Some("another-name".into());
-    let agent = Some("a/".into());
-    let doing = Some("private".into());
+    let given = [
+        ("Name in the tool", "Name in the tool"),
+        ("", "Personal title"),
+    ];
+    for (then, title) in given {
+        let binding = saying([named("Name in the tool"), named(then)]);
+        assert_eq!(reported(&binding).task_title.as_deref(), Some(title));
+    }
+}
+
+/// What it reports of this work to a public repository.
+#[cfg(test)]
+fn public(mut binding: Binding, work: &WorkingSet) -> WorkingSet {
+    binding.actor.scope.audience = Audience::PublicUpstream;
+    let name = SessionId("login".into());
+    let report = binding.pending_report(work, Some("owner/repo"), &name);
+    report.unwrap()
+}
+
+#[test]
+fn nothing_personal_is_reported_to_a_public_scope() {
+    let (mut binding, work) = renamed();
+    let work = WorkingSet {
+        report: ReportId("new-observation".into()),
+        task_title: Some("private title".into()),
+        repository_name: Some("another-name".into()),
+        ..work
+    };
     let said = Said {
-        agent,
-        surface: Some(Surface::App),
-        doing,
-        ..Said::default()
+        title: Some("Name in the tool".into()),
+        doing: Some("private".into()),
+        ..by("a/", Surface::App)
     };
     binding.said(said, None).unwrap();
-    binding.actor.scope.audience = Audience::PublicUpstream;
-    let public = binding
-        .pending_report(&work, Some("owner/repo"), &name)
-        .unwrap();
+    let public = public(binding, &work);
     assert_eq!(public.report, work.report);
     assert!(public.task_title.is_none() && public.repository_name.is_none());
-    assert!(public.session_name.is_none() && public.doing.is_none() && public.tool.is_none());
+    assert!(
+        public.session_name.is_none()
+            && public.doing.is_none()
+            && public.tool.is_none()
+            && public.tool_session.is_none()
+    );
 }
 
 #[test]
 fn a_session_opens_where_its_latest_agent_runs() {
-    let fixture = substate_client::fixture::Scenario::login();
-    let work = &fixture.steps[0].work;
-    let mut binding = bound(&fixture, None);
-    let mut opens = |agent: Option<&str>, surface| {
-        let said = Said {
-            agent: agent.map(Into::into),
-            surface,
-            ..Said::default()
-        };
-        binding.said(said, None).unwrap();
-        let report = binding.pending_report(work, None, &SessionId("login".into()));
-        report
-            .unwrap()
-            .tool_session
-            .map(|open| (open.id, open.surface))
-    };
-    let app = Some(("a".to_owned(), Surface::App));
-    assert_eq!(opens(Some("a/"), Some(Surface::App)), app);
-    assert_eq!(opens(None, None), app);
-    let terminal = Some(("b".to_owned(), Surface::Terminal));
-    assert_eq!(opens(Some("/b"), Some(Surface::Terminal)), terminal);
+    use Surface::{App, Terminal};
     // Neither where its tool doesn't say, nor what isn't one shell word.
-    assert_eq!(opens(Some("a/"), None), None);
-    assert_eq!(opens(Some("a;b/"), Some(Surface::Terminal)), None);
-    assert_eq!(opens(Some("a/b"), Some(Surface::App)), None);
+    for (latest, expected) in [
+        (Said::default(), Some(("a", App))),
+        (by("/b", Terminal), Some(("b", Terminal))),
+        (by("a/", None), None),
+        (by("a;b/", Terminal), None),
+        (by("a/b", App), None),
+    ] {
+        let opens = reported(&saying([by("a/", App), latest])).tool_session;
+        let expected = expected.map(|(id, surface)| (id.to_owned(), surface));
+        assert_eq!(opens.map(|open| (open.id, open.surface)), expected);
+    }
 }
 
 #[test]
 fn a_session_opens_anywhere_while_its_tool_has_it_on_its_website() {
-    let fixture = substate_client::fixture::Scenario::login();
-    let work = &fixture.steps[0].work;
-    let mut binding = bound(&fixture, None);
-    let mut remote = |agent: Option<&str>, remote: Option<&str>| {
-        let said = Said {
-            agent: agent.map(Into::into),
-            surface: Some(Surface::App),
-            remote: remote.map(Into::into),
-            ..Said::default()
-        };
-        binding.said(said, None).unwrap();
-        let report = binding.pending_report(work, None, &SessionId("login".into()));
-        report.unwrap().tool_session.unwrap().remote
+    let on = |remote: &str| Said {
+        remote: Some(remote.into()),
+        ..by("a/", Surface::App)
     };
-    let on = Some("session_1".to_owned());
-    assert_eq!(remote(Some("a/"), Some("session_1")), on);
     // A command run outside the tool says nothing of it.
-    assert_eq!(remote(None, None), on);
-    assert_eq!(remote(Some("a/"), None), None);
-    assert_eq!(remote(Some("a/"), Some("a/../b")), None);
+    for (latest, expected) in [
+        (Said::default(), Some("session_1")),
+        (by("a/", Surface::App), None),
+        (on("a/../b"), None),
+    ] {
+        let opens = reported(&saying([on("session_1"), latest])).tool_session;
+        assert_eq!(opens.unwrap().remote.as_deref(), expected);
+    }
 }
 
-#[test]
-fn what_opens_a_session_never_leaves_a_personal_scope() {
-    let fixture = substate_client::fixture::Scenario::login();
-    let mut binding = bound(&fixture, None);
-    binding.agent = Some("a/".into());
-    binding.surface = Some(Surface::App);
-    let mut opens = |audience| {
-        binding.actor.scope.audience = audience;
-        let name = SessionId("login".into());
-        let report = binding.pending_report(&fixture.steps[0].work, None, &name);
-        report.unwrap().tool_session.is_some()
-    };
-    assert!(opens(Audience::Personal(PersonId("a".into()))));
-    assert!(!opens(Audience::PublicUpstream));
-}
-
-#[test]
-fn file_marks_only_place_known_ranges_on_an_unchanged_common_base() {
-    let mut peer = substate_client::fixture::Scenario::login().steps[0]
-        .work
-        .clone();
-    let mut baseline = peer.clone();
-    baseline.files.clear();
-    let path = "src/example.rs";
-    let lines = substate_protocol::Lines {
-        start: 3.try_into().unwrap(),
-        end: 5.try_into().unwrap(),
-    };
-    peer.files.insert(path.into(), Some(vec![lines]));
+/// How a peer's edits to `FILE` show in a checkout with this work.
+#[cfg(test)]
+fn marked(own: &WorkingSet, peer: &WorkingSet) -> (Vec<Vec<[u32; 2]>>, usize) {
     let mut view = crate::FileView::default();
-    view.include(&baseline, &peer, "other.rs");
-    assert_eq!(view, crate::FileView::default());
-    view.include(&baseline, &peer, path);
-    assert_eq!(view.ranges, vec![vec![[3, 5]]]);
-    baseline.files.insert(path.into(), None);
-    view.include(&baseline, &peer, path);
-    baseline.files.clear();
-    baseline.base.push('x');
-    view.include(&baseline, &peer, path);
-    baseline.base.clone_from(&peer.base);
-    peer.files.insert(path.into(), None);
-    view.include(&baseline, &peer, path);
-    assert_eq!(view.unplaced, 3);
-    assert_eq!(view.ranges.len(), 1);
+    view.include(own, peer, substate_testkit::FILE);
+    (view.ranges, view.unplaced)
+}
+
+#[test]
+fn a_peers_lines_are_placed_in_a_file_unchanged_from_a_common_base() {
+    use substate_testkit::{editing, work};
+    let peer = editing(3..=5);
+    assert_eq!(marked(&work(), &peer), (vec![vec![[3, 5]]], 0));
+    assert_eq!(marked(&work(), &work()), (vec![], 0));
+}
+
+#[test]
+fn a_peers_lines_are_only_counted_where_they_cannot_be_placed() {
+    use substate_testkit::{Unknown, Work, editing, work};
+    for (own, peer) in [
+        (editing(Unknown), editing(3..=5)),
+        (work().on("another"), editing(3..=5)),
+        (work(), editing(Unknown)),
+    ] {
+        assert_eq!(marked(&own, &peer), (vec![], 1));
+    }
 }
 
 #[test]

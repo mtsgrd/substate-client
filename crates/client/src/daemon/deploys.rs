@@ -110,37 +110,41 @@ mod tests {
         deploys
     }
 
-    fn wakes(batch: &mut Batch, live: &BTreeMap<String, String>) -> bool {
-        history().hold(batch, Path::new("/"), live);
-        batch.wakes()
+    /// Whether each deploy wakes a session that landed `landed`, one after
+    /// another, hearing those that do.
+    fn woken<const N: usize>(deploys: [(&str, bool, &[&str]); N]) -> [bool; N] {
+        let mut heard = BTreeMap::new();
+        deploys.map(|(commit, live, landed)| {
+            let mut batch = deploy(commit, live, landed);
+            history().hold(&mut batch, Path::new("/"), &heard);
+            if batch.wakes() {
+                printed(&batch, &mut heard);
+            }
+            batch.wakes()
+        })
     }
 
     #[test]
     fn a_session_still_to_land_is_not_woken_by_deploys() {
-        assert!(!wakes(&mut deploy("2", true, &[]), &BTreeMap::new()));
-        assert!(!wakes(&mut deploy("2", false, &[]), &BTreeMap::new()));
+        assert_eq!(woken([("2", true, &[]), ("2", false, &[])]), [false; 2]);
     }
 
     #[test]
     fn a_failed_deploy_of_its_work_wakes_and_so_does_the_one_that_succeeds() {
-        let mut live = BTreeMap::new();
-        let mut failed = deploy("3", false, &["2"]);
-        assert!(wakes(&mut failed, &live));
-        printed(&failed, &mut live);
-        let mut fixed = deploy("4", true, &["2"]);
-        assert!(wakes(&mut fixed, &live));
-        printed(&fixed, &mut live);
-        assert!(!wakes(&mut deploy("5", true, &["2"]), &live));
+        let deploys = [("3", false), ("4", true), ("5", true)];
+        let woken = woken(deploys.map(|(commit, live)| (commit, live, &["2"][..])));
+        assert_eq!(woken, [true, true, false]);
     }
 
     #[test]
     fn each_landing_is_said_to_be_live_once() {
-        let mut live = BTreeMap::new();
-        let mut first = deploy("2", true, &["1", "2"]);
-        assert!(wakes(&mut first, &live));
-        printed(&first, &mut live);
         // The next landing isn't out yet, then it is.
-        assert!(!wakes(&mut deploy("3", true, &["1", "2", "4"]), &live));
-        assert!(wakes(&mut deploy("5", true, &["1", "2", "4"]), &live));
+        let next = &["1", "2", "4"][..];
+        let woken = woken([
+            ("2", true, &["1", "2"]),
+            ("3", true, next),
+            ("5", true, next),
+        ]);
+        assert_eq!(woken, [true, false, true]);
     }
 }

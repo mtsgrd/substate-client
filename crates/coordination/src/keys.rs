@@ -89,6 +89,11 @@ fn custom(value: Json, commit: Option<String>) -> Value {
     }
 }
 
+/// Whether any of these names or patterns watches the key.
+fn named<'a>(names: impl IntoIterator<Item = &'a String>, key: &str) -> bool {
+    names.into_iter().any(|name| watches(name, key))
+}
+
 /// Refused for a key an integration source sets.
 const SOURCE_SETS: &str = "a source sets this key";
 
@@ -129,7 +134,9 @@ struct Entry {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     changed: BTreeSet<SessionId>,
     // A session that starts watching is told what the key already holds,
-    // once, at the position where it began.
+    // once, at the position where it began. One whose watch ended with a
+    // change is owed that change until it has read as far as its position,
+    // even if the key changes again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     introduced: BTreeMap<SessionId, u64>,
     // Sessions this change rides along with, at their next wake.
@@ -224,7 +231,8 @@ impl Entry {
         }
         let fresh = self.position > after;
         let changed = fresh && self.changed.contains(id);
-        let standing = !changed && introduced.is_some();
+        // One owed an older change hears a change, not what the key held.
+        let standing = !changed && introduced.is_some_and(|&at| at > self.position);
         let (position, kind) = if changed {
             (self.position, Kind::Changed)
         } else if fresh && self.noted.contains(id) {
@@ -586,8 +594,10 @@ impl Store {
                     for (key, entry) in &mut self.entries {
                         let own =
                             entry.source.kind == Writer::Session && entry.source.id == actor.0;
+                        // One owed an older change may have read that one.
+                        let introduced = entry.introduced.get(actor);
                         let told = entry.changed.contains(actor)
-                            || entry.introduced.contains_key(actor)
+                            || introduced.is_some_and(|&at| at >= entry.position)
                             || read.get(key) == Some(&entry.version);
                         let tells = !entry.cleared() && !entry.under_way(key);
                         if watches(pattern, key) && !own && !told && tells {
@@ -613,22 +623,28 @@ impl Store {
     }
 
     /// End the watches that told the session of the keys it `heard`, but for
-    /// the names it watches again. A change since is still told: the entry
-    /// says who it is for. Returns whether any watch ended.
+    /// the names it watches again. A change since is still told, though the
+    /// key may change again. Returns whether any watch ended.
     fn finish(&mut self, actor: &SessionId, again: &[String], heard: &[String]) -> bool {
         let Some(watched) = self.subscriptions.get_mut(actor) else {
             return false;
         };
-        let before = watched.len();
-        watched.retain(|name| again.contains(name) || !heard.iter().any(|key| watches(name, key)));
+        let (kept, ended): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(watched)
+            .into_iter()
+            .partition(|name| again.contains(name) || !heard.iter().any(|key| watches(name, key)));
+        *watched = kept;
         if let Some(marked) = self.once.get_mut(actor) {
             marked.retain(|name| watched.contains(name));
         }
-        let ended = watched.len() < before;
         if watched.is_empty() {
             self.subscriptions.remove(actor);
         }
-        ended
+        for (key, entry) in &mut self.entries {
+            if entry.changed.contains(actor) && named(&ended, key) {
+                entry.introduced.insert(actor.clone(), entry.position);
+            }
+        }
+        !ended.is_empty()
     }
 
     /// Drops exactly the names given, and what a dropped watch had still to
@@ -655,7 +671,7 @@ impl Store {
             }
         }
         for (key, entry) in &mut self.entries {
-            if !left.iter().any(|pattern| watches(pattern, key)) {
+            if named(&dropped, key) && !named(&left, key) {
                 entry.introduced.remove(actor);
             }
         }
@@ -881,6 +897,29 @@ impl Store {
                 entry.changed.clear();
             }
         }
+    }
+
+    /// Clear every key under `pattern` that people or sources set, as someone
+    /// who tidies the store does, and wake whoever watches one. Substate's own
+    /// keys and a rule's stay: they say what is so. A source sets its key again
+    /// when it next reports it. Returns the names cleared.
+    pub fn delete(
+        &mut self,
+        actor: &SessionId,
+        pattern: &str,
+        ctx: &Context<'_>,
+    ) -> BTreeSet<String> {
+        use substate_protocol::{dashboard::PROPOSAL_KEY, keys::built_in};
+        let changes: Vec<Change> = self
+            .held_under(pattern, &BTreeSet::new())
+            .into_iter()
+            .filter(|(key, ..)| {
+                !built_in(key) && !self.rules.contains_key(key) && key != PROPOSAL_KEY
+            })
+            .collect();
+        let names = changes.iter().map(|(key, ..)| key.clone()).collect();
+        self.write_reflection(changes, &ctx.source(Writer::Session, &actor.0), ctx);
+        names
     }
 
     /// Whether an integration source's scope names `key`.
@@ -1143,13 +1182,24 @@ impl Store {
             .collect();
         let Value::Custom { value: held, .. } = &value;
         let under_way = crate::github::landing_under_way(key, held);
+        let old = self.entries.remove(key);
+        // Whoever stopped watching with an older change may not have read
+        // that yet. Those who still watch are told of this one below.
+        let mut introduced = old
+            .as_ref()
+            .map_or_else(BTreeMap::new, |e| e.introduced.clone());
+        introduced.retain(|id, _| {
+            let watched = self.subscriptions.get(id);
+            let watching = watched.is_some_and(|names| named(names, key));
+            ctx.active.contains_key(id) && !own(id) && !watching
+        });
         // Watchers hear the change, and stop watching the names they
         // watched only until one woke them. They wait for a landing's end.
         for id in ctx.active.keys().filter(|_| !under_way) {
             let Some(watched) = self.subscriptions.get_mut(id) else {
                 continue;
             };
-            if own(id) || !watched.iter().any(|pattern| watches(pattern, key)) {
+            if own(id) || !named(&*watched, key) {
                 continue;
             }
             let judged = judging.get(id);
@@ -1169,12 +1219,14 @@ impl Store {
                     }
                     !done
                 });
+                if !named(&*watched, key) {
+                    introduced.insert(id.clone(), ctx.position);
+                }
                 if marked.is_empty() {
                     self.once.remove(id);
                 }
             }
         }
-        let old = self.entries.remove(key);
         let version = old.as_ref().map_or(1, |entry| entry.version + 1);
         self.position = ctx.position;
         self.entries.insert(
@@ -1185,7 +1237,7 @@ impl Store {
                 position: ctx.position,
                 source,
                 changed,
-                introduced: BTreeMap::new(),
+                introduced,
                 noted,
                 tells: None,
                 messages: None,
