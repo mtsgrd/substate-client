@@ -35,6 +35,8 @@ fn fresh(home: &Path) -> Result<(), &'static str> {
             && name != super::analytics::INSTALL
             && name != super::analytics::KEPT_ACCOUNT
             && name != super::TRACKING
+            && name != super::TITLES
+            && name != super::OFFERED
         {
             return Err(HOME);
         }

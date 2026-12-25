@@ -31,7 +31,7 @@ enum Kind {
 impl File {
     fn meeting(&self, peer: &Self) -> Option<Kind> {
         let encounter = self.encounter(peer);
-        if encounter == Encounter::Note {
+        if encounter == Encounter::Note || self.same_checkout(peer) {
             return None;
         }
         Some(if self.shared(peer) {

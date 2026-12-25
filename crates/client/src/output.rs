@@ -50,6 +50,27 @@ fn other(signal: &Signal) -> String {
     work(signal.branch.as_deref(), signal.other.as_deref())
 }
 
+/// What a session that starts beside others in one checkout is told, as
+/// each reports every edit there: their names, with any title.
+#[must_use]
+pub fn beside(own: &str, others: &[(String, Option<String>)]) -> String {
+    let named = others.iter().take(MAX_LINES).map(|(name, title)| {
+        let title = title.as_deref().map(|t| format!(" (\"{}\")", field(t, 64)));
+        session(name) + &title.unwrap_or_default()
+    });
+    let mut names = named.collect::<Vec<_>>().join(", ");
+    if let more @ 1.. = others.len().saturating_sub(MAX_LINES) {
+        names += &format!(" and {more} more");
+    }
+    format!(
+        "Already at work in this checkout: {names}. Substate can't tell your edits from theirs here, \
+         so it won't warn either of you about the other's, and one commit can take in both. Unless \
+         the user wants you in this checkout, run substate end --session {}, then start again in a \
+         Git worktree of your own.\n",
+        session(own)
+    )
+}
+
 /// Someone's work: the branch, then the session if it is known.
 pub fn work(branch: Option<&str>, name: Option<&str>) -> String {
     match (branch.map(|b| field(b, 64)), name.map(session)) {
@@ -171,8 +192,14 @@ fn key_notice(n: &keys::Notice, lookup: &Lookup<'_>) -> String {
         }
     }
     let key = field(&n.key, 120);
+    // An agent told its work landed tends to wait for the deploy regardless.
+    let deploy = if n.no_deploy {
+        " You watch no deploy, so none will wake you: if your next step needs this live, watch the key of the service it changes."
+    } else {
+        ""
+    };
     format!(
-        "{key} {} {}. {}",
+        "{key} {} {}. {}{deploy}",
         if n.standing { "is" } else { "changed to" },
         n.status,
         guidance(

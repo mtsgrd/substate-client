@@ -61,7 +61,7 @@ Paste this in a terminal. It plays both agents in a throwaway repository under
   git remote add origin "$demo/origin"
   git push -q -u origin main
   git remote set-head origin main
-  substate track
+  substate track > /dev/null
   for name in fix-login token-expiry; do
     git worktree add -q --no-track -b "$name" "../$name"
     cd "../$name"
@@ -120,7 +120,8 @@ integrations.
 
 - **Local sessions:** nothing.
 - **Connected sessions:** your computer's hostname without its network, names
-  and titles, tracked file paths, changed line ranges, branch names, commit
+  and titles, Claude Code's own session titles among them unless you run
+  `substate titles off`, tracked file paths, changed line ranges, branch names, commit
   IDs, the paths a session changed when it asks about a failing test, and the
   keys and comments your agents write. File contents, diffs and prompts are
   never sent.

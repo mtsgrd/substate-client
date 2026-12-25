@@ -60,6 +60,10 @@ const CLOUD_LOCK: &str = "cloud.lock";
 pub const LOCAL: &str = "l-";
 /// Which repositories the user chose to track or ignore. Not a credential.
 pub const TRACKING: &str = "repositories";
+/// Says that this computer's sessions send no title of their own.
+pub const TITLES: &str = "titles";
+/// Says that the user was offered the line for their agents' instructions.
+pub const OFFERED: &str = "offered";
 pub const PREFIX_LEN: usize = 12;
 
 pub fn valid_prefix(s: &str) -> bool {

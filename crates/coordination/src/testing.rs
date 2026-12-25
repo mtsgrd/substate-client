@@ -31,6 +31,7 @@ pub(crate) fn working_set(
         branch: None,
         default_branch: None,
         commits: Vec::new(),
+        checkout: None,
         report: ReportId(report.into()),
         base: base.into(),
         files,

@@ -185,6 +185,8 @@ impl Subscription {
             let _ = send(stream, &Reply::Error(error.into()));
         } else if matches!(self.action, Action::End | Action::Codex) {
             let _ = send(stream, &Reply::Done);
+        } else if self.waits() {
+            let _ = send(stream, &Reply::Ended);
         }
     }
 
@@ -218,6 +220,8 @@ impl Subscription {
         if binding.ending() && self.action != Action::End {
             if self.action == Action::Codex {
                 let _ = send(stream, &Reply::Done);
+            } else if self.waits() {
+                let _ = send(stream, &Reply::Ended);
             }
             return Some(false);
         }
@@ -667,6 +671,13 @@ impl<S: Connection> Daemon<'_, S> {
                 let session = crate::live::Binding::worktree_session(&self.state, &id, &checkout)?;
                 return Ok(Some(Reply::Text(session.0)));
             }
+            Request::Own {
+                checkout,
+                own,
+                agent,
+            } => {
+                return Ok(Some(self.own(&checkout, &own, &agent, now)));
+            }
             Request::OnlySession { checkout } => return Ok(Some(self.only_session(&checkout))),
             Request::FileView {
                 id,
@@ -674,11 +685,7 @@ impl<S: Connection> Daemon<'_, S> {
                 guard,
                 path,
             } => {
-                if crate::live::Binding::worktree_session(&self.state, &id, &checkout)? != guard {
-                    return Err("session changed");
-                }
-                let view = self.live.file_view(&self.state, &id, &path, now)?;
-                return Ok(Some(Reply::FileView(view)));
+                return self.file_view(&id, &guard, &checkout, &path, now);
             }
             Request::WatchStatus(id) => {
                 let status = serde_json::to_string(&self.watch_status(&id))
@@ -694,6 +701,8 @@ impl<S: Connection> Daemon<'_, S> {
                 json,
                 labelled,
                 joins: _,
+                title,
+                agent,
             } => {
                 if let Some(expected) = guard
                     && !self
@@ -702,7 +711,8 @@ impl<S: Connection> Daemon<'_, S> {
                 {
                     return Ok(Some(Reply::Done));
                 }
-                let reply = self.session(peer, action, id, dir, fixture, now);
+                let reply = self.session(peer, action, id.clone(), dir, fixture, now);
+                self.identified(&reply, &id, title, agent)?;
                 if let Some(subscription) = &mut peer.subscription {
                     subscription.json = json;
                     subscription.labelled = labelled;
@@ -717,6 +727,7 @@ impl<S: Connection> Daemon<'_, S> {
                 self.reminder(&id, position, event, now)?;
             }
             Request::Advance => self.advance_fixture(now)?,
+            Request::ForgetTitles => self.live.forget_titles(&mut self.state)?,
             Request::Compatibility => {
                 return Ok(Some(Reply::Text(format!(
                     "{} {}",
@@ -725,16 +736,54 @@ impl<S: Connection> Daemon<'_, S> {
                 ))));
             }
             Request::Status => return Ok(Some(self.status(now))),
-            Request::Diagnostics => {
-                let mut bytes = vec![];
-                self.trace.log.export(&mut bytes).expect("write to memory");
-                return Ok(Some(Reply::Text(
-                    String::from_utf8(bytes).expect("JSON Lines"),
-                )));
-            }
+            Request::Diagnostics => return Ok(Some(self.diagnostics())),
             Request::Printed | Request::Stop => return Err("unexpected command"),
         }
         Ok(Some(Reply::Done))
+    }
+
+    fn diagnostics(&self) -> Reply {
+        let mut bytes = vec![];
+        self.trace.log.export(&mut bytes).expect("write to memory");
+        Reply::Text(String::from_utf8(bytes).expect("JSON Lines"))
+    }
+
+    /// The name and agent a session command brought, once the command itself
+    /// is taken.
+    fn identified(
+        &mut self,
+        reply: &Result<Option<Reply>, &'static str>,
+        id: &SessionId,
+        title: Option<String>,
+        agent: Option<String>,
+    ) -> Result<(), &'static str> {
+        if reply.is_err() {
+            return Ok(());
+        }
+        if let Some(agent) = agent {
+            Live::taken_by(&mut self.state, id, agent);
+        }
+        title.map_or(Ok(()), |title| self.live.name(&mut self.state, id, &title))
+    }
+
+    fn own(&self, checkout: &SessionId, own: &SessionId, agent: &str, now: Duration) -> Reply {
+        let id = crate::live::Binding::own(&self.state, checkout, own, agent, now);
+        Reply::Text(id.0.clone())
+    }
+
+    fn file_view(
+        &self,
+        id: &SessionId,
+        guard: &SessionId,
+        checkout: &(PathBuf, substate_protocol::RepositoryId),
+        path: &str,
+        now: Duration,
+    ) -> Result<Option<Reply>, &'static str> {
+        if crate::live::Binding::worktree_session(&self.state, id, checkout)? != *guard {
+            return Err("session changed");
+        }
+        let view = self.live.file_view(&self.state, id, path, now)?;
+        Ok(Some(Reply::FileView(view)))
     }
 
     fn deliver(
@@ -786,7 +835,13 @@ impl<S: Connection> Daemon<'_, S> {
             return Ok(true);
         }
         if sub.action.starts() {
-            let _ = send(&peer.stream, &Reply::Done);
+            let others = crate::live::Binding::beside(&self.state, &sub.id, clock());
+            let reply = if others.is_empty() {
+                Reply::Done
+            } else {
+                Reply::Text(output::beside(&sub.id.0, &others))
+            };
+            let _ = send(&peer.stream, &reply);
             return Ok(false);
         }
         // Keep explicit keys until this waiter exits. A new registration

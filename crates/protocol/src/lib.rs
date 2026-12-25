@@ -124,6 +124,10 @@ pub struct WorkingSet {
     /// on another is built on it there, so the two don't compete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<String>,
+    /// A random ID the sessions of one checkout share. Each reports all that
+    /// is edited there, whoever did it, so they are never compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<String>,
     pub report: ReportId,
     pub base: String,
     /// Repository-relative paths. Null means the ranges are unavailable.
@@ -180,6 +184,10 @@ impl WorkingSet {
         }
         if self.landed.as_ref().is_some_and(|c| !is_object_id(c)) {
             return Err("invalid landed commit");
+        }
+        let id = |id: &String| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit());
+        if !self.checkout.iter().all(id) {
+            return Err("invalid checkout ID");
         }
         for (path, commit) in &self.origins {
             if !self.files.contains_key(path) || !is_object_id(commit) {
@@ -380,6 +388,7 @@ impl Batch {
             messages: Vec::new(),
             deploy: None,
             standing: false,
+            no_deploy: false,
         })
         .collect();
         Self {
@@ -672,6 +681,20 @@ impl Clock {
 }
 
 #[test]
+fn a_checkout_is_named_by_an_id_and_never_by_its_path() {
+    let named = |checkout: &str| {
+        let json = format!(r#"{{"report":"r","base":"b","files":{{}},"checkout":"{checkout}"}}"#);
+        serde_json::from_str::<WorkingSet>(&json)
+            .unwrap()
+            .validate()
+    };
+    assert!(named(&"a1".repeat(16)).is_ok());
+    let path = "/home/someone/src/their-project1";
+    assert_eq!(path.len(), 32);
+    assert!(named(path).is_err());
+}
+
+#[test]
 fn provenance_is_optional_and_bounded_by_reported_paths() {
     let mut work = WorkingSet {
         task_title: None,
@@ -689,6 +712,7 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         branch: None,
         default_branch: None,
         commits: Vec::new(),
+        checkout: None,
         origins: BTreeMap::new(),
         files: BTreeMap::from([("a".into(), None)]),
     };

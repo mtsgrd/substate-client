@@ -66,9 +66,19 @@ pub trait Ask {
 pub struct Binding {
     pub actor: Registration,
     pub(super) root: PathBuf,
+    /// A random ID the sessions at `root` share, which says nothing of it.
+    #[serde(default)]
+    checkout: Option<String>,
+    /// The agent that started or last listened as this session, if its tool says.
+    #[serde(default)]
+    agent: Option<String>,
     ending: Option<ReportId>,
     #[serde(default)]
     labels: Labels,
+    // The session's name in the tool that runs it, which goes before one
+    // given at start: it is what the person sees, and it follows renames.
+    #[serde(default)]
+    tool_title: Option<String>,
     // Only the affected binding gets a new ID when a shared snapshot is
     // relabelled. Retain the same ID on retries, even across idle periods.
     #[serde(skip)]
@@ -106,17 +116,38 @@ impl Binding {
             next.repository_name = Some(name.clone());
         }
         if next != self.labels {
-            self.revision = match &tree.last {
-                Some(work) => Some((
-                    work.report.clone(),
-                    new_report_id().map_err(|_| "cannot generate report ID")?,
-                )),
-                None => None,
-            };
+            self.relabelled(tree)?;
             self.labels = next;
-            self.run.retry = Duration::ZERO;
-            self.run.published = None;
         }
+        Ok(())
+    }
+
+    /// Take the session's name in the tool that runs it. Empty is none.
+    fn name(&mut self, title: &str, tree: Option<&Tree>) -> Result<(), &'static str> {
+        let next = (!title.is_empty()).then(|| title.to_owned());
+        if next != self.tool_title {
+            if let Some(title) = &next {
+                substate_protocol::validate_task_title(title)?;
+            }
+            if let Some(tree) = tree {
+                self.relabelled(tree)?;
+            }
+            self.tool_title = next;
+        }
+        Ok(())
+    }
+
+    /// The labels are about to change, so what was observed is reported again.
+    fn relabelled(&mut self, tree: &Tree) -> Result<(), &'static str> {
+        self.revision = match &tree.last {
+            Some(work) => Some((
+                work.report.clone(),
+                new_report_id().map_err(|_| "cannot generate report ID")?,
+            )),
+            None => None,
+        };
+        self.run.retry = Duration::ZERO;
+        self.run.published = None;
         Ok(())
     }
 
@@ -141,8 +172,12 @@ impl Binding {
         }
         let mut report = work.clone();
         report.report.clone_from(report_id);
+        report.checkout.clone_from(&self.checkout);
         if matches!(self.actor.scope.audience, Audience::Personal(_)) {
-            report.task_title.clone_from(&self.labels.task_title);
+            report.task_title = self
+                .tool_title
+                .clone()
+                .or_else(|| self.labels.task_title.clone());
             // The name given at start, for commands on the personal dashboard.
             report.session_name = substate_protocol::validate_session_name(&name.0)
                 .is_ok()
@@ -258,6 +293,54 @@ impl Binding {
             .filter(|b| !b.ending() && &b.root == root && &b.actor.scope.repository == repository);
         let only = here.next()?;
         here.next().is_none().then(|| only.actor.session.clone())
+    }
+
+    /// The session a command that names none means: the checkout's, unless
+    /// another agent is at work as that one. Then it is the agent's own.
+    pub fn own<'a>(
+        state: &State,
+        checkout: &'a SessionId,
+        own: &'a SessionId,
+        agent: &str,
+        now: Duration,
+    ) -> &'a SessionId {
+        let begun = |id| {
+            let session = state.sessions.get(id)?;
+            let binding = session.binding.as_ref().filter(|b| !b.ending())?;
+            Some((session, binding))
+        };
+        let taken = begun(checkout).is_some_and(|(session, binding)| {
+            session.active(now) && binding.agent.as_deref().is_some_and(|a| a != agent)
+        });
+        if taken || begun(own).is_some() {
+            own
+        } else {
+            checkout
+        }
+    }
+
+    /// The other agents' sessions at work in this one's checkout: the name
+    /// and title of each.
+    pub fn beside(state: &State, id: &SessionId, now: Duration) -> Vec<(String, Option<String>)> {
+        let Some(mine) = state.sessions.get(id).and_then(|s| s.binding.as_ref()) else {
+            return vec![];
+        };
+        let sessions = state.sessions.iter().filter(|(_, s)| s.active(now));
+        sessions
+            .filter_map(|(other, s)| Some((other, s.binding.as_ref()?)))
+            .filter(|(other, b)| *other != id && !b.ending() && b.root == mine.root)
+            .filter(|(_, b)| b.agent.is_none() || b.agent != mine.agent)
+            .map(|(other, b)| (other.0.clone(), b.title().map(str::to_owned)))
+            .collect()
+    }
+
+    /// The tool's own name for the session goes before the one given.
+    fn title(&self) -> Option<&str> {
+        let given = self.labels.task_title.as_deref();
+        self.tool_title
+            .as_deref()
+            .or(given)
+            .filter(|t| !t.is_empty())
     }
 
     pub fn recover(&mut self) {
@@ -603,11 +686,19 @@ impl Live {
             machine: MachineId("local".into()),
         };
         self.open(&root, &scope)?;
+        let mut here = state.sessions.values().filter_map(|s| s.binding.as_ref());
+        let checkout = match here.find(|b| b.root == root).map(|b| &b.checkout) {
+            Some(Some(id)) => id.clone(),
+            _ => unique_id()?,
+        };
         let mut binding = Binding {
             actor,
             root,
+            checkout: Some(checkout),
+            agent: None,
             ending: None,
             labels: Labels::default(),
+            tool_title: None,
             revision: None,
             run: Activity {
                 starting: true,
@@ -619,6 +710,52 @@ impl Live {
         state.scope = Some(scope);
         state.register(id).binding = Some(binding);
         Ok(())
+    }
+
+    /// Take a session's name in the tool that runs it.
+    pub fn name(&self, state: &mut State, id: &SessionId, title: &str) -> Result<(), &'static str> {
+        match state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
+            Some(b) if !b.ending() => b.name(title, self.trees.get(&b.root)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Take which agent acts as a session.
+    pub fn taken_by(state: &mut State, id: &SessionId, agent: String) {
+        if let Some(b) = state.sessions.get_mut(id).and_then(|s| s.binding.as_mut()) {
+            b.agent = Some(agent);
+        }
+    }
+
+    /// Give sessions saved before checkouts had IDs theirs.
+    pub fn identify(state: &mut State) -> Result<(), &'static str> {
+        let mut ids = BTreeMap::<PathBuf, String>::new();
+        let bindings = || state.sessions.values().filter_map(|s| s.binding.as_ref());
+        for b in bindings() {
+            if let Some(id) = &b.checkout {
+                ids.insert(b.root.clone(), id.clone());
+            }
+        }
+        for b in state
+            .sessions
+            .values_mut()
+            .filter_map(|s| s.binding.as_mut())
+        {
+            if b.checkout.is_none() {
+                let id = match ids.get(&b.root) {
+                    Some(id) => id.clone(),
+                    None => unique_id()?,
+                };
+                ids.insert(b.root.clone(), id.clone());
+                b.checkout = Some(id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn forget_titles(&self, state: &mut State) -> Result<(), &'static str> {
+        let ids: Vec<_> = state.sessions.keys().cloned().collect();
+        ids.iter().try_for_each(|id| self.name(state, id, ""))
     }
 
     /// Watch what follows a printed signal. Returns what it settles about
@@ -820,11 +957,14 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
     let mut binding = Binding {
         actor: fixture.actor(&fixture.sessions[0]).unwrap(),
         root: PathBuf::new(),
+        checkout: Some("c".repeat(32)),
+        agent: None,
         ending: None,
         labels: Labels {
             task_title: Some("Personal title".into()),
             repository_name: Some("private-name".into()),
         },
+        tool_title: None,
         revision: Some((work.report.clone(), ReportId("renamed".into()))),
         run: Activity::default(),
     };
@@ -832,12 +972,24 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
     let report = binding.pending_report(&work, None, &name).unwrap();
     assert_eq!(report.report.0, "renamed");
     assert_eq!(report.session_name.as_deref(), Some("login"));
+    assert_eq!(report.checkout, binding.checkout);
     assert_eq!(
         binding.pending_report(&work, None, &name),
         Some(report.clone())
     );
     binding.run.published = Some(report.report);
     assert!(binding.pending_report(&work, None, &name).is_none());
+    // The tool's own name goes first, and the given one is kept beneath it.
+    let title = |binding: &Binding| {
+        let report = binding.pending_report(&work, None, &name);
+        report.and_then(|r| r.task_title)
+    };
+    binding.run.published = None;
+    binding.name("Name in the tool", None).unwrap();
+    assert_eq!(title(&binding).as_deref(), Some("Name in the tool"));
+    binding.name("", None).unwrap();
+    assert_eq!(title(&binding).as_deref(), Some("Personal title"));
+    binding.name("Name in the tool", None).unwrap();
     work.report = ReportId("new-observation".into());
     work.task_title = Some("private title".into());
     work.repository_name = Some("another-name".into());

@@ -1054,3 +1054,47 @@ fn a_branch_built_on_another_rebases_onto_it_when_it_changes() {
     let told = coordinator.apply(&id("revisions"), 4, work("4", 'd', &['d', 'c']));
     assert!(told.iter().all(|(_, s)| s.advice != Yield), "{told:?}");
 }
+
+#[test]
+fn sessions_in_one_checkout_wait_for_others_but_never_for_each_other() {
+    let mut coordinator = Coordinator::default();
+    let mut position = 0;
+    let mut report = |name: &str, checkout: char, start, commits: &[&str], pushed| {
+        position += 1;
+        let files = [("p.rs".to_owned(), Some(vec![lines(start, start + 5)]))];
+        let work = WorkingSet {
+            pushed,
+            commits: commits.iter().map(|c| (*c).to_owned()).collect(),
+            checkout: Some(checkout.to_string().repeat(32)),
+            ..working_set(&position.to_string(), "main", files.into())
+        };
+        let told = coordinator.apply(&id(name), position, work);
+        told.into_iter()
+            .map(|(to, signal)| (to.0, signal.advice))
+            .collect::<Vec<_>>()
+    };
+    // Each step reaches the service as one report from each, never at once:
+    // editing, committing, pushing, amending and editing on.
+    for (commits, pushed) in [
+        (&[][..], false),
+        (&["one"], false),
+        (&["one"], true),
+        (&["two"], false),
+        (&["two"], true),
+        (&["two"], false),
+    ] {
+        assert_eq!(report("a", 'c', 1, commits, pushed), []);
+        assert_eq!(report("b", 'c', 1, commits, pushed), []);
+    }
+    // Another checkout that pushes the same lines goes ahead of both, and
+    // both go on once it leaves them.
+    let ahead = report("z", 'd', 1, &["three"], true);
+    let to = |name: &str, advice| (name.to_owned(), advice);
+    assert!(
+        ahead.contains(&to("a", Yield)) && ahead.contains(&to("b", Yield)),
+        "{ahead:?}"
+    );
+    let mut left = coordinator.expire(&id("z"), 100, ReportId("100".into()));
+    left.retain(|(_, signal)| signal.advice == Resume);
+    assert_eq!(left.len(), 2, "{left:?}");
+}

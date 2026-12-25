@@ -1,7 +1,7 @@
 //! Names one branch removes and another still uses. Git merges the two
 //! cleanly when they touch no line in common, and the code breaks. All of it
 //! is read from the local repository, and none of it is ever sent.
-use crate::git::{Comparison, git};
+use crate::git::{Comparison, git, landed};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -96,6 +96,9 @@ const DEFINES: &[&str] = &[
 pub struct NameCheck {
     worktrees: HashMap<PathBuf, (String, Change)>,
     commits: HashMap<(String, String), Change>,
+    /// The last commit of each branch, by base and tip, that landed on the
+    /// trunk at the commit beside it.
+    landed: (String, HashMap<(String, String), Option<String>>),
 }
 
 impl NameCheck {
@@ -106,10 +109,28 @@ impl NameCheck {
         worktrees: &[Worktree],
         changed: &BTreeSet<PathBuf>,
     ) -> BTreeSet<Clash> {
+        let trunk = worktrees.first().and_then(|w| trunk(&w.root));
+        let tip = trunk.as_ref().map(|(_, tip)| tip.as_str());
+        if tip != Some(&self.landed.0) {
+            self.landed.0 = tip.unwrap_or_default().to_owned();
+            // What has all landed stays so as the trunk goes on.
+            let whole =
+                |(_, head): &(String, String), end: &mut Option<String>| end.as_ref() == Some(head);
+            self.landed.1.retain(whole);
+        }
+        // What landed under other commits is the trunk's by now, however the
+        // trunk has changed it since: only what comes after is still theirs.
+        let worktrees: Vec<_> = worktrees
+            .iter()
+            .map(|w| Worktree {
+                base: self.after_landing(&w.root, &w.base, &w.head),
+                ..w.clone()
+            })
+            .collect();
         self.worktrees.retain(|root, (base, _)| {
             !changed.contains(root) && worktrees.iter().any(|w| &w.root == root && &w.base == base)
         });
-        for w in worktrees {
+        for w in &worktrees {
             if !self.worktrees.contains_key(&w.root)
                 && let Some(change) = w.change()
             {
@@ -147,7 +168,6 @@ impl NameCheck {
             return found;
         };
         let mut kept = HashMap::new();
-        let trunk = trunk(&first.root);
         for w in &worktrees {
             let own = &self.worktrees[&w.root].1;
             if let Some((name, tip)) = &trunk {
@@ -169,9 +189,10 @@ impl NameCheck {
             if here.contains(&name) {
                 continue;
             }
+            let base = self.after_landing(&first.root, &base, &tip);
             let made = self.commit(&first.root, &base, &tip, &mut kept);
-            // A branch that landed under other commits may still be there: what
-            // the trunk has of it by now is the trunk's.
+            // One squashed as it landed can't be told by its commits: what the
+            // trunk has of it by now is the trunk's.
             let left = self.commit(&first.root, &trunk, &tip, &mut kept);
             let mut theirs = Change {
                 gone: made.gone.intersection(&left.gone).cloned().collect(),
@@ -197,6 +218,15 @@ impl NameCheck {
         }
         self.commits = kept;
         found
+    }
+
+    /// Where the work from `base` to `head` that has yet to land begins.
+    fn after_landing(&mut self, dir: &Path, base: &str, head: &str) -> String {
+        let (tip, known) = &mut self.landed;
+        let end = known
+            .entry((base.to_owned(), head.to_owned()))
+            .or_insert_with(|| landed(dir, base, head, tip));
+        end.clone().unwrap_or_else(|| base.to_owned())
     }
 
     fn commit(

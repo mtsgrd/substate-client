@@ -65,12 +65,16 @@ impl Store {
             ..Rows::default()
         };
         for (key, entry) in &self.entries {
-            let told = [(Wake::Changed, &entry.changed), (Wake::Noted, &entry.noted)];
-            for (wake, ids) in told {
-                for id in ids {
-                    let row = (id.0.clone(), key.clone(), wake);
-                    rows.wakes.insert(row, entry.position);
-                }
+            for id in &entry.changed {
+                let row = (id.0.clone(), key.clone(), Wake::Changed);
+                rows.wakes.insert(row, entry.position);
+            }
+            for id in &entry.noted {
+                // An old deploy is introduced as a note: whoever reads the
+                // one row by its position has to find the other.
+                let at = entry.introduced.get(id).copied().unwrap_or_default();
+                let row = (id.0.clone(), key.clone(), Wake::Noted);
+                rows.wakes.insert(row, at.max(entry.position));
             }
             for (id, at) in &entry.introduced {
                 let row = (id.0.clone(), key.clone(), Wake::Introduced);
@@ -153,13 +157,13 @@ impl Store {
         Ok(store)
     }
 
-    /// Whether any key here is a deploy, which [`Store::notices`] judges by the keys under
-    /// [`super::LANDINGS`] and the session's own key.
+    /// Whether any key here is a deploy or a landing. [`Store::notices`] judges a deploy by the
+    /// keys under [`super::LANDINGS`] and the session's own key, and a landing by every deploy.
     #[must_use]
-    pub fn has_deploy(&self) -> bool {
+    pub fn needs_more(&self) -> bool {
         self.entries
-            .values()
-            .any(|entry| entry.deployed().is_some())
+            .iter()
+            .any(|(key, entry)| entry.deployed().is_some() || entry.landed(key).is_some())
     }
 }
 

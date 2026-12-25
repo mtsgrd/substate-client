@@ -62,19 +62,23 @@ pub fn project(active: &BTreeMap<SessionId, WorkingSet>) -> BTreeMap<String, Bui
         .iter()
         .map(|(id, name)| {
             let work = &active[*id];
+            // Sessions in one checkout report the same edits, whoever made them.
+            let elsewhere = |other: &SessionId| {
+                work.checkout.is_none() || active[other].checkout != work.checkout
+            };
             let overlaps: Vec<Json> = work
                 .files
                 .keys()
-                .filter(|path| editors[path.as_str()].len() > 1)
-                .take(MAX_OVERLAPS)
-                .map(|path| {
+                .filter_map(|path| {
                     let with: Vec<Json> = editors[path.as_str()]
                         .iter()
-                        .filter(|other| *other != id)
+                        .filter(|other| *other != id && elsewhere(other))
                         .map(|other| names[*other].clone().into())
                         .collect();
-                    object([("path", path.clone().into()), ("with", with.into())])
+                    (!with.is_empty())
+                        .then(|| object([("path", path.clone().into()), ("with", with.into())]))
                 })
+                .take(MAX_OVERLAPS)
                 .collect();
             let files: Vec<Json> = work
                 .files

@@ -417,8 +417,31 @@ fn cancelled_wait_keeps_observation_until_explicit_end() {
     let wait = run.start(&["watch", "--session", "login"]);
     run.until("waits=1");
     run.cli(&["end", "--session", "login"]);
-    assert!(!finish(wait).status.success());
+    // Its listener ends as asked, not as if something broke.
+    let ended = finish(wait);
+    assert!(ended.status.success());
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert_eq!(said.trim_end(), "Ended: login. Don't rearm this one.");
     run.until("active=0 waits=0");
+}
+
+#[test]
+fn ending_one_session_leaves_its_listener_waiting_for_the_others() {
+    let run = Run::new();
+    run.collision();
+    let both = ["watch", "--session", "login", "--session", "expiry"];
+    // The overlap wakes the first listener at once; the next one waits.
+    run.cli(&both);
+    let mut watch = run.start(&both);
+    run.until("active=3 waits=2");
+    run.cli(&["end", "--session", "login"]);
+    run.until("active=2 waits=1");
+    assert!(watch.try_wait().unwrap().is_none());
+    run.cli(&["end", "--session", "expiry"]);
+    let ended = finish(watch);
+    assert!(ended.status.success());
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(said.contains("Ended: login, expiry. Don't rearm"), "{said}");
 }
 
 #[test]
@@ -1395,7 +1418,7 @@ fn start_accepts_optional_personal_labels_in_any_order_and_rejects_bad_values() 
     assert!(!run.cli(&["daemon", "diagnostics"]).contains("Fix login"));
 }
 
-fn reply_to_start(socket: &UnixListener, success: bool) {
+fn reply_to_start(socket: &UnixListener, success: bool) -> serde_json::Value {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
 
@@ -1418,6 +1441,35 @@ fn reply_to_start(socket: &UnixListener, success: bool) {
         json!({"Error":"private message"})
     };
     writeln!(stream, "{reply}").unwrap();
+    request["Session"].clone()
+}
+
+#[test]
+fn a_session_takes_its_title_from_claude_code_until_titles_are_off() {
+    use serde_json::{Value, json};
+
+    let (home, socket, _usage) = counting_daemon();
+    let config = tempfile::tempdir().unwrap();
+    let project = config.path().join("projects").join("elsewhere");
+    fs::create_dir_all(&project).unwrap();
+    let record = json!({"type":"custom-title","customTitle":"Fix sign-in","sessionId":"s-1"});
+    let file = format!("{}\n{record}\n", json!({"type":"user","message":"private"}));
+    fs::write(project.join("s-1.jsonl"), file).unwrap();
+    let start = |id: &str| {
+        let mut cmd = session_command(home.path(), "start");
+        cmd.env("CLAUDE_CONFIG_DIR", config.path())
+            .env("CLAUDE_CODE_SESSION_ID", id);
+        let child = cmd.spawn().unwrap();
+        let request = reply_to_start(&socket, true);
+        assert!(finish(child).status.success());
+        assert!(!request.to_string().contains("private message"));
+        request["title"].clone()
+    };
+    assert_eq!(start("s-1"), "Fix sign-in");
+    assert_eq!(start("s-2"), Value::Null);
+    assert_eq!(start("../elsewhere/s-1"), Value::Null);
+    fs::write(home.path().join("titles"), "off\n").unwrap();
+    assert_eq!(start("s-1"), "");
 }
 
 /// A fake daemon with no pairing or network, and the socket its counts

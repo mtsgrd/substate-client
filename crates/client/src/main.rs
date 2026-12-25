@@ -21,6 +21,7 @@ mod roles;
 mod runtime;
 mod skills;
 mod state;
+mod titles;
 mod trace;
 mod tracking;
 mod update;
@@ -87,6 +88,13 @@ enum Request {
     OnlySession {
         checkout: (PathBuf, substate_protocol::RepositoryId),
     },
+    /// The session a command that names none means, as text: the checkout's
+    /// or, when another agent works as that one, the agent's own.
+    Own {
+        checkout: SessionId,
+        own: SessionId,
+        agent: String,
+    },
     Session {
         #[serde(default)]
         guard: Option<SessionId>,
@@ -105,7 +113,15 @@ enum Request {
         /// one, instead of taking over from it.
         #[serde(default)]
         joins: bool,
+        /// The session's name in the tool that runs it, or empty for none.
+        #[serde(default)]
+        title: Option<String>,
+        /// The agent that acts as the session, if its tool says.
+        #[serde(default)]
+        agent: Option<String>,
     },
+    /// Titles were turned off: no session here has one of its tool's.
+    ForgetTitles,
     Reminder {
         id: SessionId,
         position: u64,
@@ -132,6 +148,8 @@ enum Reply {
     Text(String),
     /// A newer listener now waits for this session: this wait ends.
     Replaced,
+    /// The session this wait listens for was ended.
+    Ended,
     /// The listener the session has now watches the named keys too.
     Added,
     Advice(Option<u64>),
@@ -209,9 +227,11 @@ fn communicate(
             Reply::Error(message) => return Err(io::Error::other(message)),
             Reply::Text(text) => return out.write_all(text.as_bytes()),
             Reply::Replaced => {
-                if let Some(name) = &name {
-                    taken_over().push(name.clone());
-                }
+                gone().extend(name.map(Gone::Taken));
+                return Ok(());
+            }
+            Reply::Ended => {
+                gone().extend(name.map(Gone::Ended));
                 return Ok(());
             }
             Reply::Added => {
@@ -364,6 +384,7 @@ fn run(args: &[&str], joins: bool) -> io::Result<()> {
         ["report", files @ ..] => return report(files),
         ["track"] => return tracking::track(),
         ["ignore"] => return tracking::ignore(),
+        ["titles", words @ ..] => return titles::run(words),
         ["read", key, "--session", name, "--json"] => return watch::read(key, name),
         [words @ .., "--session", name, "--json"] if words.first() == Some(&"set") => {
             return watch::set(words, name);
@@ -412,6 +433,14 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
     if fixture {
         Scenario::login().actor(&id).map_err(io::Error::other)?;
     }
+    let named = action.starts() || action.waits() || action == Action::Read;
+    let title = if named && !fixture {
+        titles::current()?
+    } else {
+        None
+    };
+    let acts = (action.starts() || action.waits()) && !fixture;
+    let agent = acts.then(identity::agent).flatten();
     Ok(Request::Session {
         guard: None,
         fixture,
@@ -421,6 +450,8 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
         json,
         labelled,
         joins: false,
+        title,
+        agent,
     })
 }
 
@@ -489,22 +520,58 @@ fn watch_sessions<'a>(first: Action, names: impl Iterator<Item = &'a str>) -> io
             let _ = done.send((name, communicate(stream, request, Some(&home), out)));
         });
     }
-    // A session a newer listener took over leaves this one waiting for the
-    // rest. The others still wait when one wakes; leaving ends them.
+    // A session that ended, or that a newer listener took over, leaves this
+    // one waiting for the rest. The others still wait when one wakes; leaving ends them.
     loop {
         let (name, result) = ended.recv().map_err(io::Error::other)?;
         waiting -= 1;
-        if waiting == 0 || result.is_err() || !taken_over().contains(&name) {
+        if waiting == 0 || result.is_err() || !gone().iter().any(|g| g.name() == name) {
             return result;
         }
     }
 }
 
-/// The sessions whose wait a newer listener took over while this one ran.
-fn taken_over() -> std::sync::MutexGuard<'static, Vec<String>> {
-    static TAKEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    TAKEN
-        .lock()
+/// A session this listener no longer waits for.
+#[derive(Clone)]
+enum Gone {
+    /// A newer listener waits for it now.
+    Taken(String),
+    /// It was ended.
+    Ended(String),
+}
+
+impl Gone {
+    fn name(&self) -> &str {
+        match self {
+            Self::Taken(name) | Self::Ended(name) => name,
+        }
+    }
+}
+
+/// Why this listener no longer waits for `gone`.
+fn why(gone: &[Gone]) -> String {
+    let names = |ended: bool| {
+        let of = gone
+            .iter()
+            .filter(|g| matches!(g, Gone::Ended(_)) == ended)
+            .map(Gone::name);
+        of.collect::<Vec<_>>().join(", ")
+    };
+    let (taken, ended) = (names(false), names(true));
+    let mut said = vec![];
+    if !taken.is_empty() {
+        said.push(format!("A newer listener now waits for {taken}."));
+    }
+    if !ended.is_empty() {
+        said.push(format!("Ended: {ended}."));
+    }
+    said.join(" ")
+}
+
+/// The sessions this listener stopped waiting for while it ran.
+fn gone() -> std::sync::MutexGuard<'static, Vec<Gone>> {
+    static GONE: std::sync::Mutex<Vec<Gone>> = std::sync::Mutex::new(Vec::new());
+    GONE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -583,7 +650,7 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
     let mode = if home.is_embedded() {
         "Local only. Stopping the daemon clears local sessions."
     } else {
-        "Reporting tracked paths, ranges and Git metadata to your configured workspace."
+        "Reporting its title, tracked paths, ranges and Git metadata to your configured workspace."
     };
     writeln!(out, "Watching this checkout. {mode}")?;
     writeln!(out, "Session: {}", id.0)?;
@@ -685,7 +752,7 @@ fn listen_again(error: &io::Error, command: &[&str]) -> bool {
 
 /// `watch --follow`: one watch after another, each wake printed whole as it
 /// comes, for a tool that turns printed lines into messages. It ends only on
-/// an error, or once newer listeners have taken over all its sessions.
+/// an error, or once every session it waits for ended or was taken over.
 fn follow(rest: &[&str]) -> io::Result<i32> {
     let mut words = vec!["watch"];
     words.extend(rest);
@@ -706,19 +773,16 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
         }
         told_moved = moved;
         io::stdout().flush()?;
-        // Sessions a newer listener took over are its now: listen on for the
-        // rest, and stop once none is left.
-        let taken = taken_over().clone();
-        if !taken.is_empty() {
-            let Some(kept) = without_sessions(&words, &taken) else {
-                println!(
-                    "A newer listener now waits for {}. This one has stopped.",
-                    taken.join(", ")
-                );
+        // Listen on for the sessions neither ended nor taken over, and stop
+        // once none is left.
+        let left = gone().clone();
+        if !left.is_empty() {
+            let Some(kept) = without_sessions(&words, &left) else {
+                println!("{} This one has stopped.", why(&left));
                 return Ok(0);
             };
             words = kept;
-            taken_over().clear();
+            gone().clear();
         }
         // A wait that ends at once, without a wake, is never retried in a spin.
         if began.elapsed() < std::time::Duration::from_secs(1) {
@@ -727,21 +791,21 @@ fn follow(rest: &[&str]) -> io::Result<i32> {
     }
 }
 
-/// `words` without the sessions a newer listener took over (`taken`): run
-/// with them, a watch would take them back. `None` once it took them all.
-fn without_sessions<'a>(words: &[&'a str], taken: &[String]) -> Option<Vec<&'a str>> {
+/// `words` without the sessions in `gone`: run with them, a watch would take
+/// them back or fail. `None` once all of them are.
+fn without_sessions<'a>(words: &[&'a str], gone: &[Gone]) -> Option<Vec<&'a str>> {
     let mut kept = Vec::with_capacity(words.len());
     let mut iter = words.iter();
     while let Some(&word) = iter.next() {
         if word != "--session" {
             kept.push(word);
         } else if let Some(&name) = iter.next()
-            && !taken.iter().any(|t| t == name)
+            && !gone.iter().any(|g| g.name() == name)
         {
             kept.extend(["--session", name]);
         }
     }
-    (taken.is_empty() || kept.contains(&"--session")).then_some(kept)
+    (gone.is_empty() || kept.contains(&"--session")).then_some(kept)
 }
 
 /// After a session starts or a watch ends, whether the default branch has
@@ -784,26 +848,26 @@ fn rearm(words: &[&str]) -> Option<String> {
     let named = rest.iter().take_while(|w| !w.starts_with("--")).count();
     if named > 0 {
         let plain = [&["watch"], &rest[named..]].concat();
-        let line = rearm_without(&plain, &taken_over());
+        // Nothing to hear of a key either, for a session that is gone.
+        if without_sessions(&plain, &gone()).is_none() {
+            return Some(rearm_without(&plain, &gone()));
+        }
+        let line = rearm_without(&plain, &gone());
         return Some(format!(
             "{line}\nThe wake ended the watch of each key it names. To hear the next change too, name the key again."
         ));
     }
-    Some(rearm_without(words, &taken_over()))
+    Some(rearm_without(words, &gone()))
 }
 
-/// The rearm line, leaving out sessions a newer listener took over. With
-/// none left, say so.
-fn rearm_without(words: &[&str], taken: &[String]) -> String {
-    match without_sessions(words, taken) {
+/// The rearm line, leaving out sessions in `gone`. With none left, say so.
+fn rearm_without(words: &[&str], gone: &[Gone]) -> String {
+    match without_sessions(words, gone) {
         Some(kept) => format!(
             "This watch has ended. Act on it, then rearm it in the background: substate {}",
             kept.join(" ")
         ),
-        None => format!(
-            "A newer listener now waits for {}. Don't rearm this one.",
-            taken.join(", ")
-        ),
+        None => format!("{} Don't rearm this one.", why(gone)),
     }
 }
 
@@ -835,15 +899,23 @@ mod tests {
 
     #[test]
     fn a_watch_a_newer_listener_took_over_rearms_only_what_it_kept() {
+        use super::Gone::{Ended, Taken};
         let words = ["watch", "--session", "a", "--session", "b"];
-        let line = super::rearm_without(&words, &["a".into()]);
+        let line = super::rearm_without(&words, &[Ended("a".into())]);
         assert!(line.ends_with("substate watch --session b"), "{line}");
-        let line = super::rearm_without(&words, &["a".into(), "b".into()]);
+        let line = super::rearm_without(&words, &[Ended("a".into()), Taken("b".into())]);
+        assert_eq!(
+            line,
+            "A newer listener now waits for b. Ended: a. Don't rearm this one."
+        );
+        let line = super::rearm_without(&words, &[Taken("a".into())]);
+        assert!(line.ends_with("substate watch --session b"), "{line}");
+        let line = super::rearm_without(&words, &[Taken("a".into()), Taken("b".into())]);
         assert_eq!(
             line,
             "A newer listener now waits for a, b. Don't rearm this one."
         );
-        let line = super::rearm_without(&["watch"], &["a".into()]);
+        let line = super::rearm_without(&["watch"], &[Taken("a".into())]);
         assert!(line.starts_with("A newer listener"), "{line}");
         let line = super::rearm_without(&["watch"], &[]);
         assert!(line.ends_with("background: substate watch"), "{line}");

@@ -13,6 +13,11 @@ const GUIDE: &[u8] = include_bytes!("../SKILL.md");
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.1.12
+    (
+        19550,
+        "44ab1be69f73ea7f2fc18bbe1bb9ff539fdcfa46cdf7e57939fb66b5f90d6c27",
+    ),
     // 0.1.9
     (
         18738,
@@ -143,6 +148,68 @@ fn location(var: &str, fallback: Option<PathBuf>) -> io::Result<PathBuf> {
     Ok(path.components().collect())
 }
 
+struct Tool {
+    name: &'static str,
+    config: PathBuf,
+    /// Holds its skills.
+    root: PathBuf,
+}
+
+fn tools(home: &Path) -> io::Result<[Tool; 2]> {
+    let codex = location("CODEX_HOME", Some(home.join(".codex")))?;
+    let claude = location("CLAUDE_CONFIG_DIR", Some(home.join(".claude")))?;
+    Ok([
+        Tool {
+            name: "Codex",
+            config: codex,
+            // Codex reads this directory even with a custom CODEX_HOME.
+            root: home.join(".agents"),
+        },
+        Tool {
+            name: "Claude Code",
+            root: claude.clone(),
+            config: claude,
+        },
+    ])
+}
+
+/// What a person's own instructions say to have every session use Substate.
+/// With the skill alone, most sessions never open it (`evals/shared.py`).
+pub(super) const LINE: &str = "Several agents work at once in my Git repositories, coordinated with \
+Substate. Follow the substate skill before you start coding in one.";
+
+/// The user's own instructions for each tool that has the skill, where they
+/// don't mention Substate yet. Only looks: the user decides, and their agent
+/// writes.
+pub(super) fn unmentioned() -> io::Result<Vec<PathBuf>> {
+    let mut files = vec![];
+    for tool in tools(&location("HOME", None)?)? {
+        if !tool.config.is_dir() || !tool.root.join("skills/substate/SKILL.md").is_file() {
+            continue;
+        }
+        let read = |name: &str| {
+            let file = tool.config.join(name);
+            let text = fs::read(&file).unwrap_or_default();
+            (file, String::from_utf8_lossy(&text).to_lowercase())
+        };
+        let (file, text) = if tool.name == "Codex" {
+            // Codex reads an override in place of the ordinary file.
+            let over = read("AGENTS.override.md");
+            if over.1.trim().is_empty() {
+                read("AGENTS.md")
+            } else {
+                over
+            }
+        } else {
+            read("CLAUDE.md")
+        };
+        if !text.contains("substate") {
+            files.push(file);
+        }
+    }
+    Ok(files)
+}
+
 pub(super) fn run(words: &[&str]) -> io::Result<()> {
     let action = match words {
         ["install"] => Action::Install,
@@ -153,18 +220,11 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
     if !directory(&home, false)? {
         return Err(io::Error::other("HOME does not exist"));
     }
-    let codex = location("CODEX_HOME", Some(home.join(".codex")))?;
-    let claude = location("CLAUDE_CONFIG_DIR", Some(home.join(".claude")))?;
-    // Codex reads the shared user skill directory even with a custom CODEX_HOME.
-    // Uninstall can still find the guide after the tool itself was removed.
-    let agents = home.join(".agents");
     let mut out = io::stdout().lock();
     let mut errors = Vec::new();
-    for (name, config, root) in [
-        ("Codex", &codex, &agents),
-        ("Claude Code", &claude, &claude),
-    ] {
-        match manage(config, root, action) {
+    // Uninstall can still find the guide after the tool itself was removed.
+    for Tool { name, config, root } in tools(&home)? {
+        match manage(&config, &root, action) {
             Ok(status) => writeln!(out, "{name} skill: {status}")?,
             Err(why) => errors.push(format!("{name} skill: {why}")),
         }

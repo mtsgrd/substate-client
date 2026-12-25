@@ -32,6 +32,7 @@ fn active() -> BTreeMap<SessionId, WorkingSet> {
                 branch: None,
                 default_branch: None,
                 commits: Vec::new(),
+                checkout: None,
                 origins: BTreeMap::new(),
                 git: None,
                 report: ReportId("r".into()),
@@ -207,6 +208,7 @@ fn exact_subscriptions_coalesce_without_own_echoes() {
                 messages: vec![],
                 deploy: None,
                 standing: false,
+                no_deploy: false,
             }]
         );
         assert!(store.notices(&id(name), 16).is_empty());
@@ -649,6 +651,13 @@ fn sessions_are_keys_that_say_where_they_overlap_and_clear_when_they_end() {
         (store.position(), store.notices(&id("d"), 11).len()),
         (12, 5)
     );
+    // Sessions in one checkout report the same edits, which is no overlap.
+    let mut together = active.clone();
+    for name in ["a", "b"] {
+        together.get_mut(&id(name)).unwrap().checkout = Some("c".repeat(32));
+    }
+    let shared = &sessions::project(&together)["login"].value["overlaps"];
+    assert_eq!(*shared, serde_json::json!([]));
     // A session that ends is cleared, and the one it met no longer overlaps.
     active.remove(&id("a"));
     store.reflect_sessions(&context(4, &active));
@@ -1055,6 +1064,26 @@ fn a_deploy_that_may_be_held_does_not_end_a_watch_once() {
     store.run("a", rollout(KEY, "deployed", "2"), 3);
     store.run("a", rollout(KEY, "deployed", "3"), 4);
     assert_eq!(told(&store, "b", 13), [KEY]);
+}
+
+#[test]
+fn a_session_hears_with_its_landing_that_it_watches_no_deploy() {
+    let (store, run) = landed_once();
+    let unwatched = |watching: &str, name: &str| {
+        let mut store = store.clone();
+        run(&mut store, name, watch(&["land/fix", watching], false), 3);
+        run(&mut store, "a", land("fix", "2"), 4);
+        let notices = store.notices(&id(name), 0);
+        let landing = notices.iter().find(|n| n.key == "land/fix").unwrap();
+        landing.no_deploy
+    };
+    assert!(unwatched("checks/**", "b"));
+    assert!(!unwatched("deploy/*", "b"));
+    // Nor is there one to watch where none is reported.
+    let mut bare = Store::default();
+    run(&mut bare, "b", watch(&["land/fix"], false), 1);
+    run(&mut bare, "a", land("fix", "1"), 2);
+    assert!(!bare.notices(&id("b"), 0)[0].no_deploy);
 }
 
 #[test]

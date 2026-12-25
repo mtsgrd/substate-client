@@ -139,6 +139,42 @@ fn a_landed_branch_left_behind_does_not_use_what_main_has_since_removed() {
 }
 
 #[test]
+fn what_landed_is_not_its_branchs_however_main_has_changed_it_since() {
+    let (repo, [mut a, mut b]) = repo();
+    let (main, linked) = (&repo.main, &repo.linked);
+    let base = b.base.clone();
+    fs::write(linked.join("feature.ts"), "run(LISTED, 1);\n").unwrap();
+    commit(linked, "feature");
+    let feature = run_git(linked, &["rev-parse", "HEAD"]);
+    run_git(
+        linked,
+        &["update-ref", "refs/remotes/origin/bob/feature", "HEAD"],
+    );
+    // It lands on top of another commit, and main then edits its line.
+    run_git(linked, &["reset", "-q", "--hard", &base]);
+    fs::write(linked.join("other.ts"), "").unwrap();
+    commit(linked, "other");
+    run_git(linked, &["cherry-pick", &feature]);
+    fs::write(linked.join("feature.ts"), "run(LISTED, 2);\n").unwrap();
+    commit(linked, "edit");
+    run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    // a is on that main and removes the name everywhere.
+    run_git(main, &["reset", "-q", "--hard", "origin/main"]);
+    a.base = run_git(main, &["rev-parse", "HEAD"]);
+    a.head.clone_from(&a.base);
+    fs::write(main.join("rule.ts"), "").unwrap();
+    fs::write(main.join("feature.ts"), "run(2);\n").unwrap();
+    assert!(check(std::slice::from_ref(&a)).is_empty());
+    // Nor is it its worktree's, until that uses the name anew.
+    run_git(linked, &["reset", "-q", "--hard", &feature]);
+    b.head = feature;
+    let both = [a, b];
+    assert!(check(&both).is_empty());
+    fs::write(linked.join("more.ts"), "run(LISTED);\n").unwrap();
+    assert_eq!(check(&both).len(), 2);
+}
+
+#[test]
 fn a_worktree_is_read_again_only_when_it_changed() {
     let (repo, both) = repo();
     fs::write(repo.linked.join("feature.ts"), "run(LISTED);\n").unwrap();

@@ -171,6 +171,13 @@ impl Entry {
         self.value.deployed()
     }
 
+    /// For the key of a branch that landed, the commit it landed as.
+    fn landed(&self, key: &str) -> Option<String> {
+        let Value::Custom { value, commit, .. } = &self.value;
+        let (_, commit) = crate::github::landing(key, value, commit.as_ref()?)?;
+        Some(commit)
+    }
+
     fn cleared(&self) -> bool {
         matches!(&self.value, Value::Custom { value, .. } if value.is_null())
     }
@@ -249,6 +256,7 @@ impl Entry {
             messages,
             deploy: None,
             standing,
+            no_deploy: false,
         })
     }
 
@@ -327,11 +335,33 @@ impl Store {
                         live,
                         landed: self.landed.get(id).cloned().unwrap_or_default(),
                     });
+                notice.no_deploy = self.lands_unwatched(id, key, entry);
                 Some(notice)
             })
             .collect();
         pending.sort_by_key(|notice| notice.position);
         pending
+    }
+
+    /// Whether the key says work the session landed is in, deploys are
+    /// reported here, and it watches none of them.
+    fn lands_unwatched(&self, id: &SessionId, key: &str, entry: &Entry) -> bool {
+        let Some(commit) = entry.landed(key) else {
+            return false;
+        };
+        if !self.landed.get(id).is_some_and(|own| own.contains(&commit)) {
+            return false;
+        }
+        let watched = |key: &str| {
+            let names = self.subscriptions.get(id);
+            names.is_some_and(|names| names.iter().any(|name| watches(name, key)))
+        };
+        let mut deploys = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.deployed().is_some())
+            .peekable();
+        deploys.peek().is_some() && !deploys.any(|(key, _)| watched(key))
     }
 
     /// Whether a deploy wakes this session only when it carries work the
@@ -385,11 +415,8 @@ impl Store {
             let own = key
                 .strip_prefix(LANDINGS)
                 .is_some_and(|b| crate::github::same_branch(branch, b));
-            let landed = self.entries.get(key).is_some_and(|entry| {
-                matches!(&entry.value, Value::Custom { value, commit: Some(commit), .. }
-                    if crate::github::landing(key, value, commit).is_some())
-            });
-            own && !landed
+            let entry = self.entries.get(key);
+            own && entry.and_then(|entry| entry.landed(key)).is_none()
         })
     }
 

@@ -124,6 +124,7 @@ impl TestService {
                     messages: vec![],
                     deploy: None,
                     standing: false,
+                    no_deploy: false,
                 }],
             },
         ));
@@ -385,6 +386,8 @@ impl<'a> Server<'a> {
             json: false,
             labelled: false,
             joins: false,
+            title: None,
+            agent: None,
         })
     }
 }
@@ -552,6 +555,8 @@ fn late_codex_requests_cannot_reopen_or_rebind_a_finished_session() {
                 json: false,
                 labelled: false,
                 joins: false,
+                title: None,
+                agent: None,
             })
             .unwrap()
     };
@@ -590,6 +595,8 @@ fn losing_the_print_confirmation_does_not_repeat_a_listener() {
         json: false,
         labelled: false,
         joins: false,
+        title: None,
+        agent: None,
     };
     // Drop the reply socket just after Printed, with the original
     // registration still available for an accidental second subscription.
@@ -628,6 +635,8 @@ fn a_confirmation_arriving_after_a_slow_tick_is_not_dropped() {
         json: false,
         labelled: false,
         joins: false,
+        title: None,
+        agent: None,
     };
     send(&stream, &wait).unwrap();
     assert_eq!(cursors.recv_timeout(REQUEST_TIMEOUT).unwrap(), 0);
@@ -678,6 +687,8 @@ fn a_wake_sent_after_a_stall_still_has_its_time_to_confirm() {
         json: false,
         labelled: false,
         joins: false,
+        title: None,
+        agent: None,
     };
     send(&stream, &wait).unwrap();
     // Saving before a wake leaves can stall past a listener's whole time
@@ -856,6 +867,8 @@ fn a_disconnected_terminal_cannot_follow_a_reused_name() {
         json: false,
         labelled: false,
         joins: false,
+        title: None,
+        agent: None,
     };
     let stream = home.client(false).unwrap().unwrap();
     let mut replies = crate::listener::Replies::open(stream, request, Some(&home)).unwrap();
@@ -1055,6 +1068,8 @@ fn repository_notices_use_the_same_peek_print_and_acknowledgment_as_overlap() {
         json: false,
         labelled: false,
         joins: false,
+        title: None,
+        agent: None,
     };
     let stream = home.client(false).unwrap().unwrap();
     assert_eq!(
@@ -1223,6 +1238,7 @@ fn changed(key: &str) -> Batch {
             messages: vec![],
             deploy: None,
             standing: false,
+            no_deploy: false,
         }],
         failures: vec![],
         position: 10,
@@ -1241,6 +1257,8 @@ fn watching(words: &[&str], joins: bool, dir: &Path) -> Request {
         json: false,
         labelled: false,
         joins,
+        title: None,
+        agent: None,
     }
 }
 
@@ -1877,6 +1895,8 @@ fn switch_with_listener(action: Action) {
             json: false,
             labelled: false,
             joins: false,
+            title: None,
+            agent: None,
         },
     )
     .unwrap();
@@ -2055,24 +2075,12 @@ fn a_deploy_wakes_a_session_only_with_work_it_landed() {
             live: true,
             landed: vec![ours.clone()],
         });
-        *service.pending.lock().unwrap() = Some((
-            actor.clone(),
-            Batch {
-                failures: vec![],
-                position,
-                keys: vec![keys::Notice {
-                    position,
-                    kind: keys::Kind::Changed,
-                    key: key.into(),
-                    status: "deployed".into(),
-                    commit: Some(commit.into()),
-                    told: vec![],
-                    messages: vec![],
-                    deploy,
-                    standing: false,
-                }],
-            },
-        ));
+        let mut batch = changed(key);
+        batch.position = position;
+        let notice = &mut batch.keys[0];
+        (notice.position, notice.status) = (position, "deployed".into());
+        (notice.commit, notice.deploy) = (Some(commit.into()), deploy);
+        *service.pending.lock().unwrap() = Some((actor.clone(), batch));
     };
     let read = || server.session(Action::Read, "a", &repo.main).unwrap();
     publish(1, "deploy/web", &theirs, true);

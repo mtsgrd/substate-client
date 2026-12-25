@@ -9,12 +9,42 @@ pub(super) fn default_session() -> io::Result<SessionId> {
         return Err(io::Error::other(crate::HELP));
     }
     let run = substate_client::remote::cloud_run(&crate::Home::base_path()?);
-    checkout_session(&std::env::current_dir()?, run.as_deref())
+    let dir = std::env::current_dir()?;
+    let checkout = checkout_session(&dir, run.as_deref(), None)?;
+    let Some(agent) = agent() else {
+        return Ok(checkout);
+    };
+    let own = checkout_session(&dir, run.as_deref(), Some(&agent))?;
+    // Without a daemon to ask, no other agent is at work here.
+    Ok(ask(&checkout, own, agent).unwrap_or(checkout))
+}
+
+fn ask(checkout: &SessionId, own: SessionId, agent: String) -> Option<SessionId> {
+    let stream = crate::Home::private().ok()?.connect().ok()??;
+    let request = crate::Request::Own {
+        checkout: checkout.clone(),
+        own,
+        agent,
+    };
+    let mut id = vec![];
+    crate::exchange(stream, request, &mut id).ok()?;
+    let id = String::from_utf8(id).ok()?;
+    (!id.is_empty()).then_some(SessionId(id))
+}
+
+/// Which agent runs this command, where its tool says: one it began in turn
+/// has both tools' IDs, and so is another.
+pub(super) fn agent() -> Option<String> {
+    let ids = ["CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID"].map(|name| {
+        let id = std::env::var(name).unwrap_or_default();
+        id.chars().take(128).collect::<String>()
+    });
+    ids.iter().any(|id| !id.is_empty()).then(|| ids.join("/"))
 }
 
 /// Every cloud container has the repository at the same path, so its run
 /// tells its session from the others'.
-fn checkout_session(dir: &Path, run: Option<&str>) -> io::Result<SessionId> {
+fn checkout_session(dir: &Path, run: Option<&str>, agent: Option<&str>) -> io::Result<SessionId> {
     let (root, repository) = crate::git_setup::discover(dir).map_err(io::Error::other)?;
     // Match the observer's repository identity scheme. The canonical root
     // distinguishes linked checkouts. Neither HEAD nor a branch name is stable.
@@ -23,6 +53,10 @@ fn checkout_session(dir: &Path, run: Option<&str>) -> io::Result<SessionId> {
     if let Some(run) = run {
         input.push(0);
         input.extend_from_slice(run.as_bytes());
+    }
+    if let Some(agent) = agent {
+        input.extend_from_slice(b"\0agent\0");
+        input.extend_from_slice(agent.as_bytes());
     }
     let digest = substate_observation::hash_object(&root, &input)?
         .ok_or_else(|| io::Error::other("cannot identify checkout"))?;
@@ -38,27 +72,35 @@ mod worktrees {
 fn checkout_id_survives_aliases_and_branch_changes_but_separates_linked_trees() {
     use worktrees::{Repo, git};
     let repo = Repo::new();
-    let main = checkout_session(&repo.main, None).unwrap();
-    let linked = checkout_session(&repo.linked, None).unwrap();
+    let main = checkout_session(&repo.main, None, None).unwrap();
+    let linked = checkout_session(&repo.linked, None, None).unwrap();
     assert_ne!(main, linked);
-    let runs = ["one", "two"].map(|run| checkout_session(&repo.main, Some(run)).unwrap());
+    let runs = ["one", "two"].map(|run| checkout_session(&repo.main, Some(run), None).unwrap());
     assert_ne!(runs[0], runs[1]);
     assert!(!runs.contains(&main));
+    let agents = ["one", "two"].map(|id| checkout_session(&repo.main, None, Some(id)).unwrap());
+    assert_ne!(agents[0], agents[1]);
+    assert!(!agents.contains(&main) && !agents.contains(&runs[0]));
     let suffix = linked.0.strip_prefix("auto-").unwrap();
     assert!(substate_protocol::is_object_id(suffix));
 
     let alias = repo.main.join("private-alias");
     std::os::unix::fs::symlink(&repo.linked, &alias).unwrap();
-    assert_eq!(linked, checkout_session(&alias.join("src"), None).unwrap());
+    assert_eq!(
+        linked,
+        checkout_session(&alias.join("src"), None, None).unwrap()
+    );
     git(&repo.linked, &["switch", "--detach", &repo.base]);
-    assert_eq!(linked, checkout_session(&repo.linked, None).unwrap());
+    assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
     git(&repo.linked, &["switch", "-c", "private-branch"]);
-    assert_eq!(linked, checkout_session(&repo.linked, None).unwrap());
+    assert_eq!(linked, checkout_session(&repo.linked, None, None).unwrap());
 }
 
 #[test]
 fn outside_a_checkout_does_not_expose_the_path() {
     let dir = tempfile::tempdir().unwrap();
-    let error = checkout_session(dir.path(), None).unwrap_err().to_string();
+    let error = checkout_session(dir.path(), None, None)
+        .unwrap_err()
+        .to_string();
     assert!(!error.contains(dir.path().to_str().unwrap()));
 }

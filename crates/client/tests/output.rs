@@ -280,6 +280,7 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
         messages: vec![],
         deploy: None,
         standing: false,
+        no_deploy: false,
     };
     let mut batch = Batch {
         failures: vec![],
@@ -295,8 +296,17 @@ fn a_noted_key_only_rides_along_on_an_independent_wake() {
     assert_eq!(display, batch);
     // What a key held when the watch began is no change.
     batch.keys[1].standing = true;
-    let (text, _) = wake(batch, false).unwrap();
+    let (text, _) = wake(batch.clone(), false).unwrap();
     assert!(text.contains("test/login is ready."), "{text}");
+    // Work of its own that landed says so when no deploy will follow.
+    assert!(!text.contains("watch no deploy"), "{text}");
+    batch.keys[1].no_deploy = true;
+    let (text, _) = wake(batch, false).unwrap();
+    let line = text.lines().find(|l| l.starts_with("test/login")).unwrap();
+    assert!(
+        line.contains("You watch no deploy, so none will wake you"),
+        "{line}"
+    );
 }
 
 #[test]
@@ -314,6 +324,7 @@ fn a_branch_health_wake_says_what_its_checks_did() {
             messages: vec![],
             deploy: None,
             standing: false,
+            no_deploy: false,
         }],
     };
     let (text, _) = wake(health("red"), false).unwrap();
@@ -349,6 +360,7 @@ fn repository_hints_preserve_facts_and_fall_back_instead_of_truncating() {
             messages: vec![],
             deploy: None,
             standing: false,
+            no_deploy: false,
         }],
     };
     let (text, shown) = wake_with(batch.clone(), true, false, &|event, values| {
@@ -554,6 +566,7 @@ fn a_message_from_another_session_is_shown_as_said() {
             }],
             deploy: None,
             standing: false,
+            no_deploy: false,
         }],
     };
     let (text, display) = wake(batch.clone(), false).unwrap();

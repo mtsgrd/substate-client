@@ -124,6 +124,7 @@ impl State {
             return Err(io::Error::other("incompatible daemon checkpoint"));
         }
         state.idle_floor = now;
+        crate::live::Live::identify(&mut state).map_err(io::Error::other)?;
         for session in state.sessions.values_mut() {
             // A clock adjustment across launches is not evidence of activity.
             if !session.active(now) || session.seen.is_some_and(|seen| seen > now) {

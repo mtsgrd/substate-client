@@ -31,6 +31,16 @@ or `~/.claude`, and writes `skills/substate/SKILL.md` there (Codex:
 `~/.agents/skills/substate/SKILL.md`). A skill you edited stays in place and
 the command reports it. `substate skills uninstall` removes the skill.
 
+Agents often skip a skill nothing points them to. To have every session use
+Substate, add this line to your own instructions, `~/.claude/CLAUDE.md` for
+Claude Code or `~/.codex/AGENTS.md` for Codex:
+
+```text
+Several agents work at once in my Git repositories, coordinated with Substate. Follow the substate skill before you start coding in one.
+```
+
+`substate track` offers it once, where neither file mentions Substate.
+
 ## Upgrade or roll back
 
 Run `substate update` with the same `SUBSTATE_HOME` you installed with. It

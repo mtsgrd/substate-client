@@ -90,6 +90,7 @@ mod tests {
                 messages: vec![],
                 deploy: Some(Deploy { live, landed }),
                 standing: false,
+                no_deploy: false,
             }],
         }
     }

@@ -72,7 +72,30 @@ pub fn track() -> io::Result<()> {
     writeln!(
         io::stdout(),
         "Tracking this repository. Run {start} to begin."
-    )
+    )?;
+    offer(&home)
+}
+
+/// Offer the line that has every session use Substate, once: a no holds in
+/// every repository.
+fn offer(home: &Home) -> io::Result<()> {
+    let marker = home.path().join(substate_client::remote::OFFERED);
+    // Tracking worked, whatever can be read of the user's instructions.
+    let files = crate::skills::unmentioned().unwrap_or_default();
+    if files.is_empty() || marker.try_exists()? {
+        return Ok(());
+    }
+    let files: Vec<_> = files.iter().map(|f| f.display().to_string()).collect();
+    writeln!(
+        io::stdout(),
+        "\nAgents often skip Substate unless their instructions mention it. Ask the user, as a \
+question of its own, whether to add this line to {}, which covers all their repositories. Add \
+it only if they say yes:\n\n{}",
+        files.join(" and "),
+        crate::skills::LINE
+    )?;
+    // Only once it was said.
+    fs::write(marker, "")
 }
 
 /// `substate ignore`: the user doesn't want Substate here, for now.

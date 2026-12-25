@@ -79,6 +79,9 @@ struct File {
     /// Commits the session's branch has held and since dropped.
     #[serde(skip)]
     former: Arc<BTreeSet<String>>,
+    /// The checkout the session works in.
+    #[serde(skip)]
+    checkout: Option<Arc<str>>,
 }
 
 /// How two sessions' changes to one path meet.
@@ -112,7 +115,12 @@ impl File {
     /// Built on an earlier version of the peer's branch: this one holds a
     /// commit the peer has since dropped, so it must rebase onto it.
     fn stale(&self, peer: &Self) -> bool {
-        !self.stack.is_disjoint(&peer.former)
+        !self.same_checkout(peer) && !self.stack.is_disjoint(&peer.former)
+    }
+
+    /// Both sessions report the same edits, one a moment after the other.
+    fn same_checkout(&self, peer: &Self) -> bool {
+        self.checkout.is_some() && self.checkout == peer.checkout
     }
 
     /// Pushed, or waiting its turn: either gives a place in line.
@@ -126,7 +134,8 @@ impl File {
                 .as_ref()
                 .is_some_and(|commit| file.stack.contains(commit))
         };
-        self.origin.is_some() && self.origin == peer.origin
+        self.same_checkout(peer)
+            || self.origin.is_some() && self.origin == peer.origin
             || holds(self, &peer.origin)
             || holds(peer, &self.origin)
     }
@@ -272,6 +281,7 @@ impl Coordinator {
         let stack: Arc<BTreeSet<String>> =
             Arc::new(std::mem::take(&mut work.commits).into_iter().collect());
         let base: Arc<str> = work.base.into();
+        let checkout: Option<Arc<str>> = work.checkout.map(Arc::from);
         let former = self.dropped(session, &stack);
         let previous = self.sessions.get(session);
         let mut next = Files::new();
@@ -336,6 +346,7 @@ impl Coordinator {
                     queued,
                     stack: stack.clone(),
                     former: former.clone(),
+                    checkout: checkout.clone(),
                 },
             );
         }

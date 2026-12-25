@@ -312,6 +312,7 @@ mod tests {
             branch: None,
             default_branch: None,
             commits: Vec::new(),
+            checkout: None,
             origins: Default::default(),
             report: ReportId("private-report".into()),
             base: "private-base".into(),

@@ -12,7 +12,10 @@ const PROGRAM: &str = "substate";
 
 /// The commands under their headings, in the order `substate --help` lists them.
 const GROUPS: [(&str, &[&str]); 6] = [
-    ("Set up", &["track", "ignore", "login", "start", "end"]),
+    (
+        "Set up",
+        &["track", "ignore", "titles", "login", "start", "end"],
+    ),
     (
         "Shared state",
         &[
@@ -140,6 +143,18 @@ enum Command {
             here until substate track."
     )]
     Ignore,
+    /// Say whether sessions go by their titles in Claude Code
+    #[command(
+        long_about = "Say whether this computer's sessions go by their titles in Claude Code.\n\
+            They do unless you turn it off: the title goes to your workspace, where\n\
+            people you share the repository with see it. Substate takes the title\n\
+            alone, and nothing else, from the session's file on this computer."
+    )]
+    Titles {
+        /// Turn titles on or off. Without it, say which they are.
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
     /// Pair this worktree with your personal workspace
     #[command(
         long_about = "Pair this worktree with your personal workspace. Confirm the repository in\n\
@@ -161,14 +176,15 @@ enum Command {
             tracked paths, line ranges and Git metadata go to your workspace.\n\
             A cloud container with a cloud key joins your workspace by itself.\n\
             \n\
-            Without --session, the checkout gets a session of its own. Repeat start to\n\
-            change its labels: leave a flag out to keep its value, or pass \"\" to clear\n\
-            it."
+            Without --session, the checkout gets a session of its own, and so does a\n\
+            second agent there. Start says who is already at work in the checkout:\n\
+            Substate can't tell their edits apart. Repeat start to change its labels:\n\
+            leave a flag out to keep its value, or pass \"\" to clear it."
     )]
     Start {
         #[command(flatten)]
         session: Session,
-        /// A title for the dashboard. Never derived from a prompt.
+        /// A title for the dashboard, where the tool has none of its own.
         #[arg(long, value_name = "TEXT")]
         title: Option<String>,
         /// A short label for the repository, instead of the remote's owner/name.
@@ -605,6 +621,12 @@ impl Cli {
             Command::Help { all, command } => return Parsed::Help(render(&command, all)),
             Command::Track => word("track"),
             Command::Ignore => word("ignore"),
+            Command::Titles { state } => {
+                word("titles");
+                if let Some(state) = state {
+                    word(&state);
+                }
+            }
             Command::Login { local, cert } => {
                 word("login");
                 if let (Some(port), Some(cert)) = (local, cert) {

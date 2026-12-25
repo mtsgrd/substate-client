@@ -257,6 +257,7 @@ impl Checkout {
             git,
             cherry_picks: evidence.cherry_picks,
             commits: evidence.commits,
+            checkout: None,
             origins: evidence.origins,
             bases,
             rebased,

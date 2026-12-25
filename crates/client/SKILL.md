@@ -17,7 +17,9 @@ or underscores.
 says so. Then ask the user once whether Substate should track this
 repository, in one short question.
 
-- **Yes:** run `substate track`, then start again.
+- **Yes:** run `substate track`, then start again. If it prints a line for
+  the user's own agent instructions, ask them about that separately, and add
+  it only on a yes.
 - **No:** run `substate ignore`. Don't mention Substate in this repository
   again, in this conversation or later ones, unless the user brings it up.
   Start in an ignored repository says so; leave it there.
@@ -35,10 +37,19 @@ in memory. A paired worktree can report tracked paths, line ranges, Git
 metadata and a short repository label to the configured workspace.
 
 For a named session in a paired or already initialized worktree, run
-`substate start --session NAME` in the opted-in checkout. If the user supplies a dashboard title, add `--title "TITLE"`.
-Repeat start with the same session to update it. Never derive a title from
-a prompt, transcript or chat name. Use `--repository-name LABEL` for an
+`substate start --session NAME` in the opted-in checkout. In Claude Code the
+session goes by its own title there, and follows a rename when you next start
+or watch. If the user doesn't want titles sent, run `substate titles off`.
+Elsewhere, if the user supplies a dashboard title, add `--title "TITLE"`.
+Repeat start with the same session to update it. Never write a title from
+a prompt or transcript yourself. Use `--repository-name LABEL` for an
 explicit alias. Leave login and approval codes to the user.
+
+If start says that others are already at work in this checkout, Substate can't
+tell your edits from theirs or warn you about each other. Unless the user
+asked you to share the checkout, end the session as it says and start again
+in a worktree of your own. If you do share it, agree with `substate tell` who
+changes which files, and commit only your own by name.
 
 In a cloud container, `substate start` joins the workspace by itself when
 the environment has a cloud key, and a SessionStart hook may already have run
@@ -126,7 +137,7 @@ When asked to submit it, inspect `substate read dashboard/proposal --session NAM
 Use the current version (zero for a new key) in
 `substate discover --publish --if-version N --session NAME --json`, with the
 reviewed plan on stdin. Reconcile conflicts before retrying. Leave approval to
-the developer in **Work → Preview dashboard → Apply dashboard**.
+the developer in **Sessions → Preview dashboard → Apply dashboard**.
 
 ## Pick up a workflow
 
@@ -182,7 +193,9 @@ Use the exact status key agreed with the other sessions.
   sessions, the first one named watches the keys. Watch a deploy only when
   your next step needs your work live, not to hear how it went. One your CI
   reports wakes you only when it is the first with work you landed; others are
-  shown with your next wake. Watch your `land/BRANCH` by name before you
+  shown with your next wake. Name the service your change deploys to, and
+  name it again for each landing you need live: the wake for a landing says
+  when you watch none. Watch your `land/BRANCH` by name before you
   switch branches. In a name, `*` stands
   for one part and a last `**` for one part or more: `checks/**` covers every
   key under `checks/`. Regular advice also wakes it.

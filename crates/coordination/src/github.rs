@@ -420,7 +420,8 @@ pub fn same_branch(a: &str, b: &str) -> bool {
 
 /// A branch name as key words: each part between slashes as a check's name
 /// is made one. `Topic/Login Fix` is `topic/login-fix`.
-fn branch_words(name: &str) -> String {
+#[must_use]
+pub fn branch_words(name: &str) -> String {
     name.split('/')
         .map(check_word)
         .collect::<Vec<_>>()

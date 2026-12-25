@@ -150,6 +150,10 @@ pub struct Notice {
     /// news of a change. Older clients call it one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub standing: bool,
+    /// The session's own work landed where deploys are reported, and it
+    /// watches none of them, so none will wake it. Older clients don't say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_deploy: bool,
 }
 
 /// A deploy as one session with work of its own hears it.

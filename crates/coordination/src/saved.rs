@@ -21,7 +21,9 @@ struct Session {
     name: Option<String>,
     branch: Option<String>,
     head: Option<String>,
-    // Every file of a session shares these two.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<Arc<str>>,
+    // Every file of a session shares these two, and the checkout.
     stack: Arc<BTreeSet<String>>,
     former: Arc<BTreeSet<String>>,
     files: Files,
@@ -49,6 +51,7 @@ impl Coordinator {
                     name: self.names.get(id).cloned(),
                     branch: self.branches.get(id).cloned(),
                     head: self.heads.get(id).cloned(),
+                    checkout: files.values().next().and_then(|f| f.checkout.clone()),
                     stack: files
                         .values()
                         .next()
@@ -81,6 +84,7 @@ impl Coordinator {
             for file in session.files.values_mut() {
                 file.stack = session.stack.clone();
                 file.former = session.former.clone();
+                file.checkout.clone_from(&session.checkout);
             }
             if let Some(name) = session.name {
                 coordinator.names.insert(id.clone(), name);
@@ -144,6 +148,7 @@ mod tests {
                 }
             }
             work.pushed = self.roll(3) == 0;
+            work.checkout = (self.roll(4) == 0).then(|| "c".repeat(32));
             work.commits = (0..self.roll(3)).map(|_| self.commit()).collect();
             work.branch = (self.roll(2) == 0).then(|| format!("branch-{}", self.roll(3)));
             work.session_name = (self.roll(2) == 0).then(|| format!("Name-{}", self.roll(3)));
