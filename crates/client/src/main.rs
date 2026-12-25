@@ -455,6 +455,7 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
         joins: false,
         said: Box::new(live::Said {
             title,
+            surface: agent.as_ref().and_then(|_| identity::surface()),
             agent,
             doing: None,
         }),

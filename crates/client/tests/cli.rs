@@ -1463,11 +1463,14 @@ fn a_session_takes_its_title_from_claude_code_until_titles_are_off() {
         let mut cmd = session_command(home.path(), "start");
         cmd.args(["--doing", " Fix  the\ntest "]);
         cmd.env("CLAUDE_CONFIG_DIR", config.path())
-            .env("CLAUDE_CODE_SESSION_ID", id);
+            .env("CLAUDE_CODE_SESSION_ID", id)
+            .env("CLAUDE_CODE_ENTRYPOINT", "claude-desktop")
+            .env_remove("CODEX_THREAD_ID");
         let child = cmd.spawn().unwrap();
         let request = reply_to_start(&socket, true);
         assert!(finish(child).status.success());
         assert!(!request.to_string().contains("private message"));
+        assert_eq!(request["surface"], "app");
         [&request["title"], &request["doing"]].map(Value::clone)
     };
     let doing = Value::from("Fix the test");

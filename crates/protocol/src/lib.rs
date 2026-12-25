@@ -83,6 +83,9 @@ pub struct WorkingSet {
     pub doing: Option<Doing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<Tool>,
+    /// How the person opens the session in that tool. Theirs alone to see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_session: Option<ToolSession>,
     /// Display only: pure insertions in worktree coordinates. Never use
     /// these ranges for overlap decisions; `files` counts each insertion as
     /// the base lines beside it.
@@ -159,6 +162,23 @@ pub enum Tool {
     Codex,
 }
 
+/// A session as its tool knows it, which opens only on its own computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolSession {
+    pub id: String,
+    pub surface: Surface,
+}
+
+/// Where a tool's session runs: its desktop app, which a link opens, or a
+/// terminal, where a command does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Surface {
+    App,
+    Terminal,
+}
+
 /// A path's ranges on newer contents: `lines[i]` is the path's `i`th range
 /// there, widened over any change the branch made beside or inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +217,10 @@ impl WorkingSet {
         }
         if let Some(name) = &self.session_name {
             validate_session_name(name)?;
+        }
+        if let Some(session) = &self.tool_session {
+            // The dashboard shows it in a command and a link too.
+            validate_session_name(&session.id)?;
         }
         if self.report.0.trim().is_empty() || self.base.trim().is_empty() {
             return Err("missing report ID or comparison base");
@@ -726,6 +750,7 @@ fn provenance_is_optional_and_bounded_by_reported_paths() {
         session_name: None,
         doing: None,
         tool: None,
+        tool_session: None,
         insertions: Default::default(),
         repository_name: None,
         git: None,

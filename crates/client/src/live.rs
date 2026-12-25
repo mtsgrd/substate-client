@@ -10,7 +10,7 @@ use substate_client::behavior::{Link, Tracker};
 use substate_observation::{HunkFingerprint, LiveObserver, Worktree, new_report_id, random_id};
 use substate_protocol::{
     Advice, Audience, Doing, MachineId, PersonId, Registration, ReportId, Scope, Service,
-    SessionId, Tool, WorkingSet, diagnostics::Event, keys,
+    SessionId, Surface, Tool, ToolSession, WorkingSet, diagnostics::Event, keys,
 };
 
 const RETRY: Duration = Duration::from_secs(3);
@@ -71,6 +71,8 @@ pub struct Said {
     pub title: Option<String>,
     /// The agent that acts as it, if its tool says.
     pub agent: Option<String>,
+    /// Where that agent's tool runs, if it says.
+    pub surface: Option<Surface>,
     /// What it does next or waits for.
     pub doing: Option<String>,
 }
@@ -78,12 +80,22 @@ pub struct Said {
 /// The tool of an agent, as `identity::agent` names it: the Claude Code and
 /// the Codex session, a slash between. With both, one runs in the other, and
 /// which can't be told.
-fn tool(agent: Option<&str>) -> Option<Tool> {
+fn tool(agent: Option<&str>) -> Option<(Tool, &str)> {
     match agent?.split_once('/')? {
-        (id, "") if !id.is_empty() => Some(Tool::ClaudeCode),
-        ("", id) if !id.is_empty() => Some(Tool::Codex),
+        (id, "") if !id.is_empty() => Some((Tool::ClaudeCode, id)),
+        ("", id) if !id.is_empty() => Some((Tool::Codex, id)),
         _ => None,
     }
+}
+
+/// What opens an agent's session in its tool, if anything does.
+fn tool_session(agent: Option<&str>, surface: Option<Surface>) -> Option<ToolSession> {
+    let (_, id) = tool(agent)?;
+    substate_protocol::validate_session_name(id).ok()?;
+    Some(ToolSession {
+        id: id.to_owned(),
+        surface: surface?,
+    })
 }
 
 /// The time, in Unix seconds.
@@ -103,6 +115,8 @@ pub struct Binding {
     /// The agent that started or last listened as this session, if its tool says.
     #[serde(default)]
     agent: Option<String>,
+    #[serde(default)]
+    surface: Option<Surface>,
     ending: Option<ReportId>,
     #[serde(default)]
     labels: Labels,
@@ -163,18 +177,23 @@ impl Binding {
             || self.doing.clone(),
             |text| filled(text).map(|text| Doing { text, at: today() }),
         );
-        let agent = said.agent.or_else(|| self.agent.clone());
+        let (agent, surface) = match said.agent {
+            Some(agent) => (Some(agent), said.surface),
+            None => (self.agent.clone(), self.surface),
+        };
         let texts = title.iter().chain(doing.iter().map(|d| &d.text));
         for text in texts {
             substate_protocol::validate_task_title(text)?;
         }
         let shown = title != self.tool_title
             || doing != self.doing
-            || tool(agent.as_deref()) != tool(self.agent.as_deref());
+            || tool(agent.as_deref()) != tool(self.agent.as_deref())
+            || surface != self.surface;
         if shown && let Some(tree) = tree {
             self.relabelled(tree)?;
         }
-        (self.tool_title, self.doing, self.agent) = (title, doing, agent);
+        (self.tool_title, self.doing) = (title, doing);
+        (self.agent, self.surface) = (agent, surface);
         Ok(())
     }
 
@@ -220,7 +239,8 @@ impl Binding {
                 .clone()
                 .or_else(|| self.labels.task_title.clone());
             report.doing.clone_from(&self.doing);
-            report.tool = tool(self.agent.as_deref());
+            report.tool = tool(self.agent.as_deref()).map(|(tool, _)| tool);
+            report.tool_session = tool_session(self.agent.as_deref(), self.surface);
             // The name given at start, for commands on the personal dashboard.
             report.session_name = substate_protocol::validate_session_name(&name.0)
                 .is_ok()
@@ -238,6 +258,7 @@ impl Binding {
             report.session_name = None;
             report.doing = None;
             report.tool = None;
+            report.tool_session = None;
         }
         Some(report)
     }
@@ -741,6 +762,7 @@ impl Live {
             root,
             checkout: Some(checkout),
             agent: None,
+            surface: None,
             ending: None,
             labels: Labels::default(),
             tool_title: None,
@@ -798,7 +820,7 @@ impl Live {
             let nothing = Said {
                 title: Some(String::new()),
                 doing: Some(String::new()),
-                agent: None,
+                ..Said::default()
             };
             self.said(state, id, nothing)
         })
@@ -1005,6 +1027,7 @@ fn bound(
         root: PathBuf::new(),
         checkout: Some("c".repeat(32)),
         agent: None,
+        surface: None,
         ending: None,
         labels: Labels {
             task_title: Some("Personal title".into()),
@@ -1082,9 +1105,10 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
     let agent = Some("a/".into());
     let doing = Some("private".into());
     let said = Said {
-        title: None,
         agent,
+        surface: Some(Surface::App),
         doing,
+        ..Said::default()
     };
     binding.said(said, None).unwrap();
     binding.actor.scope.audience = Audience::PublicUpstream;
@@ -1094,6 +1118,51 @@ fn retry_uses_the_same_report_id_and_labels_stay_personal() {
     assert_eq!(public.report, work.report);
     assert!(public.task_title.is_none() && public.repository_name.is_none());
     assert!(public.session_name.is_none() && public.doing.is_none() && public.tool.is_none());
+}
+
+#[test]
+fn a_session_opens_where_its_latest_agent_runs() {
+    let fixture = substate_client::fixture::Scenario::login();
+    let work = &fixture.steps[0].work;
+    let mut binding = bound(&fixture, None);
+    let mut opens = |agent: Option<&str>, surface| {
+        let said = Said {
+            agent: agent.map(Into::into),
+            surface,
+            ..Said::default()
+        };
+        binding.said(said, None).unwrap();
+        let report = binding.pending_report(work, None, &SessionId("login".into()));
+        report
+            .unwrap()
+            .tool_session
+            .map(|open| (open.id, open.surface))
+    };
+    let app = Some(("a".to_owned(), Surface::App));
+    assert_eq!(opens(Some("a/"), Some(Surface::App)), app);
+    assert_eq!(opens(None, None), app);
+    let terminal = Some(("b".to_owned(), Surface::Terminal));
+    assert_eq!(opens(Some("/b"), Some(Surface::Terminal)), terminal);
+    // Neither where its tool doesn't say, nor what isn't one shell word.
+    assert_eq!(opens(Some("a/"), None), None);
+    assert_eq!(opens(Some("a;b/"), Some(Surface::Terminal)), None);
+    assert_eq!(opens(Some("a/b"), Some(Surface::App)), None);
+}
+
+#[test]
+fn what_opens_a_session_never_leaves_a_personal_scope() {
+    let fixture = substate_client::fixture::Scenario::login();
+    let mut binding = bound(&fixture, None);
+    binding.agent = Some("a/".into());
+    binding.surface = Some(Surface::App);
+    let mut opens = |audience| {
+        binding.actor.scope.audience = audience;
+        let name = SessionId("login".into());
+        let report = binding.pending_report(&fixture.steps[0].work, None, &name);
+        report.unwrap().tool_session.is_some()
+    };
+    assert!(opens(Audience::Personal(PersonId("a".into()))));
+    assert!(!opens(Audience::PublicUpstream));
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub(crate) fn working_set(
         session_name: None,
         doing: None,
         tool: None,
+        tool_session: None,
         insertions: BTreeMap::new(),
         git: None,
         origins: BTreeMap::new(),

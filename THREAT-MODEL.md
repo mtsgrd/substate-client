@@ -37,8 +37,8 @@ Tests, fixtures and the CI workflow don't ship in a release.
   as `SUBSTATE_KEY` is readable by every program in its container.
 - A2 The user's account on the computer: running code there gives everything the agent can reach.
 - A3 Source code and prompts: they stay on the computer. The service gets the computer's hostname, paths, line
-  ranges, branches, commit IDs, names, titles, keys and comments. A title can be the one Claude Code wrote from the
-  conversation, unless `substate titles off`, which also keeps an agent's line on what it is doing.
+  ranges, branches, commit IDs, names, titles, the tool's ID for a session, keys and comments. A
+  title can be the one Claude Code wrote from the conversation, unless `substate titles off`, which also keeps an agent's line on what it is doing.
 - A4 The agent's attention: advice that looks like Substate's own words can steer what an agent does next.
 - A5 The user's work: uncommitted changes, and files the user edited.
 
@@ -98,7 +98,7 @@ Tests, fixtures and the CI workflow don't ship in a release.
     Enforced: `crates/client/src/output.rs` `safe_char`, `field`.
   - I6 A comment is one line of bounded length. Enforced: `crates/protocol/src/comments.rs` `one_line`, `MAX_TEXT`.
   - I7 Reported paths are relative and have no `..` part. Enforced: `crates/protocol/src/lib.rs` `validate_path`.
-  - I8 A session name sent to the service is safe as one shell word.
+  - I8 A session name, or a tool's ID for a session, sent to the service is safe as one shell word.
     Enforced: `crates/protocol/src/lib.rs` `validate_session_name`.
   - I9 Key values are bounded in size and depth.
     Enforced: `crates/protocol/src/keys.rs` `validate_value`, `MAX_VALUE_BYTES`, `MAX_VALUE_DEPTH`.

@@ -1,7 +1,7 @@
 //! A local CLI default, separate from the daemon's opaque registration ID.
 use std::io;
 use std::path::Path;
-use substate_protocol::SessionId;
+use substate_protocol::{SessionId, Surface};
 
 pub(super) fn default_session() -> io::Result<SessionId> {
     // Fixture actors are named in the scenario, independent of any checkout.
@@ -40,6 +40,23 @@ pub(super) fn agent() -> Option<String> {
         id.chars().take(128).collect::<String>()
     });
     ids.iter().any(|id| !id.is_empty()).then(|| ids.join("/"))
+}
+
+/// Where that agent's tool runs, if it says. An editor or a script is neither.
+pub(super) fn surface() -> Option<Surface> {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    if var("CODEX_THREAD_ID").is_empty() {
+        return match var("CLAUDE_CODE_ENTRYPOINT").as_str() {
+            "claude-desktop" => Some(Surface::App),
+            "cli" => Some(Surface::Terminal),
+            _ => None,
+        };
+    }
+    match var("CODEX_INTERNAL_ORIGINATOR_OVERRIDE").as_str() {
+        "" => Some(Surface::Terminal),
+        "Codex Desktop" => Some(Surface::App),
+        _ => None,
+    }
 }
 
 /// Every cloud container has the repository at the same path, so its run

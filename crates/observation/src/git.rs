@@ -256,6 +256,7 @@ impl Checkout {
             session_name: None,
             doing: None,
             tool: None,
+            tool_session: None,
             git,
             cherry_picks: evidence.cherry_picks,
             commits: evidence.commits,
