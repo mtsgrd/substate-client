@@ -1,4 +1,4 @@
-//! `substate fails` asks who else a test fails for, and says who fixes it.
+//! `substate fails` says who a test fails for and who fixes it.
 //! Git here says which commits the runs are on and how they relate; the
 //! service only hears of the test's name and the commits.
 use crate::{HELP, git_setup, registration};
@@ -9,7 +9,7 @@ use substate_client::remote::Remote;
 use substate_client::verdict::{ends, judge};
 use substate_observation::{contains, default_branch, run as ran};
 use substate_protocol::SessionId;
-use substate_protocol::failures::{Answer, MAX_TESTS, Operation, Run};
+use substate_protocol::failures::{Answer, MAX_TESTS, Operation, Run, Test};
 
 struct Service {
     remote: Remote,
@@ -48,14 +48,20 @@ impl Service {
         contains(&self.root, commit, of)
     }
 
-    fn fails(&self, test: &str, run: Run) -> io::Result<String> {
-        let here = run.clone();
-        let test = test.to_owned();
-        let answer = self.ask(Operation::Fails { test, run })?;
-        let first = answer.tests.first().ok_or_else(no_answer)?;
+    /// Who sees the test fail, for a session whose branch is at `run`.
+    fn who(&self, test: &str, run: &Run, seen: bool) -> io::Result<String> {
+        let name = test.to_owned();
+        let answer = self.ask(if seen {
+            let (test, run) = (name, run.clone());
+            Operation::Fails { test, run }
+        } else {
+            Operation::Asks { test: name }
+        })?;
+        let unknown = Test::unreported(test);
+        let known = answer.tests.first().unwrap_or(&unknown);
         let holds = |commit: &str, of: &str| self.holds(commit, of);
-        let verdict = judge(first, &here, &holds);
-        Ok(output::answered(&answer, &verdict, &here, &self.main))
+        let verdict = judge(known, run, &holds);
+        Ok(output::answered(known, &answer, &verdict, run, &self.main))
     }
 
     fn passed(&self, test: &str, run: Run) -> io::Result<String> {
@@ -94,8 +100,9 @@ pub(super) fn run(words: &[&str], session: &str) -> io::Result<()> {
             let answer = service.ask(Operation::List { test: None })?;
             output::listed(&answer.tests, &service.main, now)
         }
-        [test] => service.fails(test, here(None)?)?,
-        [test, "--at", commit] => service.fails(test, here(Some(commit))?)?,
+        [test] => service.who(test, &here(None)?, false)?,
+        [test, "--seen"] => service.who(test, &here(None)?, true)?,
+        [test, "--seen", "--at", commit] => service.who(test, &here(Some(commit))?, true)?,
         [test, "--passed"] => service.passed(test, here(None)?)?,
         [test, "--passed", "--at", commit] => service.passed(test, here(Some(commit))?)?,
         [test, "--fixing", cause] => {

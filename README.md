@@ -115,7 +115,7 @@ and a session that watches the key is woken when it changes. Here `login` and
 | Wait for it | `substate watch deploy/web --session expiry` |
 | Take turns on a simulator or a deploy | `substate run --queue staging --limit 1 -- ./deploy.sh` |
 | Leave a note on lines for whoever edits them next | `substate comment src/send.ts:12-14 "The bank refuses batches over 20" --session login` |
-| Ask who else a test fails for | `substate fails login_test --session login` |
+| Report a failing test, and see who else it fails for | `substate fails login_test --seen --session login` |
 
 Keys work in local sessions too. The other three need a connected workspace. The
 [docs](https://substate.dev/docs) cover these, roles, GitHub and other

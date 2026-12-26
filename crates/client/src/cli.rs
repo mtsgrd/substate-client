@@ -119,11 +119,14 @@ struct Judged {
 #[derive(Args)]
 #[group(multiple = false, requires = "test")]
 struct Seen {
+    /// It fails for you too.
+    #[arg(long, group = "ran")]
+    seen: bool,
     /// You are fixing it, and why it fails.
     #[arg(long, value_name = "CAUSE")]
     fixing: Option<String>,
     /// It passes for you now.
-    #[arg(long)]
+    #[arg(long, group = "ran")]
     passed: bool,
     /// You no longer fix it.
     #[arg(long)]
@@ -398,19 +401,21 @@ enum Command {
         #[command(flatten)]
         session: Named,
     },
-    /// Ask who else a test fails for
+    /// See who a test fails for, or report it
     #[command(
-        long_about = "Ask who else TEST fails for, and record that you see it fail. The answer says\n\
-            whether the default branch has the failure, whether a fix has landed and who\n\
-            is fixing it. Without TEST, list what fails for someone now.\n\
+        long_about = "See who TEST fails for, whether the default branch has the failure, whether a\n\
+            fix has landed and who is fixing it. That reports nothing. Without TEST, list\n\
+            what fails for someone now.\n\
             \n\
-            \x20 substate fails TEST                   who else sees it?\n\
+            \x20 substate fails TEST                   who sees it?\n\
+            \x20 substate fails TEST --seen            it fails for you too\n\
             \x20 substate fails TEST --fixing \"WHY\"    you are fixing it, and why it fails\n\
             \x20 substate fails TEST --passed          it passes for you now\n\
             \n\
             Give the name as the test runner prints it: only the same name matches.\n\
-            Substate gets that name and your commit, never the test's output. You are\n\
-            woken when a fix lands."
+            Substate gets that name and your commit, never the test's output. Whoever\n\
+            reported it is woken when a fix lands. A failure is no longer listed a day\n\
+            after its last report, unless someone is fixing it."
     )]
     Fails {
         /// The test's name, as its runner prints it.
@@ -419,7 +424,7 @@ enum Command {
         #[command(flatten)]
         seen: Seen,
         /// The commit it ran on, as committed, if not this worktree as it is.
-        #[arg(long, value_name = "COMMIT", requires = "test", conflicts_with_all = ["fixing", "release"])]
+        #[arg(long, value_name = "COMMIT", requires_all = ["test", "ran"])]
         at: Option<String>,
         #[command(flatten)]
         session: Named,
@@ -798,7 +803,11 @@ fn fails(command: Command, mut word: &mut dyn FnMut(&str)) {
         word(test);
     }
     flag(&mut word, "--fixing", seen.fixing.as_deref());
-    for (set, name) in [(seen.passed, "--passed"), (seen.release, "--release")] {
+    for (set, name) in [
+        (seen.seen, "--seen"),
+        (seen.passed, "--passed"),
+        (seen.release, "--release"),
+    ] {
         if set {
             word(name);
         }
@@ -1238,7 +1247,8 @@ mod tests {
             "--session",
             "s",
         ];
-        for line in [&passed[..], &["fails", "--session", "s"]] {
+        let seen = passed.map(|word| if word == "--passed" { "--seen" } else { word });
+        for line in [&passed[..], &seen, &["fails", "--session", "s"]] {
             assert_eq!(words(line), line);
         }
     }
@@ -1247,7 +1257,9 @@ mod tests {
     fn a_failing_test_is_said_one_thing_of() {
         for line in [
             "fails a --passed --release --session s",
+            "fails a --seen --passed --session s",
             "fails a --release --at main --session s",
+            "fails a --at main --session s",
             "fails --passed --session s",
         ] {
             assert!(refused(line), "{line}");

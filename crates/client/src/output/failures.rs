@@ -35,7 +35,7 @@ fn whoever(by: Option<&str>) -> String {
 /// How to find out whether the default branch has it.
 fn clean_copy(main: &str) -> String {
     format!(
-        "To find out, run it on a clean copy of {main} and report that: add --at COMMIT, and --passed if it passes.\n"
+        "To find out, run it on a clean copy of {main} and report that: add --seen --at COMMIT, or --passed --at COMMIT if it passes.\n"
     )
 }
 
@@ -138,10 +138,13 @@ fn fixing(fixing: &Fixing) -> String {
 }
 
 /// The answer to `substate fails TEST`.
-pub fn answered(answer: &Answer, verdict: &Verdict<'_>, own: &Run, main: &str) -> String {
-    let Some(test) = answer.tests.first() else {
-        return String::new();
-    };
+pub fn answered(
+    test: &Test,
+    answer: &Answer,
+    verdict: &Verdict<'_>,
+    own: &Run,
+    main: &str,
+) -> String {
     let mut text = because(verdict, &test.name, own, main);
     let others = match verdict {
         Verdict::Default(_) | Verdict::NotYours(_) | Verdict::Elsewhere(_) => true,
@@ -160,8 +163,15 @@ pub fn answered(answer: &Answer, verdict: &Verdict<'_>, own: &Run, main: &str) -
         ),
         None => {}
     }
-    if others && !test.fixing.as_ref().is_some_and(|f| f.own) {
-        let _ = writeln!(text, "You'll be woken when it is fixed on {main}.");
+    if failing(test).any(|r| r.own) {
+        if others && !test.fixing.as_ref().is_some_and(|f| f.own) {
+            let _ = writeln!(text, "You'll be woken when it is fixed on {main}.");
+        }
+    } else if !matches!(verdict, Verdict::Fixed(_)) {
+        let _ = writeln!(
+            text,
+            "This reported nothing. If it fails for you, add --seen: others can then see that, and you'll be woken when it is fixed on {main}."
+        );
     }
     if !answer.similar.is_empty() {
         let names: Vec<String> = answer.similar.iter().map(|n| name(n)).collect();

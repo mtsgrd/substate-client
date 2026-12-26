@@ -11,8 +11,11 @@ pub const MAX_NAME: usize = 300;
 pub const MAX_CAUSE: usize = 200;
 /// The tests one repository keeps at a time.
 pub const MAX_TESTS: usize = 2_000;
-/// How long a test is kept after its last report.
+/// How long a test is kept after its last report, with where it was over.
 pub const DAYS: i32 = 7;
+/// How long it is said to fail once nobody reports that again, unless
+/// someone is fixing it.
+pub const FAILS_DAYS: i32 = 1;
 
 /// Where a test ran.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,8 @@ impl Run {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    /// Who sees it fail? Reports nothing.
+    Asks { test: String },
     /// It fails here: who else sees that?
     Fails { test: String, run: Run },
     /// The session fixes it. The first to say so does.
@@ -111,6 +116,19 @@ pub struct Test {
     pub reports: Vec<Report>,
     pub fixing: Option<Fixing>,
     pub over: Option<Over>,
+}
+
+impl Test {
+    /// One that nobody said anything of.
+    #[must_use]
+    pub fn unreported(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            reports: vec![],
+            fixing: None,
+            over: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +202,7 @@ impl Operation {
                 }
                 run.validate()
             }
-            Self::Release { test } => validate_name(test),
+            Self::Asks { test } | Self::Release { test } => validate_name(test),
             Self::List { test } => test.as_deref().map_or(Ok(()), validate_name),
             Self::Heard { ids } if ids.len() > MAX_TESTS => Err("too much news"),
             Self::Heard { .. } => Ok(()),
