@@ -9,7 +9,8 @@ To report one, see [SECURITY.md](SECURITY.md).
 Substate tells coding agents when their work overlaps. It is a command-line tool for macOS and Linux with a
 daemon that each user runs as themselves. No part of it needs root.
 The daemon watches the Git worktrees its user opted in, and agents talk to it through the command line.
-Local sessions use no network service. Connected sessions exchange reports, keys and comments with the hosted
+Local sessions use no network service, except that `substate start` looks for a release on GitHub unless
+`substate update --auto off`. Connected sessions exchange reports, keys and comments with the hosted
 service at substate.dev, whose source isn't in this repository.
 A shared store belongs to one person, or to one organisation whose members all read and write it.
 Tests, fixtures and the CI workflow don't ship in a release.
@@ -166,13 +167,15 @@ permission. That is guidance to a model. No code can enforce it.
 
 ### S6 Install, update and the agent skill
 
-- paths: `install.sh`, `crates/client/src/update.rs`, `crates/client/src/skills.rs`
-- reached by: P1, P4
-- input: release archives, checksums and signatures, and what is already at the destination
+- paths: `install.sh`, `crates/client/src/update.rs`, `crates/client/src/update/**`, `crates/client/src/skills.rs`
+- reached by: P1, P4, P6
+- input: release archives, checksums and signatures, the service's word that a release is out, and what is already at
+  the destination
 - invariants:
   - I28 Downloads use HTTPS only. Enforced: `install.sh` `--proto`.
-  - I29 `substate update` checks the release's Ed25519 signature before it installs.
-    Enforced: `crates/client/src/update.rs` `signed`, `verified`.
+  - I29 `substate update`, and the client updating itself, check the release's Ed25519 signature before they install.
+    The service only names a version: it can bring on a newer release that we signed, never an older one or other code.
+    Enforced: `crates/client/src/update.rs` `signed`, `verified`, `crates/client/src/update/background.rs` `auto`.
   - I30 A release build ignores a replacement signing key.
     Enforced: `crates/client/src/update.rs` `release_key`, `debug_assertions`.
   - I31 On macOS the installer accepts only a binary with our Developer ID and identifier.

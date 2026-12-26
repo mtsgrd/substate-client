@@ -143,23 +143,20 @@ mod tests {
     fn uncertainty_replaces_stale_order_but_not_simultaneous_decisions() {
         let warning = signal(2, Possible, None);
         let same_change = signal(2, Continue, Some((1, 2)));
-        for pair in [
-            [warning.clone(), same_change.clone()],
-            [same_change.clone(), warning.clone()],
-        ] {
+        for pair in [[&warning, &same_change], [&same_change, &warning]] {
+            let pair = pair.map(Clone::clone);
             let mut pending = vec![signal(1, Yield, Some((1, 9)))];
             pending.extend(pair.clone());
             assert_eq!(coalesce(pending), pair);
         }
+    }
+
+    #[test]
+    fn a_current_order_replaces_uncertainty_and_what_came_before_it() {
         let current = signal(3, Yield, Some((3, 4)));
-        assert_eq!(
-            coalesce(vec![
-                signal(1, Continue, Some((1, 8))),
-                warning,
-                current.clone()
-            ]),
-            [current]
-        );
+        let before = [signal(1, Continue, Some((1, 8))), signal(2, Possible, None)];
+        let pending = before.into_iter().chain([current.clone()]).collect();
+        assert_eq!(coalesce(pending), [current]);
     }
 
     #[test]

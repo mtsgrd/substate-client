@@ -209,25 +209,25 @@ fn a_name_is_compared_by_its_last_part() {
 
 #[test]
 fn only_a_clean_run_on_the_default_branch_ends_a_failure() {
-    let passed = |base: &str, edited| {
-        Operation::Passed {
-            test: "a".into(),
-            run: Run {
-                commit: "a".repeat(40),
-                base: base.repeat(40),
-                edited,
-            },
-            over: true,
-        }
-        .validate()
-    };
-    assert!(passed("a", false).is_ok());
-    assert!(passed("a", true).is_err() && passed("b", false).is_err());
-    let list = |test: &str| {
-        let test = Some(test.to_owned());
-        Operation::List { test }.validate()
-    };
-    assert!(list("Invoice > rounds up").is_ok());
-    assert!(list("two\nlines").is_err() && list(" ").is_err());
-    assert!(list(&"x".repeat(MAX_NAME + 1)).is_err());
+    for (base, edited, valid) in [("a", false, true), ("a", true, false), ("b", false, false)] {
+        let run = Run {
+            commit: "a".repeat(40),
+            base: base.repeat(40),
+            edited,
+        };
+        let (test, over) = ("a".into(), true);
+        let passed = Operation::Passed { test, run, over };
+        assert_eq!(passed.validate().is_ok(), valid, "{passed:?}");
+    }
+}
+
+#[test]
+fn a_tests_name_is_one_short_line() {
+    let long = "x".repeat(MAX_NAME + 1);
+    let names = ["Invoice > rounds up", "two\nlines", " ", &long];
+    let valid = names.map(|name| {
+        let test = Some(name.to_owned());
+        Operation::List { test }.validate().is_ok()
+    });
+    assert_eq!(valid, [true, false, false, false]);
 }

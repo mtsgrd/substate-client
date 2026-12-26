@@ -1,5 +1,6 @@
 //! Install only the verified CLI. In-flight listeners keep their existing
-//! daemon and sockets. Its next cold start picks up the new executable.
+//! daemon and sockets. Its next cold start picks up the new executable,
+//! unless the client updated itself (`background`), which restarts it.
 use crate::{Home, Request, exchange, live::unique_id};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -11,7 +12,10 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
-use substate_client::remote::DAEMON_LOCK;
+use substate_client::remote::{DAEMON_LOCK, UPDATES};
+
+mod background;
+pub(super) use background::{AUTO, SETTLE, auto, choose, released, settle, started};
 
 const INSTALLER: &str = include_str!("../../../install.sh");
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -165,8 +169,8 @@ fn installation() -> io::Result<PathBuf> {
             "a package manager or another tool installed this copy of substate: update it with that",
         )
     };
-    // Homebrew and Nix own their copies, however writable they look.
-    if packaged(&running) {
+    // Homebrew, Nix and Bazel own their copies, however writable they look.
+    if packaged(&running.canonicalize()?) {
         return Err(managed());
     }
     let folder = dir.symlink_metadata().map_err(|_| managed())?;
@@ -183,33 +187,43 @@ fn installation() -> io::Result<PathBuf> {
 }
 
 fn packaged(path: &Path) -> bool {
-    path.starts_with("/nix/store") || path.components().any(|part| part.as_os_str() == "Cellar")
+    path.starts_with("/nix/store")
+        || path.components().any(|part| {
+            ["Cellar", "bazel-out"]
+                .iter()
+                .any(|dir| part.as_os_str() == *dir)
+        })
 }
 
 fn daemons(base: &Path) -> io::Result<BTreeSet<String>> {
     let mut versions = BTreeSet::new();
     for home in Home::installed(base)? {
-        let Some(stream) = home.connect()? else {
-            // A daemon mid-startup must not be mistaken for a stopped one.
-            if home.path().join(DAEMON_LOCK).try_exists()? {
-                home.lock_file(DAEMON_LOCK)?.try_lock()?;
-            }
-            continue;
-        };
-        let timeout = Some(Duration::from_secs(3));
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
-        let mut reply = Vec::new();
-        exchange(stream, Request::Compatibility, &mut reply)?;
-        let text = String::from_utf8(reply).map_err(io::Error::other)?;
-        let running = text
-            .strip_prefix(PROTOCOL)
-            .and_then(|s| s.strip_prefix(' '))
-            .ok_or_else(|| io::Error::other("incompatible daemon"))?;
-        version(running)?;
-        versions.insert(running.to_owned());
+        versions.extend(daemon(&home)?);
     }
     Ok(versions)
+}
+
+/// The version of the daemon that runs in this home, if one does.
+fn daemon(home: &Home) -> io::Result<Option<String>> {
+    let Some(stream) = home.connect()? else {
+        // A daemon mid-startup must not be mistaken for a stopped one.
+        if home.path().join(DAEMON_LOCK).try_exists()? {
+            home.lock_file(DAEMON_LOCK)?.try_lock()?;
+        }
+        return Ok(None);
+    };
+    let timeout = Some(Duration::from_secs(3));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let mut reply = Vec::new();
+    exchange(stream, Request::Compatibility, &mut reply)?;
+    let text = String::from_utf8(reply).map_err(io::Error::other)?;
+    let running = text
+        .strip_prefix(PROTOCOL)
+        .and_then(|s| s.strip_prefix(' '))
+        .ok_or_else(|| io::Error::other("incompatible daemon"))?;
+    version(running)?;
+    Ok(Some(running.to_owned()))
 }
 
 fn compatible(candidate: &Path) -> bool {
@@ -266,6 +280,19 @@ fn backup(path: &Path) -> io::Result<PathBuf> {
     Ok(backup)
 }
 
+/// Put the candidate in the client's place, and say where the former is.
+fn switch(active: &File, path: &Path, candidate: &Path) -> io::Result<PathBuf> {
+    if !same(&active.metadata()?, &path.symlink_metadata()?) {
+        return Err(io::Error::other("installation changed during update"));
+    }
+    let backup = backup(path)?;
+    if let Err(e) = fs::rename(candidate, path) {
+        let _ = fs::remove_file(backup);
+        return Err(e);
+    }
+    Ok(backup)
+}
+
 fn activate(
     active: &File,
     path: &Path,
@@ -296,14 +323,7 @@ fn activate(
     };
     let next = path.with_extension("next");
     let retry = staged(&next, candidate)?;
-    if !same(&active.metadata()?, &path.symlink_metadata()?) {
-        return Err(io::Error::other("installation changed during update"));
-    }
-    let backup = backup(path)?;
-    if let Err(e) = fs::rename(candidate, path) {
-        let _ = fs::remove_file(backup);
-        return Err(e);
-    }
+    let backup = switch(active, path, candidate)?;
     if retry {
         let _ = fs::remove_file(next);
     }

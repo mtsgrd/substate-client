@@ -452,7 +452,7 @@ pub(crate) fn validate_value(value: &serde_json::Value) -> Result<(), &'static s
 
 pub(crate) fn validate_detail(detail: Option<&str>) -> Result<(), &'static str> {
     if detail.is_some_and(|s| !one_line(s, 200)) {
-        return Err("invalid detail");
+        return Err("a detail is one line of up to 200 characters");
     }
     Ok(())
 }
@@ -507,7 +507,9 @@ impl Operation {
                 validate_value(value)?;
                 if role_definition(key).is_some() && !value.is_null() {
                     let definition: crate::roles::Selector = serde_json::from_value(value.clone())
-                        .map_err(|_| "a role is {\"key\":PATTERN} with an optional \"is\"")?;
+                        .map_err(
+                            |_| "a role is {\"key\":PATTERN} with an optional \"is\" and \"does\"",
+                        )?;
                     definition.validate()?;
                 }
                 if commit.as_deref().is_some_and(|id| !valid_commit(id)) {
@@ -614,36 +616,68 @@ fn status_commits_are_optional_hex_metadata() {
 }
 
 #[test]
-fn values_are_any_json_within_bounded_bytes_and_depth() {
-    use serde_json::{Value, json};
-    let set = |value| {
+fn a_refused_detail_says_what_one_may_be() {
+    let set = |detail: String| {
         Operation::Set {
-            key: "preview/login".into(),
-            value,
+            key: "review/login".into(),
+            value: "passed".into(),
             commit: None,
-            detail: None,
+            detail: Some(detail),
             link: None,
-            if_version: Some(0),
+            if_version: None,
             expires_in: None,
         }
         .validate()
     };
+    assert!(set("é".repeat(200)).is_ok());
+    for refused in ["x".repeat(201), "two\nlines".into()] {
+        assert_eq!(
+            set(refused),
+            Err("a detail is one line of up to 200 characters")
+        );
+    }
+}
+
+#[cfg(test)]
+fn sets(key: &str, value: serde_json::Value) -> bool {
+    let set = Operation::Set {
+        key: key.into(),
+        value,
+        commit: None,
+        detail: None,
+        link: None,
+        if_version: Some(0),
+        expires_in: None,
+    };
+    set.validate().is_ok()
+}
+
+#[test]
+fn values_are_any_json() {
+    use serde_json::json;
     for value in [
-        Value::Null,
+        json!(null),
         json!("ready"),
         json!(3),
         json!({"nested": [true, null, 2.5]}),
     ] {
-        assert!(set(value).is_ok());
+        assert!(sets("preview/login", value.clone()), "{value}");
     }
-    assert!(set(Value::String("x".repeat(MAX_VALUE_BYTES - 2))).is_ok());
-    assert!(set(Value::String("x".repeat(MAX_VALUE_BYTES - 1))).is_err());
-    let mut value = json!(false);
-    for _ in 0..MAX_VALUE_DEPTH {
-        value = Value::Array(vec![value]);
+}
+
+#[test]
+fn a_value_is_bounded_in_bytes_and_depth() {
+    use serde_json::json;
+    let text = |bytes: usize| json!("x".repeat(bytes - 2));
+    let nested = (0..MAX_VALUE_DEPTH).fold(json!(false), |value, _| json!([value]));
+    for (value, fits) in [
+        (text(MAX_VALUE_BYTES), true),
+        (text(MAX_VALUE_BYTES + 1), false),
+        (nested.clone(), true),
+        (json!({"deeper": nested}), false),
+    ] {
+        assert_eq!(sets("preview/login", value), fits);
     }
-    assert!(set(value.clone()).is_ok());
-    assert!(set(json!({"deeper": value})).is_err());
 }
 
 #[test]
@@ -703,30 +737,30 @@ fn one_pattern_grammar() {
 #[test]
 fn a_role_is_the_one_built_in_key_people_set() {
     use serde_json::json;
-    let set = |key: &str, value| {
-        Operation::Set {
-            key: key.into(),
-            value,
-            commit: None,
-            detail: None,
-            link: None,
-            if_version: None,
-            expires_in: None,
-        }
-        .validate()
-    };
     let fixer = json!({"key": "substate/health/main", "is": "red"});
-    assert!(set("substate/roles/fixer", fixer.clone()).is_ok());
-    assert!(set("substate/roles/fixer", serde_json::Value::Null).is_ok());
-    assert!(set("substate/roles/fixer", json!({"key": "a", "equals": "red"})).is_err());
-    assert!(set("substate/roles/fixer", json!("red")).is_err());
-    assert!(set("substate/roles/fixer/work", fixer.clone()).is_err());
-    assert!(set("substate/heads/main", fixer).is_err());
+    for (key, value, valid) in [
+        ("substate/roles/fixer", fixer.clone(), true),
+        ("substate/roles/fixer", json!(null), true),
+        (
+            "substate/roles/fixer",
+            json!({"key": "a", "equals": "red"}),
+            false,
+        ),
+        ("substate/roles/fixer", json!("red"), false),
+        ("substate/roles/fixer/work", fixer.clone(), false),
+        ("substate/heads/main", fixer, false),
+    ] {
+        assert_eq!(sets(key, value.clone()), valid, "{key} {value}");
+    }
+}
+
+#[test]
+fn a_rule_reads_built_in_keys_and_sets_none() {
     let rule = |key: &str| Operation::Rule {
         key: key.into(),
         all: vec!["substate/health/main".into()],
-        is: json!("green"),
+        is: "green".into(),
     };
-    assert!(rule("ship/main").validate().is_ok());
-    assert_eq!(rule("substate/ship").validate(), Err("reserved key"));
+    let rules = ["ship/main", "substate/ship"].map(|key| rule(key).validate());
+    assert_eq!(rules, [Ok(()), Err("reserved key")]);
 }

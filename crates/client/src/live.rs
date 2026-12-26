@@ -77,6 +77,24 @@ pub struct Said {
     pub remote: Option<String>,
     /// What it does next or waits for.
     pub doing: Option<String>,
+    /// That it waits for its person, and `doing` is for what.
+    pub needs_you: bool,
+}
+
+impl Said {
+    /// Takes the line a command says, if it says one.
+    pub fn says(&mut self, line: Option<Line>) {
+        if let Some(Line { text, needs_you }) = line {
+            (self.doing, self.needs_you) = (Some(text), needs_you);
+        }
+    }
+}
+
+/// What `--doing` says of a session, or `--needs-you`.
+#[derive(Clone)]
+pub struct Line {
+    pub text: String,
+    pub needs_you: bool,
 }
 
 /// The tool of an agent, as `identity::agent` names it: the Claude Code and
@@ -200,6 +218,7 @@ impl Binding {
                 filled(text).map(|text| Doing {
                     text,
                     at: today(),
+                    needs_you: said.needs_you,
                     past: false,
                 })
             },
@@ -851,9 +870,12 @@ impl Live {
         }
     }
 
-    /// The session has been told something: what it said before is old.
+    /// The session has been told something: what it said before is old,
+    /// but for what it waits on its person for, which no wake answers.
     pub fn told(&self, binding: &mut Binding) {
-        binding.moved_on(self.trees.get(&binding.root));
+        if binding.doing.as_ref().is_none_or(|doing| !doing.needs_you) {
+            binding.moved_on(self.trees.get(&binding.root));
+        }
     }
 
     /// Give sessions saved before checkouts had IDs theirs.
@@ -1158,6 +1180,27 @@ fn what_a_session_is_doing_stays_until_it_says_otherwise() {
     let report = reported(&saying([first, Said::default()]));
     assert_eq!(report.doing.unwrap().text, "Fix the test");
     assert_eq!(report.tool, Some(Tool::ClaudeCode));
+}
+
+/// Said as it stops until its person chooses a colour.
+#[cfg(test)]
+fn needs_a_colour() -> Said {
+    Said {
+        needs_you: true,
+        ..doing("Choose a colour")
+    }
+}
+
+#[test]
+fn what_a_session_needs_from_its_person_stands_until_it_says_otherwise() {
+    let report = reported(&saying([needs_a_colour(), Said::default()]));
+    assert!(report.doing.unwrap().needs_you);
+}
+
+#[test]
+fn another_line_ends_what_a_session_needs_from_its_person() {
+    let report = reported(&saying([needs_a_colour(), doing("Paint it")]));
+    assert!(!report.doing.unwrap().needs_you);
 }
 
 #[test]

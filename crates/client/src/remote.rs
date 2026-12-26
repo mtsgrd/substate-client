@@ -62,6 +62,8 @@ pub const LOCAL: &str = "l-";
 pub const TRACKING: &str = "repositories";
 /// Says that this computer's sessions send no title of their own.
 pub const TITLES: &str = "titles";
+/// Says that the client doesn't update itself.
+pub const UPDATES: &str = "updates";
 /// Says that the user was offered the line for their agents' instructions.
 pub const OFFERED: &str = "offered";
 pub const PREFIX_LEN: usize = 12;

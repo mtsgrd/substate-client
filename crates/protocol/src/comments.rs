@@ -249,47 +249,57 @@ impl Operation {
 
 #[test]
 fn a_comment_covers_its_path_and_what_is_inside_it() {
-    assert!(covers("src/auth.ts", "src/auth.ts"));
-    assert!(covers("src/", "src/auth.ts") && covers(ROOT, "src/auth.ts"));
-    assert!(!covers("src/auth", "src/auth.ts") && !covers("src/a/", "src/auth.ts"));
-    let on: Vec<_> = above("src/auth/login.ts").collect();
-    assert_eq!(on, ["src/", "src/auth/", "src/auth/login.ts", ROOT]);
-    assert_eq!(
-        above("src/auth/").collect::<Vec<_>>(),
-        ["src/", "src/auth/", ROOT]
-    );
+    let paths = ["src/auth.ts", "src/", ROOT, "src/auth", "src/a/"];
+    let covering = paths.map(|path| covers(path, "src/auth.ts"));
+    assert_eq!(covering, [true, true, true, false, false]);
+}
+
+#[test]
+fn above_a_path_are_its_directories_itself_and_the_root() {
+    for (path, on) in [
+        (
+            "src/auth/login.ts",
+            vec!["src/", "src/auth/", "src/auth/login.ts", ROOT],
+        ),
+        ("src/auth/", vec!["src/", "src/auth/", ROOT]),
+    ] {
+        assert_eq!(above(path).collect::<Vec<_>>(), on);
+    }
 }
 
 #[test]
 fn rejects_what_would_not_read_as_one_comment() {
-    let write = |path: &str, text: &str, until| {
-        let op = Operation::Write {
+    let (order, long) = ("Keep the order.", "x".repeat(MAX_TEXT + 1));
+    for (path, text, until, valid) in [
+        ("src/auth.ts", order, Until::Deleted, true),
+        ("src/", order, Until::Days(7), true),
+        (ROOT, order, Until::Landed, true),
+        ("../auth.ts", order, Until::Deleted, false),
+        ("src/", "Two\nlines", Until::Deleted, false),
+        ("src/", " ", Until::Deleted, false),
+        ("src/", &long, Until::Deleted, false),
+        ("src/", order, Until::Days(0), false),
+    ] {
+        let write = Operation::Write {
             path: path.into(),
             anchor: None,
             text: text.into(),
             until,
         };
-        op.validate()
-    };
-    assert!(write("src/auth.ts", "Keep the order.", Until::Deleted).is_ok());
-    assert!(write("src/", "Keep the order.", Until::Days(7)).is_ok());
-    assert!(write(ROOT, "Keep the order.", Until::Landed).is_ok());
-    assert!(write("../auth.ts", "Keep the order.", Until::Deleted).is_err());
-    assert!(write("src/", "Two\nlines", Until::Deleted).is_err());
-    assert!(write("src/", " ", Until::Deleted).is_err());
-    assert!(write("src/", &"x".repeat(MAX_TEXT + 1), Until::Deleted).is_err());
-    assert!(write("src/", "Keep the order.", Until::Days(0)).is_err());
+        assert_eq!(write.validate().is_ok(), valid, "{write:?}");
+    }
+}
+
+#[test]
+fn a_verdict_that_changes_something_says_what() {
     for (verdict, text, valid) in [
         (Verdict::Helped, None, false),
         (Verdict::Wrong, None, false),
         (Verdict::Unneeded, None, true),
         (Verdict::Wrong, Some("It retries.".to_owned()), true),
     ] {
-        let op = Operation::Feedback {
-            id: 1,
-            verdict,
-            text,
-        };
-        assert_eq!(op.validate().is_ok(), valid, "{verdict:?}");
+        let id = 1;
+        let feedback = Operation::Feedback { id, verdict, text };
+        assert_eq!(feedback.validate().is_ok(), valid, "{verdict:?}");
     }
 }

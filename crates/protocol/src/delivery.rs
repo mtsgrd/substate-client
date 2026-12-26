@@ -53,45 +53,48 @@ impl WakeQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn one_nudge_covers_a_busy_turn_and_direct_reads_do_not_rearm_it() {
-        let mut queue = WakeQueue::default();
-        let mut sent = 0;
-        for pos in 1..=7 {
-            let event = queue
-                .offer(pos, || {
-                    sent += 1;
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
-            assert_eq!(event, (pos == 1).then_some(Event::Queued));
-            if pos == 3 {
-                queue.confirm(pos);
-            }
-        }
-        assert_eq!(sent, 1);
-        assert_eq!(queue.receive(), Some(Event::Received));
-        queue.confirm(7);
-        assert_eq!(queue.offer(7, || Ok::<_, ()>(())).unwrap(), None);
-        assert_eq!(
-            queue.offer(8, || Ok::<_, ()>(())).unwrap(),
-            Some(Event::Queued)
-        );
+    fn offer(queue: &mut WakeQueue, position: u64) -> Option<Event> {
+        queue.offer(position, || Ok::<_, ()>(())).unwrap()
     }
 
     #[test]
-    fn stale_nudges_are_silent_and_failed_enqueues_are_retryable() {
+    fn one_nudge_covers_a_busy_turn_and_direct_reads_do_not_rearm_it() {
+        let (mut queue, mut sent) = (WakeQueue::default(), vec![]);
+        for position in 1..=7 {
+            let nudge = || {
+                sent.push(position);
+                Ok::<_, ()>(())
+            };
+            queue.offer(position, nudge).unwrap();
+            queue.confirm(position.min(3));
+        }
+        assert_eq!((sent, queue.receive()), (vec![1], Some(Event::Received)));
+    }
+
+    #[test]
+    fn a_received_nudge_makes_way_for_one_about_later_news() {
         let mut queue = WakeQueue::default();
-        assert_eq!(queue.offer(12, || Err("offline")), Err("offline"));
-        assert_eq!(
-            queue.offer(12, || Ok::<_, ()>(())).unwrap(),
-            Some(Event::Queued)
-        );
+        offer(&mut queue, 7);
+        queue.receive();
+        queue.confirm(7);
+        let nudges = [7, 8].map(|position| offer(&mut queue, position));
+        assert_eq!(nudges, [None, Some(Event::Queued)]);
+    }
+
+    #[test]
+    fn a_failed_enqueue_can_be_retried() {
+        let mut queue = WakeQueue::default();
+        let failed = queue.offer(12, || Err("offline"));
+        let retried = offer(&mut queue, 12);
+        assert_eq!((failed, retried), (Err("offline"), Some(Event::Queued)));
+    }
+
+    #[test]
+    fn a_nudge_about_news_already_read_is_silent() {
+        let mut queue = WakeQueue::default();
+        offer(&mut queue, 12);
         queue.confirm(12);
-        assert_eq!(queue.receive(), None);
-        assert_eq!(
-            queue.offer(13, || Ok::<_, ()>(())).unwrap(),
-            Some(Event::Queued)
-        );
+        let (stale, next) = (queue.receive(), offer(&mut queue, 13));
+        assert_eq!((stale, next), (None, Some(Event::Queued)));
     }
 }

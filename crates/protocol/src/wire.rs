@@ -84,6 +84,9 @@ pub struct Subscribe {
 pub const READY: &str = "ready";
 pub const CHANGED: &str = "changed";
 pub const REVOKED: &str = "revoked";
+/// Starts the event that says which release of the client is out. A client
+/// that doesn't know it passes over it, as over any other event.
+pub const RELEASE: &str = "release ";
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -234,27 +237,34 @@ impl Frame<Request> {
     }
 }
 
+#[cfg(test)]
+fn statuses(count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("ci/status-{n}")).collect()
+}
+
 #[test]
-fn graph_viewers_are_bounded_to_exact_distinct_named_statuses() {
+fn a_graph_viewer_asks_for_each_status_by_its_exact_name() {
     use crate::keys::Operation;
-    let valid = (0..Selector::MAX_STATUSES)
-        .map(|index| format!("ci/status-{index}"))
-        .collect::<Vec<_>>();
-    let queries = Selector::Statuses(valid.clone()).requests().unwrap();
-    assert_eq!(queries.len(), valid.len());
-    for (query, expected) in queries.into_iter().zip(&valid) {
-        assert!(
-            matches!(query, Request::Keys { operation: Operation::State { key: Some(key) } } if &key == expected)
-        );
-    }
-    let mut excess = valid;
-    excess.push("ci/excess".into());
+    let names = statuses(Selector::MAX_STATUSES);
+    let queries = Selector::Statuses(names.clone()).requests().unwrap();
+    let asked = queries.into_iter().map(|query| match query {
+        Request::Keys {
+            operation: Operation::State { key },
+        } => key.unwrap(),
+        _ => panic!("expected a read of one key"),
+    });
+    assert_eq!(asked.collect::<Vec<_>>(), names);
+}
+
+#[test]
+fn graph_viewers_are_bounded_to_distinct_named_statuses() {
     for invalid in [
-        Vec::new(),
-        excess,
+        vec![],
+        statuses(Selector::MAX_STATUSES + 1),
         vec!["ci/a".into(), "ci/a".into()],
         vec!["ci//secret".into()],
     ] {
-        assert!(Selector::Statuses(invalid).requests().is_err());
+        let requests = Selector::Statuses(invalid.clone()).requests();
+        assert!(requests.is_err(), "{invalid:?}");
     }
 }

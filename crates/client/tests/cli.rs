@@ -740,6 +740,10 @@ fn wait_cancels_when_its_caller_exits() {
 const CODEX: &str = r#"#!/bin/sh
 if test "$1" = app-server; then
     read -r init || exit 1
+    if test -f "$SUBSTATE_HOME/silent"; then
+        echo 'silent' >> "$SUBSTATE_HOME/probes"
+        read -r never
+    fi
     echo '{"id":1,"result":{}}'
     read -r initialized || exit 1
     echo init >> "$SUBSTATE_HOME/servers"
@@ -770,7 +774,7 @@ echo "$@" >> "$SUBSTATE_HOME/queue"
 
 /// A folder with the stand-in for Codex's CLI, which tests share while any
 /// uses it. macOS checks each new program before it first runs, one at a
-/// time: with one per test, some waited longer than the client does.
+/// time: with one per test, they would all queue for that.
 fn stand_in() -> Arc<tempfile::TempDir> {
     static SHARED: Mutex<Weak<tempfile::TempDir>> = Mutex::new(Weak::new());
     let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -785,7 +789,7 @@ fn stand_in() -> Arc<tempfile::TempDir> {
 }
 
 /// The agent's commands inside Codex Desktop, with a stand-in for its CLI.
-/// Files in the home steer that: `busy`, `next-turn`, `unloaded`, `unknown`.
+/// Files in the home steer that: `busy`, `next-turn`, `silent`, `unloaded`, `unknown`.
 struct Codex(Run, Arc<tempfile::TempDir>);
 
 impl Deref for Codex {
@@ -910,8 +914,14 @@ fn reminded() -> Codex {
 
 /// A thread in the middle of a turn, whose listener has advice for it.
 fn busy() -> (Codex, Started) {
+    asked("busy")
+}
+
+/// A thread whose listener has advice for it and asked Codex about its turn,
+/// which is in the `state` its stand-in knows.
+fn asked(state: &str) -> (Codex, Started) {
     let codex = Codex::new(overlapping());
-    codex.put("busy");
+    codex.put(state);
     let mut watch = codex.watch();
     eventually(|| {
         assert!(watch.runs());
@@ -1002,6 +1012,13 @@ fn ending_an_idle_watch_exits_without_a_reminder() {
     assert_eq!(watch.prints(), "");
     assert_eq!(codex.reminders(), 0);
     codex.until("active=0 waits=0");
+}
+
+#[test]
+fn ending_a_session_ends_a_watch_that_codex_never_answers() {
+    let (codex, watch) = asked("silent");
+    codex.cli("end --session expiry");
+    assert_eq!(watch.prints(), "");
 }
 
 #[test]
@@ -1743,6 +1760,18 @@ fn a_session_sends_neither_title_nor_line_once_titles_are_off() {
     let fake = Fake::new();
     fs::write(fake.home.path().join("titles"), "off\n").unwrap();
     assert_eq!(titled(&fake, "s-1"), ["", ""]);
+}
+
+#[test]
+fn a_session_says_that_it_needs_its_person() {
+    for (flag, needs) in [("--doing", false), ("--needs-you", true)] {
+        let fake = Fake::new();
+        let sent = fake.answers(fake.command("start").args([flag, "Choose a colour"]), true);
+        assert_eq!(
+            [&sent["doing"], &sent["needs_you"]],
+            [&json!("Choose a colour"), &json!(needs)]
+        );
+    }
 }
 
 /// The count a start sends, and that it sends no other.

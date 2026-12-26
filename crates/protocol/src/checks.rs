@@ -102,26 +102,34 @@ mod tests {
 
     #[test]
     fn only_a_full_id_of_zeros_is_null() {
-        assert!(crate::is_null_object_id(&"0".repeat(40)));
-        assert!(crate::is_null_object_id(&"0".repeat(64)));
         let one = format!("{}1", "0".repeat(39));
-        for id in ["", "0", &"0".repeat(39), &"0".repeat(63), &one] {
-            assert!(!crate::is_null_object_id(id), "{id}");
+        let ids = [0, 1, 39, 40, 63, 64].map(|zeros| "0".repeat(zeros));
+        let null = ids.iter().chain([&one]);
+        let null = null.filter(|id| crate::is_null_object_id(id));
+        assert_eq!(null.map(String::len).collect::<Vec<_>>(), [40, 64]);
+    }
+
+    fn summary(statuses: &[Status]) -> Status {
+        let checks = statuses.iter().copied().map(check).collect();
+        Snapshot::new(&"a".repeat(40), 7, checks).unwrap().status
+    }
+
+    #[test]
+    fn a_summary_is_the_gravest_report_in_either_order() {
+        let graver = [
+            Status::Passed,
+            Status::Unknown,
+            Status::Pending,
+            Status::Failed,
+        ];
+        for (one, other) in (0..4).flat_map(|one| (0..4).map(move |other| (one, other))) {
+            let pair = [graver[one], graver[other]];
+            assert_eq!(summary(&pair), graver[one.max(other)], "{pair:?}");
         }
     }
 
     #[test]
-    fn summaries_preserve_conflicts_and_uncertainty() {
-        use Status::{Failed, Passed, Pending, Unknown};
-        let commit = "a".repeat(40);
-        let summarize = |checks| Snapshot::new(&commit, 7, checks).unwrap().status;
-        assert_eq!(summarize(vec![]), Unknown);
-        let mut reports = Vec::new();
-        for status in [Passed, Unknown, Pending, Failed] {
-            reports.push(check(status));
-            assert_eq!(summarize(reports.clone()), status);
-            reports.reverse();
-            assert_eq!(summarize(reports.clone()), status);
-        }
+    fn no_reports_are_not_a_pass() {
+        assert_eq!(summary(&[]), Status::Unknown);
     }
 }

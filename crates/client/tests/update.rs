@@ -177,7 +177,7 @@ fn uncodesigned() -> Install {
     executable::script(
         &bin.join("substate"),
         &format!(
-            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'substate 999.0.0' ;;\n--update-protocol) echo '{}' ;;\n*) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 'substate 999.0.0' ;;\n--update-protocol) echo '{}' ;;\n--after-update) touch \"$HOME/settled\" ;;\n*) exit 1 ;;\nesac\n",
             protocol.trim()
         ),
     );
@@ -216,4 +216,129 @@ fn an_update_replaces_the_client_and_says_where_the_former_is() {
     assert_eq!(install.version(), "999.0.0", "{response:?}");
     assert!(said.contains(backup.to_str().unwrap()), "{said}");
     assert!(fs::read(backup).unwrap() == former && !install.left("next"));
+}
+
+/// What the client runs itself with when a release may be out.
+const AUTO: &str = "--auto-update";
+
+#[test]
+fn a_client_told_not_to_update_itself_leaves_a_release_alone() {
+    let install = uncodesigned();
+    let version = install.version();
+    let chosen = install.command(&["update", "--auto", "off"]).output();
+    let alone = install.command(&[AUTO, "999.0.0"]).output().unwrap();
+    assert!(chosen.unwrap().status.success() && alone.status.success());
+    assert_eq!(install.version(), version);
+    assert!(!install.root.path().join("settled").exists());
+}
+
+#[test]
+fn a_release_we_did_not_sign_is_never_taken_unasked() {
+    let install = damaged();
+    let version = install.version();
+    fs::write(install.root.path().join("sums"), "1".repeat(64)).unwrap();
+    let refused = install.command(&[AUTO, "999.0.0"]).output().unwrap();
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && said.contains("signature mismatch"),
+        "{said}"
+    );
+    assert_eq!(install.version(), version);
+}
+
+// The announced release is installed even where the latest isn't it yet, and
+// the new client finishes the work.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn an_announced_release_is_installed_and_settles_in() {
+    let install = uncodesigned();
+    fs::write(install.root.path().join("version"), "0.0.0").unwrap();
+    let response = install.command(&[AUTO, "999.0.0"]).output().unwrap();
+    assert_eq!(install.version(), "999.0.0", "{response:?}");
+    assert!(install.root.path().join("settled").exists());
+    assert!(install.left("previous") && !install.left("next"));
+}
+
+/// A daemon of an old release in `home`, which says its version and stops
+/// when asked to. How many asked it anything.
+fn older(home: &Path) -> impl FnOnce() -> usize + use<> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::{fs::DirBuilderExt, net::UnixListener};
+    let mut private = fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(home).unwrap();
+    let socket = home.join("daemon.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let daemon = std::thread::spawn(move || {
+        let mut asked = 0;
+        while stopped.try_recv().is_err() {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request).unwrap();
+            asked += usize::from(!request.is_empty());
+            if request.to_lowercase().contains("stop") {
+                fs::remove_file(&socket).unwrap();
+                stream.write_all(b"\"Done\"\n").unwrap();
+                break;
+            }
+            let version = b"{\"Text\":\"substate-runtime-1 0.0.1\"}\n";
+            stream.write_all(version).unwrap();
+        }
+        asked
+    });
+    move || {
+        let _ = stop.send(());
+        daemon.join().unwrap()
+    }
+}
+
+/// What was there after the new client settled in, and is stopped again.
+struct Settled {
+    install: Install,
+    /// How often it asked the older daemon and the local-only one anything.
+    asked: [usize; 2],
+    /// What `daemon status` said then.
+    status: String,
+}
+
+fn settled() -> Settled {
+    let install = Install::new();
+    let home = install.root.path().join("fixture");
+    fs::create_dir(install.root.path().join(".claude")).unwrap();
+    let paired = older(&home);
+    let local = older(&home.join("l-123456789abc"));
+    let says = |words: &[&str]| {
+        let done = install.command(words).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    says(&["--after-update"]);
+    let asked = [paired(), local()];
+    let status = says(&["daemon", "status"]);
+    says(&["daemon", "stop"]);
+    Settled {
+        install,
+        asked,
+        status,
+    }
+}
+
+#[test]
+fn a_new_client_replaces_older_daemons_but_not_local_ones() {
+    let settled = settled();
+    let runs = settled.status.starts_with("running");
+    // The older one was asked its version, then to stop.
+    assert_eq!((settled.asked, runs), ([2, 0], true));
+}
+
+#[test]
+fn an_update_installs_no_guide_where_there_is_none() {
+    let settled = settled();
+    let skills = settled.install.root.path().join(".claude/skills");
+    assert!(!skills.exists());
 }

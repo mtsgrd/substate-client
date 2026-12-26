@@ -4,7 +4,7 @@
 //! Keep the pending flag across turns. Plain reads of advice must not unlock it.
 mod turn;
 use crate::registration::{guarded, say};
-use crate::{Action, exchange, identity, runtime::Home};
+use crate::{Action, exchange, identity, live::Line, runtime::Home};
 use crate::{
     Reply,
     listener::{Replies, status},
@@ -73,7 +73,7 @@ fn usable(thread: &str) -> bool {
 
 /// Handle `watch` and `watch --now` inside Codex Desktop. False leaves the
 /// command to the ordinary listener.
-pub fn intercept(args: &[&str], doing: Option<&str>) -> io::Result<bool> {
+pub fn intercept(args: &[&str], line: Option<Line>) -> io::Result<bool> {
     let (now, session) = match args {
         ["watch"] => (false, None),
         ["watch", "--now"] => (true, None),
@@ -103,7 +103,7 @@ pub fn intercept(args: &[&str], doing: Option<&str>) -> io::Result<bool> {
         )?;
         return Ok(false);
     }
-    watch(&home, &thread, &session, doing)?;
+    watch(&home, &thread, &session, line)?;
     Ok(true)
 }
 
@@ -154,7 +154,7 @@ fn receive(home: &Home, thread: &str, session: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-fn watch(home: &Home, thread: &str, session: &str, says: Option<&str>) -> io::Result<()> {
+fn watch(home: &Home, thread: &str, session: &str, says: Option<Line>) -> io::Result<()> {
     let (state, file, mut pending) = load(home, thread, session)?;
     let Some(initial) = status(home, session)? else {
         return Ok(());
@@ -237,14 +237,17 @@ fn wait_and_queue(
                 }
                 Reply::Advice(Some(pos)) => {
                     // Subscribe before checking to cover completion during setup.
-                    pending = Some(turn::Pending::subscribe(thread, replies.stream(), pos)?);
+                    pending = turn::Pending::subscribe(thread, replies.stream(), pos)?;
+                    if pending.is_none() {
+                        continue;
+                    }
                 }
                 _ => return Err(io::Error::other("unexpected watch response")),
             }
         }
         let wake = pending.as_mut().expect("pending turn");
         let pos = wake.position;
-        if let Some(turn) = wake.completed_turn(thread, rejected_turn.as_ref())? {
+        if let Some(turn) = wake.completed_turn(thread, replies.stream(), rejected_turn.as_ref())? {
             state.lock()?;
             let Some(current) = status(home, session)? else {
                 return Ok(None);

@@ -227,8 +227,11 @@ impl Write {
             if e.head.is_some() && e.branch.is_none() {
                 return Err("invalid evidence");
             }
-            keys::validate_detail(e.title.as_deref())?;
-            keys::validate_detail(e.branch.as_deref())?;
+            for text in [&e.title, &e.branch].into_iter().flatten() {
+                if !keys::one_line(text, 200) {
+                    return Err("a title or a branch is one line of up to 200 characters");
+                }
+            }
             if e.title.as_ref().is_some_and(|s| s.len() > 200) {
                 return Err("invalid evidence");
             }
@@ -373,35 +376,61 @@ mod tests {
         assert!(!source_id("_other"));
     }
 
+    fn scoped(keys: serde_json::Value) -> Policy {
+        serde_json::from_value(json!({ "keys": keys })).unwrap()
+    }
+
+    #[test]
+    fn a_scope_permits_the_keys_it_lists_and_those_under_them() {
+        let policy = scoped(json!(["land/**", "master", "master/e2e"]));
+        let keys = ["land/topic", "master/e2e", "master/other", "landings"];
+        assert_eq!(
+            keys.map(|key| policy.permits(key)),
+            [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn scopes_overlap_when_they_share_a_key() {
+        let policy = scoped(json!(["land/**", "master", "master/e2e"]));
+        for (other, overlap) in [("master/e2e", true), ("deploy/**", false)] {
+            let other = scoped(json!([other]));
+            assert_eq!(
+                [policy.overlaps(&other), other.overlaps(&policy)],
+                [overlap; 2]
+            );
+        }
+    }
+
     #[test]
     fn a_scope_lists_entries_that_name_no_key_twice() {
-        let policy: Policy =
-            serde_json::from_value(json!({"keys":["land/**","master","master/e2e"]})).unwrap();
-        assert!(policy.validate_scope().is_ok());
-        assert!(policy.permits("land/topic") && policy.permits("master/e2e"));
-        assert!(!policy.permits("master/other") && !policy.permits("landings"));
-        let other: Policy = serde_json::from_value(json!({"keys":["master/e2e"]})).unwrap();
-        assert!(policy.overlaps(&other) && other.overlaps(&policy));
-        let apart: Policy = serde_json::from_value(json!({"keys":["deploy/**"]})).unwrap();
-        assert!(!policy.overlaps(&apart));
-        for keys in [
-            json!([]),
-            json!(["land/**", "land/x"]),
-            json!(["land/x/**", "land/**"]),
-            json!(["a", "a"]),
-            json!(["land/"]),
-            json!(["land/*"]),
-            json!(["*/x"]),
-            json!(["**"]),
-            json!(["/**"]),
+        let many = |count| json!((0..count).map(|n| format!("k{n}")).collect::<Vec<_>>());
+        for (keys, valid) in [
+            (json!(["land/**", "master", "master/e2e"]), true),
+            (many(MAX_SCOPES), true),
+            (many(MAX_SCOPES + 1), false),
+            (json!([]), false),
+            (json!(["land/**", "land/x"]), false),
+            (json!(["land/x/**", "land/**"]), false),
+            (json!(["a", "a"]), false),
+            (json!(["land/"]), false),
+            (json!(["land/*"]), false),
+            (json!(["*/x"]), false),
+            (json!(["**"]), false),
+            (json!(["/**"]), false),
         ] {
-            let policy: Policy = serde_json::from_value(json!({ "keys": keys })).unwrap();
-            assert!(policy.validate_scope().is_err(), "{keys}");
+            assert_eq!(
+                scoped(keys.clone()).validate_scope().is_ok(),
+                valid,
+                "{keys}"
+            );
         }
-        let many: Vec<_> = (0..=MAX_SCOPES).map(|n| format!("k{n}")).collect();
-        let policy: Policy = serde_json::from_value(json!({ "keys": many })).unwrap();
-        assert!(policy.validate_scope().is_err());
-        assert!(serde_json::from_value::<Policy>(json!({"key":"a","keys":["b"]})).is_err());
+    }
+
+    #[test]
+    fn a_scope_is_one_key_or_a_list_and_never_both() {
+        let both = json!({"key": "a", "keys": ["b"]});
+        assert!(serde_json::from_value::<Policy>(both).is_err());
     }
 
     #[test]

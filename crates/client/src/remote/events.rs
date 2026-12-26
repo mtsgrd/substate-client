@@ -43,15 +43,27 @@ impl Remote {
             .ok_or("expected an event stream")
     }
 
-    pub fn subscribe(&self, sessions: Vec<SessionId>, sink: UnixStream) -> io::Result<EventStream> {
+    /// `released` hears each release of the client that the service says is
+    /// out, on the stream's own thread.
+    pub fn subscribe(
+        &self,
+        sessions: Vec<SessionId>,
+        sink: UnixStream,
+        released: fn(&str),
+    ) -> io::Result<EventStream> {
         sink.set_nonblocking(true)?;
         self.spawn_stream(move |remote| {
             // Closing the writer wakes the daemon on every exit path.
-            let _ = remote.listen(wire::Subscribe { sessions }, sink);
+            let _ = remote.listen(wire::Subscribe { sessions }, sink, released);
         })
     }
 
-    fn listen(&self, subscription: wire::Subscribe, mut sink: UnixStream) -> io::Result<()> {
+    fn listen(
+        &self,
+        subscription: wire::Subscribe,
+        mut sink: UnixStream,
+        released: fn(&str),
+    ) -> io::Result<()> {
         let paired = self.repository.is_some();
         let endpoint = if paired {
             pairing::STREAM
@@ -63,7 +75,7 @@ impl Remote {
             Err(STALE) => return sink.write_all(&[EventStream::RESCAN]),
             Err(message) => return Err(io::Error::other(message)),
         };
-        if revoked(input, &mut sink)? && paired {
+        if revoked(input, &mut sink, released)? && paired {
             self.ended();
         }
         Ok(())
@@ -95,7 +107,11 @@ pub(super) fn next_event(input: &mut impl BufRead) -> io::Result<Option<String>>
 
 // One byte means "read from your own cursor". A full pipe already has a
 // pending invalidation. Comments keep the transport alive without waking IPC.
-fn revoked(mut input: impl BufRead, mut sink: impl Write) -> io::Result<bool> {
+fn revoked(
+    mut input: impl BufRead,
+    mut sink: impl Write,
+    mut released: impl FnMut(&str),
+) -> io::Result<bool> {
     while let Some(event) = next_event(&mut input)? {
         match event.as_str() {
             wire::READY | wire::CHANGED => match sink.write_all(&[EventStream::CHANGED]) {
@@ -103,7 +119,11 @@ fn revoked(mut input: impl BufRead, mut sink: impl Write) -> io::Result<bool> {
                 result => result?,
             },
             wire::REVOKED => return Ok(true),
-            _ => (),
+            other => {
+                if let Some(version) = other.strip_prefix(wire::RELEASE) {
+                    released(version);
+                }
+            }
         }
     }
     Ok(false)
@@ -124,10 +144,18 @@ mod tests {
     fn only_complete_invalidation_events_wake_the_daemon() {
         let mut bytes = vec![];
         let input = b": heartbeat\n\ndata: ready\r\n\r\n: ping\n\ndata:changed\n\ndata: secret\n\ndata: revoked\n\n";
-        assert!(revoked(Cursor::new(input), &mut bytes).unwrap());
+        assert!(revoked(Cursor::new(input), &mut bytes, |_| ()).unwrap());
         assert_eq!(bytes, [1, 1]);
-        assert!(!revoked(Cursor::new(b"data: changed\n"), &mut bytes).unwrap());
+        assert!(!revoked(Cursor::new(b"data: changed\n"), &mut bytes, |_| ()).unwrap());
         assert_eq!(bytes.len(), 2);
+    }
+
+    #[test]
+    fn a_release_is_told_apart_and_wakes_no_session() {
+        let (mut bytes, mut heard) = (vec![], vec![]);
+        let input = Cursor::new(b"data: release 0.1.21\n\ndata: released\n\n");
+        revoked(input, &mut bytes, |version| heard.push(version.to_owned())).unwrap();
+        assert_eq!((heard, bytes), (vec!["0.1.21".to_owned()], vec![]));
     }
 
     fn fixture(paired: bool) -> (Remote, TcpListener) {
@@ -184,7 +212,7 @@ mod tests {
         let sessions = vec![SessionId("one".into()), SessionId("two".into())];
         let (reader, writer) = UnixStream::pair().unwrap();
         reader.set_read_timeout(TIMEOUT).unwrap();
-        let handle = client.subscribe(sessions.clone(), writer).unwrap();
+        let handle = client.subscribe(sessions.clone(), writer, |_| ()).unwrap();
         let route = if paired {
             pairing::STREAM
         } else {

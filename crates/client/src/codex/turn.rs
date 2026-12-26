@@ -1,11 +1,10 @@
 //! Query only the newest turn's lifecycle, never its items. A separate local
 //! app-server sees even an active Desktop thread as unloaded. In its persisted
 //! turn list an unfinished turn can look interrupted with no completion time.
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::event::{PollFd, PollFlags, poll};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
 // Keep one metadata client for the lifetime of an outstanding wake. An
 // idle watch with no advice has neither a child nor a filesystem watch.
@@ -16,7 +15,12 @@ pub(super) struct Pending {
 }
 
 impl Pending {
-    pub(super) fn subscribe(thread: &str, stream: &UnixStream, position: u64) -> io::Result<Self> {
+    /// None once the daemon speaks before Codex answers.
+    pub(super) fn subscribe(
+        thread: &str,
+        stream: &UnixStream,
+        position: u64,
+    ) -> io::Result<Option<Self>> {
         let changes = Changes::subscribe(thread, stream)?;
         let server = Command::new("codex")
             .args(["app-server", "--listen", "stdio://"])
@@ -37,9 +41,11 @@ impl Pending {
             "{}",
             json!({"id":1,"method":"initialize","params":{"clientInfo":info}})
         )?;
-        reply(output, 1)?;
+        if reply(output, stream, 1)?.is_none() {
+            return Ok(None);
+        }
         writeln!(input, "{}", json!({"method":"initialized","params":{}}))?;
-        Ok(pending)
+        Ok(Some(pending))
     }
 
     pub(super) fn changed(&self, stream: &UnixStream) -> io::Result<bool> {
@@ -49,6 +55,7 @@ impl Pending {
     pub(super) fn completed_turn(
         &mut self,
         thread: &str,
+        stream: &UnixStream,
         rejected: Option<&Value>,
     ) -> io::Result<Option<Value>> {
         let input = self.server.stdin.as_mut().expect("piped stdin");
@@ -60,7 +67,8 @@ impl Pending {
             "{}",
             json!({"id":2,"method":"thread/turns/list","params":params})
         )?;
-        Ok(completion(&reply(output, 2)?["data"][0], rejected))
+        let answer = reply(output, stream, 2)?;
+        Ok(answer.and_then(|turns| completion(&turns["data"][0], rejected)))
     }
 }
 
@@ -91,16 +99,24 @@ impl Drop for Pending {
     }
 }
 
-fn reply(output: &mut std::process::ChildStdout, id: u64) -> io::Result<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+// Codex can take long to start on a busy computer, and nobody waits on this:
+// giving up would leave the thread without a reminder. So wait for as long as
+// Codex runs, or until the daemon speaks, which makes the answer obsolete.
+fn reply(
+    output: &mut std::process::ChildStdout,
+    stream: &UnixStream,
+    id: u64,
+) -> io::Result<Option<Value>> {
     let mut buf = Vec::new();
     let mut chunk = [0; 4096];
-    while buf.len() < 65536 && Instant::now() < deadline {
-        let mut fds = [PollFd::new(&*output, PollFlags::IN)];
-        let timeout =
-            Timespec::try_from(deadline.saturating_duration_since(Instant::now())).unwrap();
-        if poll(&mut fds, Some(&timeout))? == 0 {
-            break;
+    while buf.len() < 65536 {
+        let mut fds = [
+            PollFd::new(stream, PollFlags::IN),
+            PollFd::new(&*output, PollFlags::IN),
+        ];
+        poll(&mut fds, None)?;
+        if !fds[0].revents().is_empty() {
+            return Ok(None);
         }
         let n = output.read(&mut chunk)?;
         if n == 0 {
@@ -112,7 +128,7 @@ fn reply(output: &mut std::process::ChildStdout, id: u64) -> io::Result<Value> {
             if message["id"] == id {
                 return message
                     .get_mut("result")
-                    .map(Value::take)
+                    .map(|result| Some(result.take()))
                     .ok_or_else(|| io::Error::other("Codex did not return turn metadata"));
             }
             buf.drain(..=end);

@@ -20,6 +20,11 @@ const FORMER: &str = "substate";
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.1.22
+    (
+        21168,
+        "131a3b1dd995b32d663793aabf2224c169e7f8fe2d8746a0dbb789ff00127c10",
+    ),
     // 0.1.20
     (
         20684,
@@ -187,6 +192,15 @@ struct Tool {
     root: PathBuf,
 }
 
+impl Tool {
+    fn has_guide(&self) -> bool {
+        let skills = self.root.join("skills");
+        [NAME, FORMER]
+            .iter()
+            .any(|name| skills.join(name).join("SKILL.md").is_file())
+    }
+}
+
 fn tools(home: &Path) -> io::Result<[Tool; 2]> {
     let codex = location("CODEX_HOME", Some(home.join(".codex")))?;
     let claude = location("CLAUDE_CONFIG_DIR", Some(home.join(".claude")))?;
@@ -216,9 +230,7 @@ Substate. Follow the substate-before-coding skill before you start coding in one
 pub(super) fn unmentioned() -> io::Result<Vec<PathBuf>> {
     let mut files = vec![];
     for tool in tools(&location("HOME", None)?)? {
-        let skills = tool.root.join("skills");
-        let has = |name| skills.join(name).join("SKILL.md").is_file();
-        if !tool.config.is_dir() || ![NAME, FORMER].into_iter().any(has) {
+        if !tool.config.is_dir() || !tool.has_guide() {
             continue;
         }
         let read = |name: &str| {
@@ -242,6 +254,17 @@ pub(super) fn unmentioned() -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
+}
+
+/// Bring the guides that are here to this release's, after an update. One
+/// that isn't installed stays so, and one the user edited stays as it is.
+pub(super) fn refresh() -> io::Result<()> {
+    for tool in tools(&location("HOME", None)?)? {
+        if tool.has_guide() {
+            let _ = manage(&tool.config, &tool.root, Action::Install);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run(words: &[&str]) -> io::Result<()> {

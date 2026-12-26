@@ -44,7 +44,19 @@ Several agents work at once in my Git repositories, coordinated with Substate. F
 
 ## Upgrade or roll back
 
-Run `substate update` with the same `SUBSTATE_HOME` you installed with. It
+Substate updates itself, unless Homebrew or Nix installed it. The service
+tells paired computers when a release is out, and `substate start` looks for
+one on GitHub at most three times a day, on local-only installs too. It
+installs only a newer release that carries our signature, once no
+`substate run` job is running, and keeps the version before as
+`substate.previous`. Then it restarts the paired daemons, whose listeners
+reconnect, and brings an installed skill up to date unless you edited it. A
+local-only daemon runs on, since its sessions live in its memory.
+
+`substate update --auto off` stops that on this computer, `--auto on` starts
+it again and `--auto` alone says which it is.
+
+To update by hand, run `substate update` with the same `SUBSTATE_HOME` you installed with. It
 replaces the copy you ran, wherever it is installed, with the verified
 release and prints the path to roll back to, or stages the release as
 `substate.next` if a job is running. Set `SUBSTATE_INSTALL_DIR` to update a
@@ -62,7 +74,9 @@ move the `substate` executable aside, run the installer again, then start
 your listeners again. The service no longer serves clients that have
 `substate wait` instead of `substate watch`.
 
-To roll back, stop the daemon and put the printed path back as `substate`.
+To roll back, run `substate update --auto off` so that the release doesn't
+come back, stop the daemon and put `substate.previous`, or the path the
+update printed, back as `substate`.
 
 ## Manual downloads
 
@@ -101,7 +115,7 @@ On Linux, use `sha256sum -c` for the first line.
 
 Hosted `login`, `start` and `end` report the command name and whether it
 succeeded, with an ID that names no account, machine or repository. Local
-sessions send nothing. To turn it off, set `export SUBSTATE_ANALYTICS=0` in
+sessions report nothing. To turn it off, set `export SUBSTATE_ANALYTICS=0` in
 the shell that runs Substate or your agent; `DO_NOT_TRACK` works too.
 The service itself counts a new account and the first time it reaches each
 step of setup, under the same ID. That setting doesn't turn those off.

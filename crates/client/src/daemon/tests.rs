@@ -834,6 +834,20 @@ fn a_start_outlasts_its_deadline_while_its_first_report_is_out() {
 }
 
 #[test]
+fn a_start_outlasts_the_daemons_own_work_on_it() {
+    let (lab, _) = joined();
+    let start = lab.connect();
+    // The daemon has taken it in, and gets to it past its deadline.
+    lab.status();
+    lab.service.slow_tick(|| {
+        let request = command(Action::Start, "b", &lab.repo.linked);
+        send(&start, &request).unwrap();
+    });
+    let reply = crate::read_reply(&mut io::BufReader::new(start));
+    assert!(matches!(reply, Ok(Reply::Done)));
+}
+
+#[test]
 fn a_stop_waits_for_the_calls_out() {
     let (lab, _) = joined();
     let read = words(&["read", "test/stop"], &lab.repo.main);
@@ -1414,9 +1428,17 @@ fn a_named_key_joins_the_running_listener_which_hears_what_it_holds() {
 /// The same command, saying what the session is doing.
 #[track_caller]
 fn doing(lab: &Lab, line: &[&str], text: &str) {
+    self::line(lab, line, text, false);
+}
+
+/// The same command, saying a line, and whether it is what the session needs
+/// from its person.
+#[track_caller]
+fn line(lab: &Lab, line: &[&str], text: &str, needs_you: bool) {
     let mut request = words(line, &lab.repo.main);
     if let Request::Session { said, .. } = &mut request {
-        said.doing = Some(text.into());
+        let text = text.into();
+        said.says(Some(crate::live::Line { text, needs_you }));
     }
     lab.send(request).unwrap();
 }
@@ -1450,6 +1472,16 @@ fn a_wake_makes_what_a_session_is_doing_old() {
     doing(&lab, &["watch", KEY], "Wait for web");
     reported(&lab, "Wait for web", true);
     assert_eq!(old_line(&lab).as_deref(), Some("Wait for web"));
+}
+
+#[test]
+fn a_wake_answers_nothing_that_a_session_needs_from_its_person() {
+    let (lab, id) = joined();
+    lab.service.tells(&id, changed(8));
+    line(&lab, &["watch", KEY], "Choose a colour", true);
+    assert_eq!(old_line(&lab), None);
+    doing(&lab, &["start"], "Paint it");
+    reported(&lab, "Paint it", false);
 }
 
 #[test]

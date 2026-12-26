@@ -1,5 +1,5 @@
 //! The opaque id of a session started in this worktree, from its daemon.
-use crate::{Action, Home, Request, exchange, fixture_mode};
+use crate::{Action, Home, Request, exchange, fixture_mode, live::Line};
 use std::{env, io};
 use substate_client::remote::Remote;
 use substate_protocol::SessionId;
@@ -43,20 +43,20 @@ pub(super) fn guarded(
     })
 }
 
-/// Tell the daemon what the session is doing, for a watch that asks it for
+/// Tell the daemon what the session says of itself, for a watch that asks it for
 /// nothing else. The guard keeps a retired session retired.
 pub(super) fn say(
     home: &Home,
     session: &str,
     registration: &SessionId,
-    doing: Option<&str>,
+    line: Option<Line>,
 ) -> io::Result<()> {
-    if let Some(doing) = doing
+    if line.is_some()
         && let Some(stream) = home.client(false)?
     {
         let mut request = guarded(session, registration.clone(), Action::Start)?;
         if let Request::Session { said, .. } = &mut request {
-            said.doing = Some(doing.to_owned());
+            said.says(line);
         }
         exchange(stream, request, io::sink())?;
     }

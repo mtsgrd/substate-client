@@ -163,16 +163,17 @@ impl GitContext {
 
 #[test]
 fn rejects_urls_and_untrusted_git_metadata() {
-    let mut git = GitContext {
-        slug: "owner/repo".into(),
-        head: "a".repeat(40),
-        branch: None,
-        upstream_head: None,
-    };
-    assert!(git.validate().is_ok());
-    git.slug = "https://github.com/owner/repo".into();
-    assert!(git.validate().is_err());
-    git.slug = "owner/repo".into();
-    git.upstream_head = Some("HEAD".into());
-    assert!(git.validate().is_err());
+    for (slug, upstream_head, valid) in [
+        ("owner/repo", None, true),
+        ("https://github.com/owner/repo", None, false),
+        ("owner/repo", Some("HEAD".into()), false),
+    ] {
+        let git = GitContext {
+            slug: slug.into(),
+            head: "a".repeat(40),
+            branch: None,
+            upstream_head,
+        };
+        assert_eq!(git.validate().is_ok(), valid, "{git:?}");
+    }
 }

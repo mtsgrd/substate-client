@@ -18,6 +18,8 @@ use substate_protocol::RepositoryId;
 pub struct Home(PathBuf, bool);
 
 const ROUTE: &str = "r-";
+/// What a setting's file holds once it is off.
+pub const OFF: &str = "off";
 /// Left by `daemon stop` until a daemon starts again.
 const STOPPED: &str = "stopped";
 
@@ -38,7 +40,7 @@ pub(super) enum Revival {
 /// The installed executable, for the daemon to run. After an update has
 /// replaced this process's file, Linux names it "PATH (deleted)": the
 /// path then holds the update, as on macOS.
-fn installed() -> io::Result<PathBuf> {
+pub(super) fn installed() -> io::Result<PathBuf> {
     let path = env::current_exe()?;
     Ok(
         match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
@@ -162,6 +164,51 @@ impl Home {
         let prefix = prefix(current)?;
         Ok(self.0.join(format!("{ROUTE}{prefix}")).try_exists()?
             || self.0.join(format!("{LOCAL}{prefix}")).try_exists()?)
+    }
+
+    /// The home this one is in: a repository's own directory is inside the
+    /// one that all of them share.
+    pub fn shared(self) -> io::Result<Self> {
+        let routed = self.is_local() || self.named(ROUTE);
+        match self.0.parent() {
+            Some(base) if routed => Self::open(base.to_owned()),
+            _ => Ok(self),
+        }
+    }
+
+    /// Whether its sessions live only in its daemon's memory.
+    pub fn is_local(&self) -> bool {
+        self.named(LOCAL)
+    }
+
+    fn named(&self, kind: &str) -> bool {
+        self.0
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|name| name.strip_prefix(kind))
+            .is_some_and(valid_prefix)
+    }
+
+    /// Whether `substate titles off`, or the like for another setting, was
+    /// said on this computer.
+    pub fn off(&self, setting: &str) -> io::Result<bool> {
+        match fs::read_to_string(self.0.join(setting)) {
+            Ok(text) => Ok(text.trim_end() == OFF),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Turn a setting on, as it is until someone turns it off, or off.
+    pub fn turn(&self, setting: &str, on: bool) -> io::Result<()> {
+        let file = self.0.join(setting);
+        if !on {
+            return fs::write(file, format!("{OFF}\n"));
+        }
+        match fs::remove_file(file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub fn base() -> io::Result<Self> {

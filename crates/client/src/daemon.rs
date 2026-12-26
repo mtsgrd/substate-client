@@ -1283,7 +1283,7 @@ impl Connection for Remote {
         members: Vec<SessionId>,
         sink: UnixStream,
     ) -> io::Result<Option<substate_client::remote::EventStream>> {
-        Remote::subscribe(self, members, sink).map(Some)
+        Remote::subscribe(self, members, sink, crate::update::released).map(Some)
     }
 
     fn pairing_denied(&self) -> bool {
@@ -1583,6 +1583,11 @@ fn serve<S: Connection>(
             daemon.close(&peer, now)?;
             let _ = send(&peer.stream, &reply);
         } else {
+            // What the daemon itself took over the request, such as finding
+            // the worktree's files on a busy computer, isn't the peer's time.
+            if peer.subscription.is_some() && peer.deadline.is_some() {
+                peer.deadline = Some(clock() + REQUEST_TIMEOUT);
+            }
             peers.push(peer);
         }
     }

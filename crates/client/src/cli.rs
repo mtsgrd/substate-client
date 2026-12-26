@@ -147,7 +147,7 @@ enum Command {
     /// Say whether sessions send their titles and what they are doing
     #[command(
         long_about = "Say whether this computer's sessions go by their titles in Claude Code\n\
-            and send what --doing says.\n\
+            and send what --doing and --needs-you say.\n\
             They do unless you turn it off: the title goes to your workspace, where\n\
             people you share the repository with see it. Substate takes the title\n\
             alone, and nothing else, from the session's file on this computer."
@@ -195,6 +195,10 @@ enum Command {
         /// What you do next or wait for, in one short line, for the dashboard.
         #[arg(long, value_name = "TEXT")]
         doing: Option<String>,
+        /// What you need from the user, as you stop to wait for it: lists the
+        /// session under Needs you on their dashboard, until you say otherwise.
+        #[arg(long, value_name = "TEXT", conflicts_with = "doing")]
+        needs_you: Option<String>,
     },
     /// Retire a session and cancel its watch
     End {
@@ -228,7 +232,7 @@ enum Command {
         /// Clear it after this long, such as 30m, 2h or 7d. Otherwise it stays.
         #[arg(long = "for", value_name = "TIME")]
         lasts: Option<String>,
-        /// A line saying more about the value.
+        /// A line saying more about the value, up to 200 characters.
         #[arg(long, value_name = "TEXT")]
         detail: Option<String>,
         /// A link to more, such as a build.
@@ -305,6 +309,10 @@ enum Command {
         /// What you do next or wait for, in one short line, for the dashboard.
         #[arg(long, value_name = "TEXT", conflicts_with = "now")]
         doing: Option<String>,
+        /// What you need from the user, as you stop to wait for it: lists the
+        /// session under Needs you on their dashboard, until you say otherwise.
+        #[arg(long, value_name = "TEXT", conflicts_with_all = ["doing", "now"])]
+        needs_you: Option<String>,
         /// Hand what this session holds in the role back to another listener.
         #[arg(long, requires = "role")]
         release: bool,
@@ -482,9 +490,17 @@ enum Command {
     #[command(
         long_about = "Verify and install the latest release in place of this copy, keeping a copy\n\
             to roll back to. Listeners stay connected. While a job runs, or if the\n\
-            release can't run beside the daemon, it waits as substate.next."
+            release can't run beside the daemon, it waits as substate.next.\n\n\
+            Substate also does this by itself: when the service says a release is out,\n\
+            and when a session starts, at most three times a day. It then restarts\n\
+            paired daemons and brings installed guides up to date. --auto off stops it."
     )]
-    Update,
+    Update {
+        /// Turn updating by itself on or off. Without either, say which it is.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"],
+            num_args = 0..=1, default_missing_value = "")]
+        auto: Option<String>,
+    },
     /// Install or remove the Codex and Claude Code guides
     Skills {
         #[command(subcommand)]
@@ -651,12 +667,14 @@ impl Cli {
                 title,
                 repository_name,
                 doing,
+                needs_you,
             } => {
                 word("start");
                 flag(&mut word, "--title", title.as_deref());
                 flag(&mut word, "--repository-name", repository_name.as_deref());
                 flag(&mut word, "--session", session.session.as_deref());
                 flag(&mut word, "--doing", doing.as_deref());
+                flag(&mut word, "--needs-you", needs_you.as_deref());
             }
             Command::End { session } => {
                 word("end");
@@ -686,7 +704,15 @@ impl Cli {
                 flag(&mut word, "--clear", clear.as_deref());
                 run = command;
             }
-            Command::Update => word("update"),
+            Command::Update { auto } => {
+                word("update");
+                if let Some(state) = auto {
+                    word("--auto");
+                    if !state.is_empty() {
+                        word(&state);
+                    }
+                }
+            }
             Command::Skills { action } => {
                 word("skills");
                 word(match action {
@@ -882,6 +908,7 @@ fn watch(command: Command, mut word: impl FnMut(&str)) {
         session,
         json,
         doing,
+        needs_you,
     } = command
     else {
         unreachable!("watch is only called with its own command")
@@ -910,6 +937,7 @@ fn watch(command: Command, mut word: impl FnMut(&str)) {
         word("--json");
     }
     flag(&mut word, "--doing", doing.as_deref());
+    flag(&mut word, "--needs-you", needs_you.as_deref());
 }
 
 /// The words of the commands `help --all` adds.
@@ -1146,9 +1174,11 @@ mod tests {
 
     #[test]
     fn a_roles_watch_says_what_its_session_is_doing() {
-        let line = "watch --role fixer --session a --doing Rest";
-        let written: Vec<&str> = line.split(' ').collect();
-        assert_eq!(words(&written), written);
+        for flag in ["--doing", "--needs-you"] {
+            let line = format!("watch --role fixer --session a {flag} Rest");
+            let written: Vec<&str> = line.split(' ').collect();
+            assert_eq!(words(&written), written);
+        }
     }
 
     /// Whether the parser refuses the line.

@@ -186,6 +186,9 @@ where
 pub struct Doing {
     pub text: String,
     pub at: u64,
+    /// It has stopped until its person answers this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_you: bool,
     /// The session has moved on since: it was woken, or changed branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub past: bool,
@@ -772,19 +775,22 @@ impl Clock {
     }
 }
 
-#[test]
-fn a_newer_clients_report_reads_without_what_it_added() {
-    use serde_json::json;
+#[cfg(test)]
+fn full_report() -> serde_json::Value {
     let commit = "a".repeat(40);
-    let known = json!({
-        "doing": {"text": "Fix the test", "at": 1},
+    serde_json::json!({
+        "doing": {"text": "Fix the test", "at": 1, "needs_you": true},
         "tool": "codex",
         "tool_session": {"id": "one", "surface": "app", "remote": "session_1"},
         "git": {"slug": "example/api", "branch": null, "head": commit, "upstream_head": null},
         "rebased": {"a": {"base": commit, "lines": [{"start": 1, "end": 2}]}},
         "report": "r", "base": "b", "files": {"a": [{"start": 1, "end": 2}]},
-    });
-    let mut newer = known.clone();
+    })
+}
+
+#[test]
+fn a_newer_clients_report_reads_without_what_it_added() {
+    let mut newer = full_report();
     for place in [
         "",
         "/doing",
@@ -794,89 +800,86 @@ fn a_newer_clients_report_reads_without_what_it_added() {
         "/rebased/a/lines/0",
         "/files/a/0",
     ] {
-        newer.pointer_mut(place).unwrap()["added"] = json!({"later": true});
+        newer.pointer_mut(place).unwrap()["added"] = serde_json::json!({"later": true});
     }
-    let read = |report: serde_json::Value| serde_json::from_value::<WorkingSet>(report).unwrap();
-    assert_eq!(serde_json::to_value(read(newer.clone())).unwrap(), known);
+    let read: WorkingSet = serde_json::from_value(newer).unwrap();
+    assert_eq!(serde_json::to_value(read).unwrap(), full_report());
+}
 
-    // A tool or a place it runs that came later is one not shown.
+#[test]
+fn a_tool_or_a_place_it_runs_that_came_later_is_one_not_shown() {
+    let mut newer = full_report();
     newer["tool"] = "later".into();
     newer["tool_session"]["surface"] = "later".into();
-    let work = read(newer);
+    let work: WorkingSet = serde_json::from_value(newer).unwrap();
     assert_eq!((work.tool, work.tool_session), (None, None));
     assert!(work.doing.is_some());
 }
 
-#[test]
-fn a_checkout_is_named_by_an_id_and_never_by_its_path() {
-    let named = |checkout: &str| {
-        let json = format!(r#"{{"report":"r","base":"b","files":{{}},"checkout":"{checkout}"}}"#);
-        serde_json::from_str::<WorkingSet>(&json)
-            .unwrap()
-            .validate()
-    };
-    assert!(named(&"a1".repeat(16)).is_ok());
-    let path = "/home/someone/src/their-project1";
-    assert_eq!(path.len(), 32);
-    assert!(named(path).is_err());
+/// Whether a report of one file, `a`, is valid with these fields set.
+#[cfg(test)]
+fn reports_with(fields: &serde_json::Value) -> bool {
+    let mut report = serde_json::json!({"report": "r", "base": "b", "files": {"a": null}});
+    for (field, value) in fields.as_object().unwrap() {
+        report[field] = value.clone();
+    }
+    let work: WorkingSet = serde_json::from_value(report).unwrap();
+    work.validate().is_ok()
 }
 
 #[test]
-fn provenance_is_optional_and_bounded_by_reported_paths() {
-    let mut work = WorkingSet {
-        task_title: None,
-        session_name: None,
-        doing: None,
-        tool: None,
-        tool_session: None,
-        insertions: Default::default(),
-        repository_name: None,
-        git: None,
-        report: ReportId("one".into()),
-        base: "base".into(),
-        cherry_picks: Default::default(),
-        bases: BTreeMap::new(),
-        rebased: Default::default(),
-        landed: None,
-        pushed: false,
-        branch: None,
-        default_branch: None,
-        commits: Vec::new(),
-        checkout: None,
-        origins: BTreeMap::new(),
-        files: BTreeMap::from([("a".into(), None)]),
-    };
-    assert!(work.validate().is_ok());
-    for oid in ["a".repeat(40), "b".repeat(64)] {
-        work.origins.insert("a".into(), oid);
-        assert!(work.validate().is_ok());
-    }
-    let id = "b".repeat(64);
-    for source in ["branch".into(), "a".repeat(40), id.clone()] {
-        work.cherry_picks.insert(id.clone(), source);
-        assert!(work.validate().is_err());
-    }
-    work.cherry_picks.insert(id, "a".repeat(64));
-    assert!(work.validate().is_ok());
-    work.origins.clear();
-    assert!(work.validate().is_err());
-    work.cherry_picks.clear();
-    work.origins.insert("a".into(), "branch".into());
-    assert!(work.validate().is_err());
-    work.origins.clear();
-    work.origins.insert("b".into(), "a".repeat(40));
-    assert!(work.validate().is_err());
-    work.origins.clear();
+fn a_checkout_is_named_by_an_id_and_never_by_its_path() {
+    let names = ["a1".repeat(16), "/home/someone/src/their-project1".into()];
+    let named = names.map(|name| reports_with(&serde_json::json!({"checkout": name})));
+    assert_eq!(named, [true, false]);
+}
 
-    // A base commit names the contents that a path's ranges count from.
-    work.bases.insert("a".into(), "a".repeat(40));
-    assert!(work.validate().is_err());
-    let range = Lines {
-        start: 1.try_into().unwrap(),
-        end: 2.try_into().unwrap(),
-    };
-    work.files.insert("a".into(), Some(vec![range]));
-    assert!(work.validate().is_ok());
-    work.bases.insert("a".into(), "branch".into());
-    assert!(work.validate().is_err());
+#[test]
+fn an_origin_is_a_commit_behind_a_reported_path() {
+    use serde_json::json;
+    for (origins, valid) in [
+        (json!({}), true),
+        (json!({"a": "a".repeat(40)}), true),
+        (json!({"a": "b".repeat(64)}), true),
+        (json!({"a": "branch"}), false),
+        (json!({"b": "a".repeat(40)}), false),
+    ] {
+        assert_eq!(
+            reports_with(&json!({"origins": origins})),
+            valid,
+            "{origins}"
+        );
+    }
+}
+
+#[test]
+fn a_cherry_pick_joins_two_commits_of_one_kind_and_needs_an_origin() {
+    use serde_json::json;
+    let (id, other) = ("b".repeat(64), "a".repeat(64));
+    let origin = json!({"a": &id});
+    for (source, origins, valid) in [
+        (&other, &origin, true),
+        (&"branch".into(), &origin, false),
+        (&"a".repeat(40), &origin, false),
+        (&id, &origin, false),
+        (&other, &json!({}), false),
+    ] {
+        let work = json!({"cherry_picks": {&id: source}, "origins": origins});
+        assert_eq!(reports_with(&work), valid, "{work}");
+    }
+}
+
+/// A base commit names the contents that a path's ranges count from.
+#[test]
+fn a_paths_base_is_a_commit_and_needs_its_ranges() {
+    use serde_json::json;
+    let (commit, lines) = ("a".repeat(40), json!([{"start": 1, "end": 2}]));
+    for (base, lines, valid) in [
+        (commit.as_str(), &lines, true),
+        (&commit, &json!(null), false),
+        ("branch", &lines, false),
+    ] {
+        let work = json!({"bases": {"a": base}, "files": {"a": lines}});
+        assert_eq!(reports_with(&work), valid, "{work}");
+    }
 }

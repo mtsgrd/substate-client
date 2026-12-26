@@ -2,15 +2,16 @@
 //! the person already does. Claude Code keeps it in the session's own file,
 //! as records that hold nothing else. Only the latest of those is taken: no
 //! other line is parsed, kept or sent.
-use crate::runtime::Home;
+use crate::{
+    live::Line,
+    runtime::{Home, OFF},
+};
 use serde::Deserialize;
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 use substate_client::remote::TITLES;
 use substate_protocol::validate_task_title;
-
-const OFF: &str = "off";
 
 /// How much of the end of the file to look in, then how much if that has no
 /// title. Claude Code writes the title again as the session goes on.
@@ -29,16 +30,8 @@ enum Title {
     Written { ai_title: String },
 }
 
-fn file(home: &Home) -> PathBuf {
-    home.path().join(TITLES)
-}
-
 fn off() -> io::Result<bool> {
-    match fs::read_to_string(file(&Home::base()?)) {
-        Ok(text) => Ok(text.trim_end() == OFF),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    Home::base()?.off(TITLES)
 }
 
 /// What to call the session that runs this command: empty for no name, where
@@ -110,15 +103,13 @@ fn fit(title: &str) -> Option<String> {
     Some(short.to_owned())
 }
 
-/// What `--doing` says, to send: nothing where titles are off. Never an
-/// error, or a session would go without its listener for a long line.
-pub(super) fn doing(said: Option<&str>) -> io::Result<Option<String>> {
+/// What a command says of its session, to send: nothing where titles are off.
+/// Never an error, or a session would go without its listener for a long line.
+pub(super) fn line(said: Option<Line>) -> io::Result<Option<Line>> {
     let Some(said) = said else { return Ok(None) };
-    Ok(Some(if off()? {
-        String::new()
-    } else {
-        fit(said).unwrap_or_default()
-    }))
+    let text = if off()? { None } else { fit(&said.text) };
+    let text = text.unwrap_or_default();
+    Ok(Some(Line { text, ..said }))
 }
 
 /// What a command says of a line that the session has moved on from.
@@ -131,7 +122,9 @@ pub(super) fn old(name: &str, line: &str) -> String {
 /// What a watch that ended adds to its rearm line.
 pub(super) fn ask() -> Option<&'static str> {
     let sent = off().is_ok_and(|off| !off);
-    sent.then_some("Add --doing \"…\" with what you do next or wait for, in one short line.")
+    sent.then_some(
+        "Add --doing \"…\" with what you do next or wait for, in one short line, or --needs-you \"…\" with what you need from the user.",
+    )
 }
 
 /// `substate titles [on|off]`: whether this computer's sessions send them,
@@ -140,12 +133,9 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
     let home = Home::base()?;
     match words {
         [] => {}
-        ["on"] => match fs::remove_file(file(&home)) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        },
+        ["on"] => home.turn(TITLES, true)?,
         [word] if *word == OFF => {
-            fs::write(file(&home), format!("{OFF}\n"))?;
+            home.turn(TITLES, false)?;
             // Sessions running here stop showing theirs now, not on their
             // next wake.
             if let Some(stream) = Home::private()?.client(false)? {
@@ -158,7 +148,7 @@ pub(super) fn run(words: &[&str]) -> io::Result<()> {
         io::stdout(),
         "{}",
         if off()? {
-            "Titles are off, and what --doing says stays here. Sessions are named by their branch, or by --title."
+            "Titles are off, and what --doing and --needs-you say stays here. Sessions are named by their branch, or by --title."
         } else {
             "Titles are on. A session goes by its title in Claude Code, updated when it starts or listens."
         }

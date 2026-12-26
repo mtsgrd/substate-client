@@ -50,7 +50,13 @@ or what you wait for, such as "Waiting for the landing, then releasing it".
 Keep it true without waiting for a wake. Besides on start and each time you
 rearm your listener, run `substate start --session NAME --doing "TEXT"` when
 the user asks for something new, when you begin another step, and before you
-stop to wait for the user. It leaves the listener running. The people you
+stop to wait. It leaves the listener running. When you stop because only the
+user can answer, approve or do something, say what in place of `--doing`:
+`substate start --session NAME --needs-you "Choose whether refunds are exported"`.
+It puts the session under **Needs you** on their dashboard, until you say
+another line, edit again or change branch. A wake leaves it there, so while
+you still wait, rearm without a line. Once they answer, say what you do now with
+`--doing`. Don't use it to report finished work that needs nothing from them. The people you
 share the repository with see the line on the dashboard, and it wakes no one.
 A wake or a new branch makes it old, and your next command says so. Use your
 own words: never quote the user or a file, and leave out secrets, customers

@@ -126,7 +126,7 @@ integrations.
 - **Local sessions:** nothing.
 - **Connected sessions:** your computer's hostname without its network, names
   and titles, Claude Code's own session titles among them unless you run
-  `substate titles off`, the line an agent writes on what it is doing under the
+  `substate titles off`, the line an agent writes on what it is doing or needs from you under the
   same switch, whether it runs in Claude Code or Codex, that tool's ID for the
   session, its ID on claude.ai while Remote Control is on and whether it runs in
   a desktop app or a terminal, which only you see, tracked file paths, changed line ranges, branch names, commit IDs, the paths a session changed when it asks about a failing test, and the

@@ -27,6 +27,7 @@ mod tracking;
 mod update;
 mod watch;
 
+use live::Line;
 use runtime::Home;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::getppid;
@@ -349,10 +350,10 @@ fn watch_command(args: &[&str]) -> io::Result<()> {
 }
 
 /// `joins` has a watch that names keys add them to the session's running
-/// listener. Only a program that needs the wakes itself takes over. `doing`
+/// listener. Only a program that needs the wakes itself takes over. `line`
 /// is what a start or watch says of its session, the first if of several.
-fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
-    let doing = titles::doing(doing)?;
+fn run(args: &[&str], joins: bool, line: Option<Line>) -> io::Result<()> {
+    let line = titles::line(line)?;
     // `watch --json` is the same listener. It prints what changed as JSON.
     let json = args.first() == Some(&"watch") && args.contains(&"--json");
     let plain: Vec<&str> = args
@@ -361,7 +362,7 @@ fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
         .filter(|arg| *arg != "--json")
         .collect();
     let args = if json { &plain[..] } else { args };
-    if !json && codex::intercept(args, doing.as_deref())? {
+    if !json && codex::intercept(args, line.clone())? {
         return Ok(());
     }
     if args.first() == Some(&"start") {
@@ -370,16 +371,17 @@ fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
     let mut request = match args {
         ["hints", words @ ..] => return hints::run(words),
         ["watch", "--role", name, "--session", session] => {
-            return roles::watch(name, session, doing.as_deref());
+            return roles::watch(name, session, line);
         }
         ["watch", "--role", name, "--release", "--session", session] => {
-            return roles::release(name, session, doing.as_deref());
+            return roles::release(name, session, line);
         }
         ["comment", words @ .., "--session", name] => return comments::comment(words, name),
         ["comments", words @ .., "--session", name] => return comments::list(words, name),
         ["fails", words @ .., "--session", name] => return failures::run(words, name),
         ["discover", options @ ..] => return discovery::run(options),
         ["update"] => return update::run(),
+        ["update", "--auto", words @ ..] => return update::choose(words),
         ["skills", words @ ..] => return skills::run(words),
         ["login", words @ ..] => return login(words),
         ["report", files @ ..] => return report(files),
@@ -399,7 +401,7 @@ fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
             }
             let (keys, sessions) = several(rest).expect("just matched");
             let action = Action::parse(&[&["watch"], keys].concat())?;
-            return watch_sessions(action, doing, sessions.iter().skip(1).step_by(2).copied());
+            return watch_sessions(action, line, sessions.iter().skip(1).step_by(2).copied());
         }
         ["start" | "set", ..] | ["watch" | "end"] | ["watch", "--now"] | [.., "--session", _] => {
             session_request(args, json)?
@@ -415,7 +417,7 @@ fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
     } = &mut request
     {
         *asked = joins && !json;
-        said.doing = doing;
+        said.says(line);
     }
     let out = paint::Lines::new(io::stdout().lock(), paint::wanted());
     send_request(args, request, out)
@@ -460,7 +462,7 @@ fn request_for(id: SessionId, action: Action, json: bool, labelled: bool) -> io:
             surface: agent.as_ref().and_then(|_| identity::surface()),
             remote: agent.as_ref().and_then(|_| identity::remote()),
             agent,
-            doing: None,
+            ..live::Said::default()
         }),
     })
 }
@@ -482,12 +484,12 @@ fn several<'a, 'b>(rest: &'a [&'b str]) -> Option<(&'a [&'b str], &'a [&'b str])
 }
 
 /// One listener for several sessions, each in its own checkout. The first
-/// does `first`, which may name keys, says `doing`, and the rest only listen. It ends
+/// does `first`, which may name keys, says a line, and the rest only listen. It ends
 /// with the first wake for any of them, as a watch of one does. A wake that
 /// arrives as it ends is never printed, so it comes again.
 fn watch_sessions<'a>(
     first: Action,
-    mut says: Option<String>,
+    mut says: Option<Line>,
     names: impl Iterator<Item = &'a str>,
 ) -> io::Result<()> {
     static PRINTING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(vec![]);
@@ -526,7 +528,7 @@ fn watch_sessions<'a>(
         let action = first.take().unwrap_or(Action::Wait);
         let mut request = request_for(SessionId(name.into()), action, false, true)?;
         if let Request::Session { said, .. } = &mut request {
-            said.doing = says.take();
+            said.says(says.take());
         }
         let stream = home
             .client(true)?
@@ -689,8 +691,14 @@ fn started(home: &Home, id: &SessionId) -> io::Result<()> {
 
 /// What the daemon and the updater run, never a person: kept out of help.
 fn internal(args: &[OsString]) -> Option<io::Result<()>> {
+    if let [flag, target @ ..] = args
+        && flag == update::AUTO
+    {
+        return Some(update::auto(target.first().and_then(|t| t.to_str())));
+    }
     let [only] = args else { return None };
     Some(match only.to_str()? {
+        update::SETTLE => update::settle(),
         "--update-protocol" => writeln!(io::stdout(), "{}", update::PROTOCOL),
         "--serve-local" => (|| {
             rustix::process::setsid()?;
@@ -730,9 +738,18 @@ fn dispatch() -> io::Result<i32> {
     };
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     // What a session is doing now is never part of the command to run again.
-    let (words, doing) = match words.as_slice() {
-        ["start" | "watch", .., "--doing", text] => {
-            (words[..words.len() - 2].to_vec(), Some(*text))
+    let (words, says) = match words.as_slice() {
+        [
+            "start" | "watch",
+            ..,
+            flag @ ("--doing" | "--needs-you"),
+            text,
+        ] => {
+            let line = Line {
+                text: (*text).to_owned(),
+                needs_you: *flag == "--needs-you",
+            };
+            (words[..words.len() - 2].to_vec(), Some(line))
         }
         _ => (words, None),
     };
@@ -741,13 +758,17 @@ fn dispatch() -> io::Result<i32> {
         return groups::run(flags, &command);
     }
     if let ["watch", "--follow", rest @ ..] = words.as_slice() {
-        return follow(rest, doing);
+        return follow(rest, says);
     }
-    if let Err(e) = run(&words, true, doing) {
+    let silent = says.is_none();
+    if let Err(e) = run(&words, true, says) {
         if words.first() == Some(&"watch") && listen_again(&e, &words) {
             return Ok(1);
         }
         return Err(e);
+    }
+    if words.first() == Some(&"start") {
+        update::started();
     }
     if ADDED.load(Ordering::Relaxed) {
         return Ok(0);
@@ -755,7 +776,7 @@ fn dispatch() -> io::Result<i32> {
     if let Some(line) = moved(&words) {
         eprintln!("{}", paint::warning(&line));
     }
-    if doing.is_none() && rearm(&words).is_none() {
+    if silent && rearm(&words).is_none() {
         remind(&words);
     }
     if let Some(line) = rearm(&words) {
@@ -785,13 +806,13 @@ fn listen_again(error: &io::Error, command: &[&str]) -> bool {
 /// `watch --follow`: one watch after another, each wake printed whole as it
 /// comes, for a tool that turns printed lines into messages. It ends only on
 /// an error, or once every session it waits for ended or was taken over.
-fn follow(rest: &[&str], mut doing: Option<&str>) -> io::Result<i32> {
+fn follow(rest: &[&str], mut says: Option<Line>) -> io::Result<i32> {
     let mut words = vec!["watch"];
     words.extend(rest);
     let mut told_moved = None;
     loop {
         let began = std::time::Instant::now();
-        if let Err(e) = run(&words, false, doing.take()) {
+        if let Err(e) = run(&words, false, says.take()) {
             let mut again = vec!["watch", "--follow"];
             again.extend(&words[1..]);
             if listen_again(&e, &again) {
