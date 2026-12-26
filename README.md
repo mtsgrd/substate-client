@@ -1,20 +1,11 @@
 # Substate
 
-Air traffic control for your AI agents.
+Run more agents. Manage them less.
 
-Run several coding agents on one repository and sooner or later two of them
-rewrite the same lines. You find out in CI, or in a merge conflict. Substate
-follows which lines each Git worktree changes and wakes the agent that is
-behind while it is still working:
-
-```text
-fix-login is ahead of you in line on login.conf line 1, and its branch is
-pushed. If your CI can land a branch on top of another, build on it now: rebase
-onto its branch, test, and push yours to land right after it. Otherwise push
-yours only after it lands.
-```
-
-It is advice. No file is locked, and nothing stops an edit.
+Substate connects coding agents across Git worktrees. When a preview goes
+live, the agent waiting to test it can pick up where it left off. Other agents
+carry on with their own work. If two agents change the same lines, Substate
+also tells the one behind who pushed first.
 
 - **Works with Claude Code and Codex**, through a skill, or anything else that
   can run a command.
@@ -38,47 +29,61 @@ signature (on Linux, the signature needs OpenSSL 3).
 [Read the script](install.sh) first, or follow the
 [install guide](INSTALL.md) for manual downloads, updates and removal.
 
-## See two agents meet
+## Watch agents hand off work
 
-Paste this in a terminal. It plays both agents in a throwaway repository under
-`/tmp`, needs no account and cleans up after itself.
+Paste this in a terminal to play three sessions in a temporary repository.
+One waits to test checkout, another checks product search and a third
+publishes a local preview. The preview is a sample HTML file. The sessions
+and checks run on your machine, need no account and clean up afterwards.
 
 ```sh
 (
   set -e
-  export SUBSTATE_HOME="$(mktemp -d /tmp/substate.XXXXXXXX)"
-  demo="$(mktemp -d /tmp/overlap.XXXXXXXX)"
-  trap 'cd "$demo/app" && substate daemon stop; cd /; rm -rf "$demo" "$SUBSTATE_HOME"' EXIT
-  git init -q --bare "$demo/origin"
+  demo="$(mktemp -d /tmp/handoff.XXXXXXXX)"
+  unset SUBSTATE_KEY
+  export SUBSTATE_HOME="$demo/home" SUBSTATE_ANALYTICS=0
+  trap 'cd "$demo/app" && substate daemon stop; cd /; rm -rf "$demo"' EXIT
   git init -q -b main "$demo/app"
   cd "$demo/app"
   git config user.name Demo
   git config user.email demo@example.com
   git config commit.gpgsign false
-  echo 'retries = 1' > login.conf
-  git add login.conf
-  git commit -qm 'Add login settings'
-  git remote add origin "$demo/origin"
-  git push -q -u origin main
-  git remote set-head origin main
+  echo '<button>Place order</button>' > checkout.html
+  printf '%s\n' Coffee Tea > products.txt
+  git add checkout.html products.txt
+  git commit -qm 'Add sample shop'
   substate track > /dev/null
-  for name in fix-login token-expiry; do
+  for name in checkout search preview; do
     git worktree add -q --no-track -b "$name" "../$name"
-    cd "../$name"
-    substate start < /dev/null
+    (cd "../$name" && substate start < /dev/null > "$demo/$name.log")
   done
-  echo 'retries = 5' > login.conf
-  cd ../fix-login
-  echo 'retries = 3' > login.conf
-  git commit -qam 'Retry three times'
-  git push -q origin fix-login
-  cd ../token-expiry
-  substate watch
+
+  echo 'checkout: waiting for the preview'
+  (
+    cd ../checkout
+    session="$(sed -n 's/^Session: //p' "$demo/checkout.log")"
+    substate watch deploy/web --session "$session" --json > "$demo/wake"
+    grep -q '"value":"ready"' "$demo/wake"
+    echo 'checkout: woke on deploy/web, testing the preview'
+    grep -q 'Place order' "$demo/preview.html"
+    echo 'checkout: Place order button found'
+  ) &
+  tester=$!
+
+  cd ../search
+  grep -ixq coffee products.txt
+  echo 'search: product lookup passed'
+  cd ../preview
+  cp checkout.html "$demo/preview.html"
+  echo 'preview: publishing deploy/web ready'
+  substate set deploy/web ready > /dev/null
+  wait "$tester"
 )
 ```
 
-Both sessions changed the same line and `fix-login` pushed first, so the watch
-in `token-expiry` woke and printed the advice above.
+Search finishes while checkout waits. When the preview session sets
+`deploy/web` to `ready`, the watch returns and the waiting script checks
+for the Place order button. No one has to relay the update.
 
 ## Use it in your repository
 
