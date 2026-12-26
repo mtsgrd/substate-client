@@ -70,6 +70,10 @@ pub struct Write {
     pub evidence: Option<Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<Signal>,
+    /// Clear the key by itself this many seconds from now, unless it is
+    /// reported again before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -200,6 +204,7 @@ impl Write {
                 && self.kind.is_none()
                 && self.evidence.is_none()
                 && self.signal.is_none()
+                && self.expires_in.is_none()
             {
                 Ok(())
             } else {
@@ -210,6 +215,7 @@ impl Write {
             return Err("use delete instead of null");
         }
         keys::validate_value(&self.value)?;
+        keys::validate_expiry(self.expires_in, &self.value)?;
         if let Some(kind) = &self.kind {
             keys::validate_key(kind)?;
         }

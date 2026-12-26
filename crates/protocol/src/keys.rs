@@ -22,6 +22,10 @@ pub enum Operation {
         detail: Option<String>,
         link: Option<String>,
         if_version: Option<u64>,
+        /// Clear the key by itself this many seconds from now, unless it is
+        /// set again before. A set without it lasts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_in: Option<u64>,
     },
     /// Derive `key` from others: true while every one of `all` holds `is`
     /// for the same commit, false otherwise. No `all` removes the rule.
@@ -108,6 +112,9 @@ pub struct Record {
     pub version: u64,
     pub position: u64,
     pub source: Source,
+    /// When the key clears by itself, unless it is set again before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +301,22 @@ pub fn built_in(key: &str) -> bool {
 
 pub const MAX_RULE_INPUTS: usize = 16;
 pub const MAX_RULES: usize = 64;
+/// Who a key that expired says cleared it.
+pub const EXPIRY_SOURCE: &str = "expiry";
+/// The longest a key can be set for, in seconds: a year.
+pub const MAX_EXPIRES_IN: u64 = 366 * 24 * 60 * 60;
+
+/// How long a value is kept. One that clears the key has nothing to keep.
+pub(crate) fn validate_expiry(expires_in: Option<u64>, value: &Json) -> Result<(), &'static str> {
+    match expires_in {
+        Some(_) if value.is_null() => Err("a cleared key cannot expire"),
+        Some(seconds) if !(1..=MAX_EXPIRES_IN).contains(&seconds) => {
+            Err("a key expires in a second to a year")
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Who a derived key says set it.
 pub const RULE_SOURCE: &str = "rule";
 
@@ -474,6 +497,7 @@ impl Operation {
                 commit,
                 detail,
                 link,
+                expires_in,
                 ..
             } => {
                 validate_key(key)?;
@@ -490,6 +514,7 @@ impl Operation {
                     return Err("invalid commit");
                 }
                 validate_detail(detail.as_deref())?;
+                validate_expiry(*expires_in, value)?;
                 if let Some(url) = link {
                     validate_link(url)?;
                 }
@@ -548,6 +573,7 @@ fn rejects_builtin_writes_and_unsafe_metadata() {
             detail: Some(detail.into()),
             link: None,
             if_version: Some(0),
+            expires_in: None,
         }
         .validate()
         .is_ok()
@@ -567,6 +593,7 @@ fn status_commits_are_optional_hex_metadata() {
         detail: None,
         link: None,
         if_version: None,
+        expires_in: None,
     };
     assert!(set(None).validate().is_ok());
     for id in ["a".repeat(40), "B".repeat(64)] {
@@ -597,6 +624,7 @@ fn values_are_any_json_within_bounded_bytes_and_depth() {
             detail: None,
             link: None,
             if_version: Some(0),
+            expires_in: None,
         }
         .validate()
     };
@@ -616,6 +644,19 @@ fn values_are_any_json_within_bounded_bytes_and_depth() {
     }
     assert!(set(value.clone()).is_ok());
     assert!(set(json!({"deeper": value})).is_err());
+}
+
+#[test]
+fn a_value_expires_in_a_second_to_a_year_and_nothing_else_does() {
+    for (value, seconds, fits) in [
+        (Json::from("ready"), 1, true),
+        ("ready".into(), MAX_EXPIRES_IN, true),
+        ("ready".into(), 0, false),
+        ("ready".into(), MAX_EXPIRES_IN + 1, false),
+        (Json::Null, 60, false),
+    ] {
+        assert_eq!(validate_expiry(Some(seconds), &value).is_ok(), fits);
+    }
 }
 
 #[test]
@@ -670,6 +711,7 @@ fn a_role_is_the_one_built_in_key_people_set() {
             detail: None,
             link: None,
             if_version: None,
+            expires_in: None,
         }
         .validate()
     };

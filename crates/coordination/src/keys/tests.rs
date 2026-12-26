@@ -1,5 +1,6 @@
 //! One store's keys: who sets them, and who is told.
 mod deploys;
+mod expiry;
 mod reflections;
 mod watches;
 

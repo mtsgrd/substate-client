@@ -1,7 +1,7 @@
 //! A role is a key in the store: `substate set substate/roles/NAME` defines
 //! it and `substate watch --role` waits for its work. Instructions stay with
 //! the agent.
-use crate::registration::connect;
+use crate::{Home, registration};
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use substate_client::remote::{EventStream, Remote};
@@ -11,9 +11,12 @@ use substate_protocol::{
     routing::Operation,
 };
 
-/// Hand back the work this session holds for the role.
-pub(super) fn release(name: &str, session: &str) -> io::Result<()> {
-    ask(name, Action::Release, session)?;
+/// Hand back the work this session holds for the role, and say what it
+/// does next.
+pub(super) fn release(name: &str, session: &str, doing: Option<&str>) -> io::Result<()> {
+    let (remote, id) = connect(name, &Action::Release, session)?;
+    request(&remote, &id, name, Action::Release)?;
+    registration::say(&Home::private()?, session, &id, doing)?;
     writeln!(io::stdout(), "released {name}")
 }
 
@@ -31,17 +34,16 @@ fn request(remote: &Remote, id: &SessionId, name: &str, action: Action) -> io::R
         .ok_or_else(|| io::Error::other("missing role reply"))
 }
 
-fn ask(name: &str, action: Action, session: &str) -> io::Result<Reply> {
+fn connect(name: &str, action: &Action, session: &str) -> io::Result<(Remote, SessionId)> {
     action.validate(name).map_err(io::Error::other)?;
-    let (remote, id) = connect(session, "roles")?;
-    request(&remote, &id, name, action)
+    registration::connect(session, "roles")
 }
 
 /// Print this session's work for the role and exit, waiting until it has
 /// some. The server wakes it when the role's key changes. Nothing asks on a clock.
-pub(super) fn watch(name: &str, session: &str) -> io::Result<()> {
-    Action::Watch.validate(name).map_err(io::Error::other)?;
-    let (remote, id) = connect(session, "roles")?;
+pub(super) fn watch(name: &str, session: &str, doing: Option<&str>) -> io::Result<()> {
+    let (remote, id) = connect(name, &Action::Watch, session)?;
+    registration::say(&Home::private()?, session, &id, doing)?;
     // Listen before asking, so work that appears in between still wakes it.
     let (mut reader, writer) = UnixStream::pair()?;
     let _stream = remote.subscribe(vec![id.clone()], writer)?;

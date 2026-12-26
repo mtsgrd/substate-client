@@ -45,8 +45,9 @@ const INSTRUCTIONS: &str = "Substate's shared keys for this session. Subscribe t
 pub(crate) trait Keys: Send + Sync + 'static {
     /// A key as `read KEY --json` prints it.
     fn read(&self, key: &str) -> io::Result<Value>;
-    /// Set a key and return it as saved.
-    fn set(&self, key: &str, value: &Value) -> io::Result<Value>;
+    /// Set a key, for so long if a time such as `2h` is given, and return it
+    /// as saved.
+    fn set(&self, key: &str, value: &Value, lasts: Option<&str>) -> io::Result<Value>;
     /// Wait for the next change, as `watch --json` prints it: one value per
     /// key. Each call watches every key; the first says what each holds.
     fn changes(&self) -> io::Result<Vec<Value>>;
@@ -63,8 +64,8 @@ impl Keys for Session {
         crate::watch::current(key, &self.name)
     }
 
-    fn set(&self, key: &str, value: &Value) -> io::Result<Value> {
-        crate::watch::saved(key, value, &self.name)
+    fn set(&self, key: &str, value: &Value, lasts: Option<&str>) -> io::Result<Value> {
+        crate::watch::saved(key, value, lasts, &self.name)
     }
 
     fn changes(&self) -> io::Result<Vec<Value>> {
@@ -302,7 +303,11 @@ impl<K: Keys, W: Write + Send + 'static> Server<K, W> {
         let result = match params["name"].as_str() {
             Some("read_key") => self.shared.keys.read(key),
             Some("set_key") => match arguments.get("value") {
-                Some(value) => self.shared.keys.set(key, value),
+                Some(value) => match &arguments["for"] {
+                    Value::Null => self.shared.keys.set(key, value, None),
+                    Value::String(time) => self.shared.keys.set(key, value, Some(time)),
+                    _ => Err(io::Error::other("expected a time such as 2h")),
+                },
                 None => Err(io::Error::other("expected a value")),
             },
             _ => Err(io::Error::other("unknown tool")),
@@ -620,6 +625,8 @@ fn record_schema() -> Value {
             "value": {"description": "Any JSON value; null for a key never set or cleared"},
             "commit": {"type": "string"},
             "link": {"type": "string"},
+            "expiresAt": {"type": "integer", "description":
+                "When the key clears by itself, in seconds since the epoch"},
             "source": {
                 "type": "object",
                 "properties": {
@@ -652,6 +659,8 @@ fn tools() -> Value {
                 "properties": {
                     "key": key,
                     "value": {"description": "Any JSON value; null clears the key"},
+                    "for": {"type": "string", "description":
+                        "Clear the key after this long, such as 30m, 2h or 7d. Otherwise it stays"},
                 },
             },
             "outputSchema": record_schema(),

@@ -85,6 +85,36 @@ impl Memory {
             clock,
         }
     }
+
+    /// Seconds until the next key expires.
+    pub fn next_expiry(&self) -> Option<u64> {
+        let next = self.streams.values().filter_map(|s| s.keys.next_expiry());
+        next.min().map(|at| at.saturating_sub((self.clock)()))
+    }
+
+    /// Clear the keys whose time is up. Whether any were.
+    pub fn expire(&mut self) -> bool {
+        let now = (self.clock)();
+        let mut expired = false;
+        for stream in self.streams.values_mut() {
+            let next = stream.keys.next_expiry();
+            let Some(position) = stream.position.checked_add(1) else {
+                continue;
+            };
+            if next.is_none_or(|at| at > now) {
+                continue;
+            }
+            let ctx = Context {
+                now,
+                position,
+                active: &stream.active,
+            };
+            stream.keys.expire(&ctx);
+            stream.position = position;
+            expired = true;
+        }
+        expired
+    }
 }
 
 impl Service for Memory {
@@ -126,6 +156,7 @@ impl Service for Memory {
             stream.keys.tell(told(notices, Told::GitHub), &ctx);
         }
         stream.keys.reflect_sessions(&ctx);
+        stream.keys.date_landings();
         // The store decides whether the operation advanced the stream, so a
         // read with no change takes no position.
         if stream.keys.position() == position {

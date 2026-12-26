@@ -82,89 +82,81 @@ fn inside(lines: Lines, &(a, b, _, _): &Hunk) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::git;
     use super::*;
-    use std::fs;
-    use std::process::Stdio;
+    use crate::testing::{Checkout, FILE, ORIGINAL, Repo, edited, lines};
 
-    fn run(root: &Path, args: &[&str]) {
-        let status = git(root)
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{args:?}");
-    }
-
-    fn lines(start: u32, end: u32) -> Lines {
-        Lines {
-            start: start.try_into().unwrap(),
-            end: end.try_into().unwrap(),
-        }
-    }
-
-    fn write(root: &Path, text: &[&str]) {
-        fs::write(root.join("a.txt"), text.join("\n") + "\n").unwrap();
-    }
-
-    /// `main` with a file of five lines, checked out on a branch from it.
-    fn repository() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        run(dir.path(), &["init", "-q", "-b", "main"]);
-        write(dir.path(), &["one", "two", "three", "four", "five"]);
-        run(dir.path(), &["add", "."]);
-        run(dir.path(), &["commit", "-qm", "one"]);
-        run(dir.path(), &["switch", "-qc", "topic"]);
-        dir
+    /// Where a comment on lines 3 and 4 is once the file reads as `text`.
+    fn moved(text: &str) -> (Place, Option<Lines>) {
+        let repo = Repo::new();
+        let at = anchor(&repo.linked, FILE, lines(3, 4)).unwrap();
+        repo.write(FILE, text);
+        (
+            place(&repo.linked, FILE, &at, None),
+            follow(&repo.linked, FILE, &at),
+        )
     }
 
     #[test]
     fn lines_follow_what_moves_them_and_say_when_they_change() {
-        let dir = repository();
-        let root = dir.path();
-        let at = anchor(root, "a.txt", lines(3, 4)).unwrap();
+        let (pushed_down, rewritten) = (lines(5, 6), lines(3, 5));
+        for (text, expected) in [
+            (
+                format!("zero\nhalf\n{ORIGINAL}"),
+                (Place::Lines(pushed_down), Some(pushed_down)),
+            ),
+            (
+                edited(&[("four", "FOUR\n4.5")]),
+                (Place::Changed, Some(rewritten)),
+            ),
+            (edited(&[("three\nfour\n", "")]), (Place::Changed, None)),
+        ] {
+            assert_eq!(moved(&text), expected);
+        }
+    }
+
+    #[test]
+    fn an_anchor_names_committed_lines_wherever_they_are_now() {
+        let repo = Repo::new();
+        let at = anchor(&repo.linked, FILE, lines(3, 4)).unwrap();
+        repo.write(FILE, &format!("zero\nhalf\n{ORIGINAL}"));
         assert_eq!(at.lines, lines(3, 4));
-        // Two lines above push them down, with no word of a change.
-        write(
-            root,
-            &["zero", "half", "one", "two", "three", "four", "five"],
-        );
-        assert_eq!(place(root, "a.txt", &at, None), Place::Lines(lines(5, 6)));
-        assert_eq!(anchor(root, "a.txt", lines(5, 6)), Some(at.clone()));
-        assert_eq!(anchor(root, "a.txt", lines(1, 3)), None, "uncommitted");
-        write(root, &["one", "two", "three", "FOUR", "4.5", "five"]);
-        assert_eq!(place(root, "a.txt", &at, None), Place::Changed);
-        assert_eq!(follow(root, "a.txt", &at), Some(lines(3, 5)));
-        write(root, &["one", "two", "five"]);
-        assert_eq!(follow(root, "a.txt", &at), None);
+        assert_eq!(anchor(&repo.linked, FILE, lines(5, 6)), Some(at));
+        assert_eq!(anchor(&repo.linked, FILE, lines(1, 3)), None, "uncommitted");
+    }
+
+    /// A comment on a line that only topic has changed.
+    fn on_topic() -> (Repo, Anchor) {
+        let repo = Repo::new();
+        repo.save(FILE, &edited(&[("three", "THREE")]));
+        let at = anchor(&repo.linked, FILE, lines(3, 3)).unwrap();
+        (repo, at)
     }
 
     #[test]
     fn a_branchs_own_lines_are_unknown_where_it_has_not_landed() {
-        let dir = repository();
-        let root = dir.path();
-        write(root, &["one", "two", "THREE", "four", "five"]);
-        run(root, &["commit", "-qam", "two"]);
-        let at = anchor(root, "a.txt", lines(3, 3)).unwrap();
-        assert_eq!(place(root, "a.txt", &at, Some("main")), Place::Unknown);
+        let (repo, at) = on_topic();
+        let on = |now| place(&repo.linked, FILE, &at, Some(now));
         assert_eq!(
-            place(root, "a.txt", &at, Some("HEAD")),
-            Place::Lines(lines(3, 3))
+            [on("main"), on("HEAD")],
+            [Place::Unknown, Place::Lines(lines(3, 3))]
         );
-        // Landed by a squash, its commit is in no history and its lines are.
-        run(root, &["switch", "-q", "main"]);
-        run(root, &["merge", "-q", "--squash", "topic"]);
-        run(root, &["commit", "-qm", "two, squashed"]);
-        assert_eq!(
-            place(root, "a.txt", &at, Some("main")),
-            Place::Lines(lines(3, 3))
-        );
+    }
+
+    #[test]
+    fn lines_landed_by_a_squash_are_found_though_their_commit_is_in_no_history() {
+        let (repo, at) = on_topic();
+        repo.main.git("merge --squash topic\ncommit -m squashed");
+        let now = place(&repo.linked, FILE, &at, Some("main"));
+        assert_eq!(now, Place::Lines(lines(3, 3)));
+    }
+
+    #[test]
+    fn a_commit_this_checkout_lacks_leaves_its_lines_unknown() {
+        let (repo, at) = on_topic();
         let elsewhere = Anchor {
             commit: "a".repeat(40),
             ..at
         };
-        assert_eq!(place(root, "a.txt", &elsewhere, None), Place::Unknown);
+        assert_eq!(place(&repo.linked, FILE, &elsewhere, None), Place::Unknown);
     }
 }

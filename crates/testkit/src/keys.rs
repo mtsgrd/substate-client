@@ -11,6 +11,7 @@ pub fn set(key: &str, value: impl Into<serde_json::Value>) -> Operation {
         detail: None,
         link: None,
         if_version: None,
+        expires_in: None,
     }
 }
 
@@ -76,6 +77,8 @@ pub trait With {
     fn if_version(self, version: u64) -> Self;
     /// A `set` says more of its value, and where to read about it.
     fn explained(self, detail: &str, link: &str) -> Self;
+    /// A `set` lasts this many seconds.
+    fn lasting(self, seconds: u64) -> Self;
     /// A watch ends as the key changes.
     fn once(self) -> Self;
     /// A watch by a session that has read the key at this version.
@@ -104,6 +107,14 @@ impl With for Operation {
             panic!("only a set is explained")
         };
         (*detail, *link) = (Some(more.into()), Some(url.into()));
+        self
+    }
+
+    fn lasting(mut self, seconds: u64) -> Self {
+        let Self::Set { expires_in, .. } = &mut self else {
+            panic!("only a set expires")
+        };
+        *expires_in = Some(seconds);
         self
     }
 

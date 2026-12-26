@@ -20,6 +20,11 @@ const FORMER: &str = "substate";
 // so each release can replace the one before. Never trust a heading, a
 // version string or a marker alongside a potentially edited guide.
 const RELEASED: &[(u64, &str)] = &[
+    // 0.1.20
+    (
+        20684,
+        "52a4228024c0880bb060c5ceb70d6f5c4355a2332961e733e5ada6bad73dcd40",
+    ),
     // 0.1.18
     (
         20602,
@@ -201,7 +206,7 @@ fn tools(home: &Path) -> io::Result<[Tool; 2]> {
 }
 
 /// What a person's own instructions say to have every session use Substate.
-/// With the skill alone, most sessions never open it (`evals/shared.py`).
+/// With the skill alone, most sessions never open it (`evals/shared`).
 pub(super) const LINE: &str = "Several agents work at once in my Git repositories, coordinated with \
 Substate. Follow the substate-before-coding skill before you start coding in one.";
 

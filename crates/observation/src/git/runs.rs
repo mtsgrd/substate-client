@@ -47,41 +47,45 @@ pub fn run(root: &Path, at: Option<&str>) -> io::Result<Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn git_in(root: &Path, args: &[&str]) {
-        let status = git(root)
-            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
-            .args(["-c", "commit.gpgsign=false"])
-            .args(args)
-            .stdout(Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "{args:?}");
-    }
+    use crate::testing::{Checkout, FILE, Repo};
 
     #[test]
     fn a_run_names_its_commit_and_where_that_left_the_default_branch() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let commit = |message| git_in(root, &["commit", "-q", "--allow-empty", "-m", message]);
-        git_in(root, &["init", "-q", "-b", "main"]);
-        commit("one");
-        git_in(root, &["switch", "-qc", "topic"]);
-        let main = run(root, None).unwrap();
-        assert!(main.on_default());
-        commit("two");
-        let topic = run(root, None).unwrap();
-        assert_eq!(topic.base, main.commit);
-        assert!(!topic.on_default() && !topic.edited);
+        let repo = Repo::new();
+        let main = run(&repo.linked, None).unwrap();
+        let tip = repo.save(FILE, "two\n");
+        let topic = run(&repo.linked, None).unwrap();
+        assert!(main.on_default() && !topic.on_default() && !topic.edited);
+        assert_eq!((&main.commit, &topic.base), (&repo.base, &repo.base));
+        assert_eq!(topic.commit, tip);
+    }
 
-        fs::write(root.join("new.txt"), "").unwrap();
-        assert!(run(root, None).unwrap().edited);
-        assert_eq!(run(root, Some("main")).unwrap(), main);
-        assert!(run(root, Some("nowhere")).is_err());
+    #[test]
+    fn a_run_in_a_checkout_with_an_untracked_file_is_edited() {
+        let repo = Repo::new();
+        repo.write("new.txt", "");
+        assert!(run(&repo.linked, None).unwrap().edited);
+    }
 
-        assert_eq!(contains(root, &main.commit, &topic.commit), Some(true));
-        assert_eq!(contains(root, &topic.commit, &main.commit), Some(false));
-        assert_eq!(contains(root, &"a".repeat(40), "HEAD"), None);
+    #[test]
+    fn a_run_at_a_named_commit_is_as_if_run_there() {
+        let repo = Repo::new();
+        let main = run(&repo.linked, None).unwrap();
+        repo.save(FILE, "two\n");
+        repo.write("new.txt", "");
+        assert_eq!(run(&repo.linked, Some("main")).unwrap(), main);
+        assert!(run(&repo.linked, Some("nowhere")).is_err());
+    }
+
+    #[test]
+    fn a_commit_is_held_by_later_ones_and_an_unknown_one_by_none_it_can_tell() {
+        let repo = Repo::new();
+        repo.save(FILE, "two\n");
+        let holds = |commit: &str, of| contains(&repo.linked, commit, of);
+        assert_eq!(
+            [holds("main", "topic"), holds("topic", "main")],
+            [Some(true), Some(false)]
+        );
+        assert_eq!(holds(&"a".repeat(40), "HEAD"), None);
     }
 }

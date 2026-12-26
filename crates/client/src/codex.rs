@@ -3,7 +3,8 @@
 //! A Desktop notification is a reminder to read, never the delivery itself.
 //! Keep the pending flag across turns. Plain reads of advice must not unlock it.
 mod turn;
-use crate::{Action, Request, exchange, fixture_mode, identity, runtime::Home};
+use crate::registration::{guarded, say};
+use crate::{Action, exchange, identity, runtime::Home};
 use crate::{
     Reply,
     listener::{Replies, status},
@@ -31,20 +32,6 @@ fn valid(id: &str) -> bool {
         && id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-}
-
-fn guarded(session: &str, registration: SessionId, action: Action) -> io::Result<Request> {
-    Ok(Request::Session {
-        id: SessionId(session.into()),
-        dir: env::current_dir()?,
-        fixture: fixture_mode()?,
-        guard: Some(registration),
-        action,
-        json: false,
-        labelled: false,
-        joins: false,
-        said: Box::default(),
-    })
 }
 
 enum QueueFailure {
@@ -172,17 +159,8 @@ fn watch(home: &Home, thread: &str, session: &str, says: Option<&str>) -> io::Re
     let Some(initial) = status(home, session)? else {
         return Ok(());
     };
-    if let Some(says) = says
-        && let Some(stream) = home.client(false)?
-    {
-        // Whether or not another watcher runs. The guard keeps a retired
-        // session retired.
-        let mut request = guarded(session, initial.registration.clone(), Action::Start)?;
-        if let Request::Session { said, .. } = &mut request {
-            said.doing = Some(says.to_owned());
-        }
-        crate::exchange(stream, request, io::sink())?;
-    }
+    // Whether or not another watcher runs.
+    say(home, session, &initial.registration, says)?;
     if pending.queue.pending() && pending.registration.as_ref() == Some(&initial.registration) {
         // One reminder already covers whatever is unread now.
         let _ = crate::reminder(session, 0, Event::Coalesced);

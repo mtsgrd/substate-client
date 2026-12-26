@@ -348,8 +348,9 @@ mod tests {
         let copies = Copies::new().unwrap();
         let file = copies.write("topic", b"source").unwrap();
         let dir = copies.0.clone();
-        assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let mode = dir.metadata().unwrap().permissions().mode();
         drop(copies);
+        assert_eq!(mode & 0o777, 0o700);
         assert!(!file.exists() && !dir.exists());
     }
 }

@@ -422,6 +422,10 @@ mod tests {
         ] {
             assert!(dashboard_label(&format!("git@host:{path}")).is_none());
         }
+    }
+
+    #[test]
+    fn inferred_names_have_a_longest_length() {
         let url = format!("https://host/a/{}", "b".repeat(158));
         assert!(dashboard_label(&url).is_some());
         assert!(dashboard_label(&format!("{url}b")).is_none());

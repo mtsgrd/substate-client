@@ -1,6 +1,7 @@
 //! Local writes and observers run on the daemon thread. Coalesce their
 //! invalidations until the next delivery pass, with no background reader.
 use super::{Connection, Peer};
+use std::time::Duration;
 use substate_coordination::Memory;
 use substate_protocol::{
     Batch, Registration, Service, WorkingSet,
@@ -25,6 +26,17 @@ impl Connection for Local {
 
     fn take_changes(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    fn expire_keys(&mut self) {
+        if self.memory.expire() {
+            self.status_changed = true;
+            self.changed = true;
+        }
+    }
+
+    fn next_expiry(&self) -> Option<Duration> {
+        self.memory.next_expiry().map(Duration::from_secs)
     }
 }
 

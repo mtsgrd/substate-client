@@ -6,9 +6,9 @@ pub mod sessions;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use substate_protocol::keys::{
-    ADVICE, About, BUILT_IN_SOURCE, BuiltIn, Deploy, Json, Kind, MAX_RULES, MESSAGES, Message,
-    NOTES, Notice, Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer, built_in_key,
-    is_pattern, session_key, watches,
+    ADVICE, About, BUILT_IN_SOURCE, BuiltIn, Deploy, EXPIRY_SOURCE, Json, Kind, MAX_RULES,
+    MESSAGES, Message, NOTES, Notice, Operation, RULE_SOURCE, Record, SESSIONS, Source, Writer,
+    built_in_key, is_pattern, session_key, watches,
 };
 use substate_protocol::state::{Outcome, Rollout};
 use substate_protocol::{SessionId, Told, WorkingSet};
@@ -21,6 +21,9 @@ const LANDED: usize = 20;
 
 /// Where CI reports each branch's landing.
 pub const LANDINGS: &str = "land/";
+
+/// How long how a landing went is kept unless its CI says, in seconds: its key names a branch.
+const LANDED_FOR: u64 = 30 * 24 * 60 * 60;
 
 /// The watch of every key, which hears every deploy.
 const EVERYTHING: &str = "**";
@@ -78,6 +81,14 @@ pub struct Reported {
     pub detail: Option<String>,
     pub link: Option<String>,
     pub about: Option<About>,
+    pub expires_at: Option<u64>,
+}
+
+/// What [`Store::expire`] took: the keys it cleared, and those it dropped whole.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Expired {
+    pub cleared: BTreeSet<String>,
+    pub dropped: BTreeSet<String>,
 }
 
 fn custom(value: Json, commit: Option<String>) -> Value {
@@ -148,6 +159,9 @@ struct Entry {
     // On a session's messages key, the session the lines are for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     messages: Option<SessionId>,
+    // When the key clears by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 /// A key's value. Its one variant is the tag stores save it with.
@@ -221,6 +235,7 @@ impl Entry {
             version: self.version,
             position: self.position,
             source: self.source.clone(),
+            expires_at: self.expires_at,
         }
     }
 
@@ -324,9 +339,9 @@ impl Store {
                 .any(|(id, names)| !gone.contains(id) && names.contains(key))
     }
 
-    /// Drop the keys cleared at `until` or before that only Substate or an
-    /// integration sets, with what sessions had still to hear of them. A key
-    /// people set stays: a conditional set names its version, which must not
+    /// Drop the keys cleared at `until` or before that expired, or that only
+    /// Substate or an integration sets, with what sessions had still to hear
+    /// of them. Any other key people set stays: a conditional set names its version, which must not
     /// come around again.
     pub fn forget(&mut self, until: u64) {
         use substate_protocol::keys::{built_in, role_definition};
@@ -334,8 +349,53 @@ impl Store {
         self.entries.retain(|key, entry| {
             let ours = built_in(key) && role_definition(key).is_none();
             let owned = owners.keys().any(|scope| watches(scope, key));
-            !entry.cleared() || entry.source.at > until || !(ours || owned)
+            let expired = entry.source.kind == Writer::Service && entry.source.id == EXPIRY_SOURCE;
+            !entry.cleared() || entry.source.at > until || !(ours || owned || expired)
         });
+    }
+
+    /// When the next key expires.
+    pub fn next_expiry(&self) -> Option<u64> {
+        self.entries.values().filter_map(|e| e.expires_at).min()
+    }
+
+    /// Give each finished landing its end, counted from when it finished.
+    /// Call it before saving what an operation changed.
+    pub fn date_landings(&mut self) {
+        let landings = self.entries.range_mut(LANDINGS.to_owned()..);
+        for (key, entry) in landings.take_while(|(key, _)| key.starts_with(LANDINGS)) {
+            if entry.expires_at.is_none() && !entry.cleared() && !entry.under_way(key) {
+                entry.expires_at = Some(entry.source.at + LANDED_FOR);
+            }
+        }
+    }
+
+    /// Clear the keys whose time is up and tell whoever watches them. How a
+    /// landing went is dropped whole, telling no one: it is long over, and
+    /// even a cleared key would keep its branch's name.
+    pub fn expire(&mut self, ctx: &Context<'_>) -> Expired {
+        let due = self.entries.iter().filter(|(_, entry)| {
+            let at = entry.expires_at;
+            at.is_some_and(|at| at <= ctx.now)
+        });
+        let (dropped, cleared): (BTreeSet<_>, BTreeSet<_>) = due
+            .map(|(key, entry)| (key.clone(), entry.under_way(key)))
+            .partition(|(key, under_way)| key.starts_with(LANDINGS) && !under_way);
+        let names = |keys: BTreeSet<(String, bool)>| keys.into_iter().map(|(key, _)| key).collect();
+        let expired = Expired {
+            cleared: names(cleared),
+            dropped: names(dropped),
+        };
+        if !expired.dropped.is_empty() {
+            self.entries.retain(|key, _| !expired.dropped.contains(key));
+            self.position = ctx.position;
+            self.evaluate(ctx);
+        }
+        let clears = expired.cleared.iter();
+        let clears = clears.map(|key| (key.clone(), custom(Json::Null, None), None));
+        let source = ctx.source(Writer::Service, EXPIRY_SOURCE);
+        self.write_reflection(clears.collect(), &source, ctx);
+        expired
     }
 
     /// What each session watches.
@@ -689,6 +749,7 @@ impl Store {
                 version: 0,
                 position: ctx.position,
                 source: source.clone(),
+                expires_at: None,
             })
             .collect()
     }
@@ -706,6 +767,7 @@ impl Store {
             detail,
             link,
             if_version,
+            expires_in,
         } = op
         else {
             return Err("expected set");
@@ -735,7 +797,9 @@ impl Store {
             source,
             ctx,
         );
-        let record = self.entries[&key].record(&key);
+        let entry = self.entries.get_mut(&key).expect("just published");
+        entry.expires_at = expires_in.map(|seconds| ctx.now + seconds);
+        let record = entry.record(&key);
         self.evaluate(ctx);
         Ok(vec![record])
     }
@@ -967,6 +1031,7 @@ impl Store {
         }
         let mut kept = BTreeSet::new();
         let mut landings = Vec::new();
+        let mut expiries = Vec::new();
         for (key, report) in current {
             if !scopes.iter().any(|scope| watches(scope, &key))
                 || substate_protocol::keys::validate_key(&key).is_err()
@@ -988,6 +1053,7 @@ impl Store {
                 {
                     landings.push(landing);
                 }
+                expiries.push((key.clone(), report.expires_at));
                 let value = Value::Custom {
                     value: report.value,
                     commit: report.commit,
@@ -995,6 +1061,14 @@ impl Store {
                     link: report.link,
                 };
                 changes.push((key.clone(), value, report.about));
+            } else if let Some(entry) = self.entries.get_mut(&key) {
+                // The same again, for longer or for good, is no news. A
+                // landing's end may be the one Substate gave it.
+                let dated = report.expires_at.is_none() && key.starts_with(LANDINGS);
+                if entry.expires_at != report.expires_at && !dated {
+                    entry.expires_at = report.expires_at;
+                    self.position = ctx.position;
+                }
             }
             kept.insert(key);
         }
@@ -1002,6 +1076,11 @@ impl Store {
             changes.extend(self.held_under(scope, &kept));
         }
         self.write_reflection(changes, &writer, ctx);
+        for (key, expires_at) in expiries {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.expires_at = expires_at;
+            }
+        }
         landings
     }
 
@@ -1241,6 +1320,7 @@ impl Store {
                 noted,
                 tells: None,
                 messages: None,
+                expires_at: None,
             },
         );
     }

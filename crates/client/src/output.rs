@@ -141,6 +141,9 @@ pub fn state(keys: &[keys::Record], actor: &SessionId, read: bool) -> String {
         if let Some(commit) = &r.commit {
             lines.push(format!("  commit={commit}"));
         }
+        if let Some(at) = r.expires_at {
+            lines.push(format!("  expires-at={at}"));
+        }
         if let Some(detail) = &r.detail {
             lines.push(format!("  detail={detail}"));
         }

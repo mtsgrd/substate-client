@@ -128,6 +128,7 @@ fn publish(root: &Path, name: &str, version: &str) -> io::Result<()> {
         detail: None,
         link: None,
         if_version: Some(if_version),
+        expires_in: None,
     };
     operation.validate().map_err(io::Error::other)?;
     if scan::head(root).as_ref() != Some(&revision) {

@@ -313,6 +313,7 @@ impl<S: Connection> Daemon<'_, S> {
             .chain(refresh)
             .chain(retry)
             .chain(exit.map(|timeout| now + timeout))
+            .chain(self.service.next_expiry().map(|left| now + left))
             .min()
     }
 
@@ -1210,6 +1211,14 @@ trait Connection: Service {
         false
     }
 
+    /// Clear the keys whose time is up. A service elsewhere does its own.
+    fn expire_keys(&mut self) {}
+
+    /// How long until the next one's is.
+    fn next_expiry(&self) -> Option<Duration> {
+        None
+    }
+
     fn listen_usage(&self, _: &Home) -> Option<UsageListener> {
         None
     }
@@ -1378,6 +1387,7 @@ fn tick(
             peer.notify();
         }
     }
+    daemon.service.expire_keys();
     daemon.service.notify_viewers(peers);
     if daemon.service.take_changes() {
         events::invalidate(peers);

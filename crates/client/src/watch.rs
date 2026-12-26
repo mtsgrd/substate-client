@@ -24,6 +24,8 @@ pub(super) struct Snapshot<'a> {
     link: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a Source>,
+    #[serde(rename = "expiresAt", skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> Snapshot<'a> {
@@ -35,6 +37,7 @@ pub(super) fn project<'a>(key: &'a str, record: Option<&'a Record>) -> Snapshot<
         detail: record.and_then(|r| r.detail.as_deref()),
         link: record.and_then(|r| r.link.as_deref()),
         source: record.map(|r| &r.source),
+        expires_at: record.and_then(|r| r.expires_at),
     }
 }
 
@@ -138,15 +141,19 @@ pub(super) fn current(key: &str, name: &str) -> io::Result<serde_json::Value> {
 pub(super) fn saved(
     key: &str,
     value: &serde_json::Value,
+    lasts: Option<&str>,
     name: &str,
 ) -> io::Result<serde_json::Value> {
     let text = serde_json::to_string(value)?;
+    let mut words = vec!["set", key, &text];
+    words.extend(lasts.into_iter().flat_map(|time| ["--for", time]));
     let reader = Reader::open(name)?;
     let Some(remote) = &reader.remote else {
-        crate::session_command(&["set", key, &text, "--session", name], false, io::sink())?;
+        words.extend(["--session", name]);
+        crate::session_command(&words, false, io::sink())?;
         return current(key, name);
     };
-    let crate::Action::Keys(operation) = crate::Action::parse(&["set", key, &text])? else {
+    let crate::Action::Keys(operation) = crate::Action::parse(&words)? else {
         return Err(io::Error::other(crate::HELP));
     };
     let record = remote
@@ -285,6 +292,7 @@ mod tests {
                 id: "deploy".into(),
                 at: 7,
             },
+            expires_at: None,
         }
     }
 

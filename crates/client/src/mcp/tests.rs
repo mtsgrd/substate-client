@@ -14,7 +14,7 @@ impl Keys for Fake {
         Ok(record(key, 3))
     }
 
-    fn set(&self, key: &str, value: &Value) -> io::Result<Value> {
+    fn set(&self, key: &str, value: &Value, _: Option<&str>) -> io::Result<Value> {
         let mut saved = record(key, 4);
         saved["value"] = value.clone();
         Ok(saved)

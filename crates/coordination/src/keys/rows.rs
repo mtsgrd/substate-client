@@ -37,6 +37,8 @@ pub struct Key {
     pub record: String,
     /// It holds no value, and stays for its version.
     pub cleared: bool,
+    /// When it clears by itself, in seconds, for the server to look up.
+    pub expires_at: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -84,11 +86,13 @@ impl Store {
                 changed: Default::default(),
                 introduced: Default::default(),
                 noted: Default::default(),
+                expires_at: None,
                 ..entry.clone()
             };
             let row = Key {
                 record: serde_json::to_string(&kept)?,
                 cleared: entry.cleared(),
+                expires_at: entry.expires_at,
             };
             rows.keys.insert(key.clone(), row);
         }
@@ -118,7 +122,8 @@ impl Store {
             ..Self::default()
         };
         for (key, row) in &rows.keys {
-            let entry: Entry = serde_json::from_str(&row.record)?;
+            let mut entry: Entry = serde_json::from_str(&row.record)?;
+            entry.expires_at = row.expires_at;
             store.entries.insert(key.clone(), entry);
         }
         for ((id, key, wake), at) in &rows.wakes {
@@ -182,6 +187,7 @@ mod tests {
                         "detail": "one", "link": null}},
                     "version": 2, "position": 7, "source": source,
                     "changed": ["b"], "introduced": {"c": 9}, "noted": ["d"],
+                    "expires_at": 90,
                 },
                 "gone": {
                     "value": {"Custom": {"value": null, "detail": null, "link": null}},
@@ -208,6 +214,7 @@ mod tests {
         let cleared = ["gone", "deploy/web"].map(|key| rows.keys[key].cleared);
         assert_eq!((cleared, rows.wakes.len()), ([true, false], 4));
         assert_eq!(rows.landed["b"], ["2", "1"]);
+        assert_eq!(rows.keys["deploy/web"].expires_at, Some(90));
     }
 
     #[test]

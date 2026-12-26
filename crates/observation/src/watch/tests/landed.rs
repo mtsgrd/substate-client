@@ -1,99 +1,119 @@
-use super::{FILE, GitObserver, ORIGINAL, Repo, git, lines, next};
-use std::fs;
+use super::{Checkout, FILE, GITHUB, INSERTED, ORIGINAL, Repo, Watch, commits, edited, files};
 
 // CI rebases a separate checkout. The watched branch keeps its original IDs.
 fn land(repo: &Repo) -> String {
-    fs::write(repo.main.join("data"), b"\0unrelated").unwrap();
-    git(&repo.main, &["commit", "-am", "another landing"]);
-    git(&repo.main, &["switch", "-c", "ci", "topic"]);
-    git(&repo.main, &["rebase", "main"]);
-    git(&repo.main, &["switch", "main"]);
-    git(&repo.main, &["merge", "--ff-only", "ci"]);
-    git(&repo.main, &["rev-parse", "HEAD"])
+    repo.main.save("data", "\0unrelated");
+    repo.main
+        .git("switch -c ci topic\nrebase main\nswitch main\nmerge --ff-only ci");
+    repo.main.head()
+}
+
+/// A checkout of a repository on GitHub, with nothing done in it yet.
+fn on_github() -> Repo {
+    let repo = Repo::new();
+    repo.remote("origin", GITHUB, "main", "HEAD");
+    repo
 }
 
 #[test]
 fn fetching_a_rebased_landing_clears_work_without_moving_the_checkout() {
-    let repo = Repo::new();
-    repo.remote("origin", "git@github.com:team/test.git", "main", &repo.base);
-    repo.write(FILE, "landed\n");
-    repo.git(&["rm", "old"]);
-    repo.git(&["commit", "-am", "change and delete"]);
-    let head = repo.git(&["rev-parse", "HEAD"]);
+    let repo = on_github();
+    let head = repo.save(FILE, "landed\n");
     let landed = land(&repo);
-    assert_ne!(head, landed);
-    let (observer, before) = next(GitObserver::from_remote_default(&repo.linked).unwrap());
-    assert_eq!(before.files.len(), 2);
-
-    let remote = "refs/remotes/origin/main";
-    repo.git(&["update-ref", remote, &landed]);
-    let (mut observer, after) = next(observer);
-    assert!(after.files.is_empty());
-    assert!(after.origins.is_empty() && after.bases.is_empty() && after.insertions.is_empty());
-    assert_eq!(after.git.as_ref().unwrap().head, head);
+    let (mut watch, before) = repo.following();
+    repo.fetched("origin/main", &landed);
+    let after = watch.next();
     assert_eq!(
-        (before.landed, after.landed.as_ref()),
-        (None, Some(&landed))
+        (before.files, before.landed),
+        (files([(FILE, "1-8")]), None)
     );
-    assert_eq!(observer.rescan().unwrap(), after);
+    assert_eq!(
+        (after.files, after.git.unwrap().head, after.landed),
+        (files([]), head, Some(landed))
+    );
+}
 
-    // A rewritten comparison branch can lose the landing.
-    repo.git(&["update-ref", remote, &repo.base]);
-    let (_, restored) = next(observer);
-    assert_eq!(restored.files, before.files);
+#[test]
+fn a_landed_deletion_and_insertion_clear_and_stay_clear() {
+    let repo = Repo::new();
+    repo.git("rm old");
+    repo.save(FILE, INSERTED);
+    land(&repo);
+    let (mut watch, work) = repo.watching();
+    assert!(work.files.is_empty() && work.insertions.is_empty());
+    assert!(work.origins.is_empty() && work.bases.is_empty());
+    assert_eq!(watch.scan(), work);
+}
+
+#[test]
+fn a_rewritten_comparison_branch_can_lose_the_landing() {
+    let repo = Repo::new();
+    repo.save(FILE, "landed\n");
+    repo.remote("origin", GITHUB, "main", &land(&repo));
+    let (mut watch, landed) = repo.following();
+    repo.fetched("origin/main", &repo.base);
+    let restored = watch.next();
+    assert_eq!(
+        (landed.files, restored.files),
+        (files([]), files([(FILE, "1-8")]))
+    );
+}
+
+/// Two commits landed, then more than a full window of unrelated ones on
+/// main, with a watch from before those. Returns both as they landed.
+fn landed_long_ago() -> (Repo, Watch, [String; 2]) {
+    let repo = Repo::new();
+    repo.save(FILE, INSERTED);
+    repo.save("old", "also landed\n");
+    let second = land(&repo);
+    let (watch, _) = repo.watching();
+    let mut tip = second.clone();
+    for _ in 0..150 {
+        tip = repo.git(&format!("commit-tree main^{{tree}} -p {tip} -m unrelated"));
+    }
+    let first = repo.git("rev-parse main^");
+    repo.git(&format!("update-ref refs/heads/main {tip}"));
+    (repo, watch, [first, second])
 }
 
 #[test]
 fn a_busy_default_branch_does_not_bring_back_landed_work() {
-    let repo = Repo::new();
-    repo.write(FILE, &format!("inserted\n{ORIGINAL}"));
-    repo.git(&["commit", "-am", "insert a line"]);
-    repo.write("old", "also landed\n");
-    repo.git(&["commit", "-am", "second change"]);
-    let landed = land(&repo);
-    let first = repo.git(&["rev-parse", "main^"]);
-    let mut observer = repo.observe();
-    assert!(observer.rescan().unwrap().files.is_empty());
+    let (repo, mut watch, [first, _]) = landed_long_ago();
+    let quiet = watch.scan();
+    let local = repo.save(FILE, &INSERTED.replace("two", "2"));
+    // A cold start: the first observer's cache must not be required.
+    let work = repo.scan();
+    assert_eq!(
+        (quiet.files, work.files),
+        (files([]), files([(FILE, "3-4")]))
+    );
+    assert_eq!(work.bases, commits([(FILE, &first)]));
+    assert_eq!(work.origins, commits([(FILE, &local)]));
+}
 
-    // Let more than a full window of unrelated commits pass. Also check a
-    // cold start below: the first observer's cache must not be required.
-    let mut tip = landed.clone();
-    for _ in 0..150 {
-        tip = repo.git(&["commit-tree", "main^{tree}", "-p", &tip, "-m", "unrelated"]);
-    }
-    repo.git(&["update-ref", "refs/heads/main", &tip]);
-    assert!(observer.rescan().unwrap().files.is_empty());
-    repo.write(FILE, &format!("inserted\n{}", ORIGINAL.replace("two", "2")));
-    repo.git(&["commit", "-am", "still local"]);
-    let local = repo.git(&["rev-parse", "HEAD"]);
-    let mut observer = repo.observe();
-    let work = observer.rescan().unwrap();
-    assert_eq!(work.files.len(), 1);
-    assert_eq!(work.files[FILE], Some(vec![lines(3, 4)]));
-    assert_eq!(work.bases[FILE], first);
-    assert_eq!(work.origins[FILE], local);
-
-    // Reverting to the original fork is itself new work, even if only staged.
-    repo.write("old", "old\n");
-    repo.git(&["add", "old"]);
+#[test]
+fn reverting_landed_work_is_new_work_even_if_only_staged() {
+    let (repo, mut watch, [_, second]) = landed_long_ago();
+    repo.stage("old", "old\n");
     repo.write("old", "also landed\n");
-    let staged = observer.rescan().unwrap();
-    assert_eq!(staged.bases["old"], landed);
-    assert!(!staged.origins.contains_key("old"));
-    repo.git(&["restore", "--staged", "old"]);
+    let staged = watch.scan();
+    repo.git("restore --staged old");
     repo.write("old", "old\n");
-    assert_eq!(observer.rescan().unwrap().files, staged.files);
+    assert_eq!(
+        (staged.bases, staged.origins),
+        (commits([("old", &second)]), commits([]))
+    );
+    assert_eq!(watch.scan().files, staged.files);
 }
 
 #[test]
 fn a_matching_message_and_an_inexact_patch_do_not_hide_work() {
     let repo = Repo::new();
-    repo.write(FILE, "keep spaces\n");
-    repo.git(&["commit", "-am", "one change"]);
+    repo.save(FILE, "keep spaces\n");
     land(&repo);
-    fs::write(repo.main.join(FILE), "keepspaces\n").unwrap();
-    git(&repo.main, &["commit", "-a", "--amend", "--no-edit"]);
-    let work = repo.observe().rescan().unwrap();
+    repo.main.write(FILE, "keepspaces\n");
+    repo.main.git("commit -a --amend --no-edit");
+    let work = repo.scan();
     assert_eq!(work.base, repo.base);
     assert!(work.files.contains_key(FILE));
 }
@@ -101,136 +121,151 @@ fn a_matching_message_and_an_inexact_patch_do_not_hide_work() {
 #[test]
 fn an_independent_change_with_identical_content_is_not_a_landing() {
     let repo = Repo::new();
-    repo.write(FILE, "same\n");
-    repo.git(&["commit", "-am", "local"]);
-    fs::write(repo.main.join(FILE), "same\n").unwrap();
-    git(&repo.main, &["commit", "-am", "independent"]);
-    assert!(repo.observe().rescan().unwrap().files.contains_key(FILE));
+    repo.save(FILE, "same\n");
+    repo.main.save(FILE, "same\n");
+    assert!(repo.scan().files.contains_key(FILE));
 }
 
 #[test]
 fn two_matching_starts_leave_the_branch_visible() {
     let repo = Repo::new();
-    repo.write(FILE, "local\n");
-    repo.git(&["commit", "-am", "change"]);
+    repo.save(FILE, "local\n");
     land(&repo);
-    git(&repo.main, &["revert", "--no-edit", "HEAD"]);
-    git(&repo.main, &["cherry-pick", "topic"]);
-    let work = repo.observe().rescan().unwrap();
+    repo.main.git("revert --no-edit HEAD\ncherry-pick topic");
+    let work = repo.scan();
     assert_eq!(work.base, repo.base);
     assert!(work.files.contains_key(FILE));
 }
 
+/// Two files changed in one commit, which landed on top of main's own edit
+/// above the lines changed in one. Returns the commit and it as landed.
+fn landed_on_an_edit() -> (Repo, String, String) {
+    let repo = Repo::new();
+    repo.write(FILE, &edited(&[("six", "six changed")]));
+    let head = repo.save("old", "also landed\n");
+    repo.main.save(FILE, &format!("extra\n{ORIGINAL}"));
+    let published = land(&repo);
+    (repo, head, published)
+}
+
 #[test]
 fn independent_edits_in_the_same_file_survive_a_rebase_without_stale_warnings() {
-    let repo = Repo::new();
-    let local = ORIGINAL.replace("six", "six changed");
-    repo.write(FILE, &local);
-    repo.write("old", "also landed\n");
-    repo.git(&["commit", "-am", "both paths"]);
-    let head = repo.git(&["rev-parse", "HEAD"]);
-    fs::write(repo.main.join(FILE), format!("extra\n{ORIGINAL}")).unwrap();
-    let published = land(&repo);
-    let mut observer = repo.observe();
-    assert!(observer.rescan().unwrap().files.is_empty());
+    let (repo, _, _) = landed_on_an_edit();
+    assert_eq!(repo.scan().files, files([]));
+}
 
+#[test]
+fn undoing_a_landing_shares_mains_coordinates_only_where_the_file_is_as_published() {
+    let (repo, head, published) = landed_on_an_edit();
+    let (mut watch, _) = repo.watching();
     repo.write(FILE, ORIGINAL);
     repo.write("old", "old\n");
-    let work = observer.rescan().unwrap();
-    assert_eq!(work.files[FILE], Some(vec![lines(6, 7)]));
+    let work = watch.scan();
+    assert_eq!(work.files, files([(FILE, "6-7"), ("old", "1-2")]));
     // The upstream insertion shifts line numbers. Only the exact sibling
     // can safely share its published line coordinates.
-    assert_eq!(work.bases[FILE], head);
-    assert_eq!(work.bases["old"], published);
+    assert_eq!(work.bases, commits([(FILE, &head), ("old", &published)]));
+}
+
+/// Two files changed in one commit, of which CI landed one as it was and the
+/// other as it resolved a conflict there.
+fn landed_with_a_conflict() -> Repo {
+    let repo = Repo::new();
+    repo.write(FILE, &edited(&[("two", "topic")]));
+    repo.save("old", "published\n");
+    repo.main.save(FILE, &edited(&[("two", "upstream")]));
+    repo.main.write(FILE, &edited(&[("two", "resolution")]));
+    repo.main.write("old", "published\n");
+    repo.main.git("commit -a -C topic");
+    repo
 }
 
 #[test]
 fn a_conflicting_file_does_not_bring_back_its_landed_sibling() {
-    let repo = Repo::new();
-    repo.write(FILE, &ORIGINAL.replace("two", "topic"));
-    repo.write("old", "published\n");
-    repo.git(&["commit", "-am", "two files"]);
-    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "upstream")).unwrap();
-    git(&repo.main, &["commit", "-am", "overlapping edit"]);
-    fs::write(repo.main.join(FILE), ORIGINAL.replace("two", "resolution")).unwrap();
-    fs::write(repo.main.join("old"), "published\n").unwrap();
-    git(&repo.main, &["commit", "-a", "-C", "topic"]);
-    let mut observer = repo.observe();
-    let work = observer.rescan().unwrap();
-    assert_eq!(work.files.len(), 1);
-    assert_eq!(work.files[FILE], Some(vec![lines(2, 3)]));
-    assert_eq!(work.bases[FILE], repo.base);
+    let repo = landed_with_a_conflict();
+    let work = repo.scan();
+    assert_eq!(work.files, files([(FILE, "2-3")]));
+    assert_eq!(work.bases, commits([(FILE, &repo.base)]));
+}
 
-    // Reverting the verified sibling to the fork is still new work.
-    repo.write("old", "old\n");
-    repo.git(&["add", "old"]);
+#[test]
+fn reverting_a_landed_sibling_of_a_conflict_is_still_new_work() {
+    let repo = landed_with_a_conflict();
+    let (mut watch, _) = repo.watching();
+    repo.stage("old", "old\n");
     repo.write("old", "published\n");
-    let work = observer.rescan().unwrap();
-    assert_eq!(work.files.len(), 2);
-    assert_eq!(work.bases["old"], repo.git(&["rev-parse", "main"]));
-    assert!(!work.origins.contains_key("old"));
+    let work = watch.scan();
+    assert_eq!(
+        work.bases,
+        commits([(FILE, &repo.base), ("old", &repo.main.head())])
+    );
+    assert!(work.files.len() == 2 && !work.origins.contains_key("old"));
 }
 
 #[test]
 fn an_edit_already_in_the_parent_does_not_prove_the_whole_patch_landed() {
     let repo = Repo::new();
-    let shared = ORIGINAL.replace("two", "shared");
-    let local = shared.replace("six", "topic");
-    repo.write(FILE, &local);
-    repo.git(&["commit", "-am", "both changes"]);
-    fs::write(repo.main.join(FILE), shared).unwrap();
-    git(&repo.main, &["commit", "-am", "independent first change"]);
-    fs::write(repo.main.join(FILE), local).unwrap();
-    git(&repo.main, &["commit", "-a", "-C", "topic"]);
-
+    let both = edited(&[("two", "shared"), ("six", "topic")]);
+    repo.save(FILE, &both);
+    repo.main.save(FILE, &edited(&[("two", "shared")]));
+    repo.main.write(FILE, &both);
+    repo.main.git("commit -a -C topic");
     // A forward merge alone gives the same final bytes. Undoing the
     // topic would also undo the independently published first change.
-    let work = repo.observe().rescan().unwrap();
-    assert_eq!(work.files[FILE], Some(vec![lines(2, 3), lines(6, 7)]));
+    assert_eq!(repo.scan().files, files([(FILE, "2-3 6-7")]));
 }
 
 #[test]
-fn a_branch_counts_as_pushed_only_while_the_remote_holds_it_as_it_stands() {
+fn edits_count_as_pushed_where_there_is_no_remote() {
     let repo = Repo::new();
-    let mut observer = repo.observe();
-    // With no remote there is nothing to push to: edits count as they come.
     repo.write(FILE, "local\n");
-    assert!(observer.rescan().unwrap().pushed);
+    assert!(repo.scan().pushed);
+}
 
-    repo.remote("origin", "git@github.com:team/test.git", "main", &repo.base);
-    let mut observer = repo.observe();
-    repo.git(&["commit", "-qam", "work"]);
-    assert!(!observer.rescan().unwrap().pushed);
-    let head = repo.git(&["rev-parse", "HEAD"]);
-    // Another branch at this commit says nothing of this one.
-    repo.git(&["update-ref", "refs/remotes/origin/other", &head]);
-    assert!(!observer.rescan().unwrap().pushed);
-    // Pushed with or without `-u`, and under another name with it.
-    repo.git(&["branch", "--set-upstream-to", "origin/other"]);
-    assert!(observer.rescan().unwrap().pushed);
-    repo.git(&["branch", "--unset-upstream"]);
-    assert!(!observer.rescan().unwrap().pushed);
-    repo.git(&["update-ref", "refs/remotes/origin/topic", &head]);
-    let pushed = observer.rescan().unwrap();
-    assert!(pushed.pushed);
-    assert_eq!(pushed.branch.as_deref(), Some("topic"));
+#[test]
+fn a_branch_counts_as_pushed_once_the_remote_holds_it() {
+    let repo = on_github();
+    let mut watch = repo.watch();
+    repo.save(FILE, "local\n");
+    // Each builds on the one before.
+    for (command, pushed) in [
+        ("version", false),
+        // Another branch at this commit says nothing of this one.
+        ("update-ref refs/remotes/origin/other HEAD", false),
+        // Pushed with or without `-u`, and under another name with it.
+        ("branch --set-upstream-to origin/other", true),
+        ("branch --unset-upstream", false),
+        ("update-ref refs/remotes/origin/topic HEAD", true),
+    ] {
+        repo.git(command);
+        let work = watch.scan();
+        assert_eq!(
+            (work.pushed, work.branch.as_deref()),
+            (pushed, Some("topic")),
+            "{command}"
+        );
+    }
+}
 
-    // An edit after the push, or a commit the remote lacks, unpushes it.
+#[test]
+fn an_edit_or_a_commit_after_the_push_unpushes_a_branch() {
+    let repo = on_github();
+    repo.save(FILE, "local\n");
+    repo.fetched("origin/topic", "HEAD");
+    let (mut watch, pushed) = repo.watching();
     repo.write(FILE, "edited again\n");
-    assert!(!observer.rescan().unwrap().pushed);
-    repo.git(&["commit", "-qam", "more"]);
-    assert!(!observer.rescan().unwrap().pushed);
+    let edited = watch.scan();
+    repo.commit("more");
+    assert_eq!(
+        [pushed.pushed, edited.pushed, watch.scan().pushed],
+        [true, false, false]
+    );
 }
 
 #[test]
 fn a_report_lists_the_branchs_commits_beyond_its_base() {
     let repo = Repo::new();
-    let mut observer = repo.observe();
-    repo.write(FILE, &ORIGINAL.replace("two", "first"));
-    repo.git(&["commit", "-qam", "first"]);
-    let first = repo.git(&["rev-parse", "HEAD"]);
-    repo.write(FILE, &ORIGINAL.replace("two", "second"));
-    repo.git(&["commit", "-qam", "second"]);
-    let second = repo.git(&["rev-parse", "HEAD"]);
-    assert_eq!(observer.rescan().unwrap().commits, [second, first]);
+    let first = repo.save(FILE, "first\n");
+    let second = repo.save(FILE, "second\n");
+    assert_eq!(repo.scan().commits, [second, first]);
 }

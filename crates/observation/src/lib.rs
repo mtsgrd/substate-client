@@ -2,6 +2,8 @@
 mod fingerprints;
 mod git;
 mod names;
+#[cfg(test)]
+mod testing;
 mod watch;
 #[cfg(test)]
 #[path = "../../../tests/fixtures/worktrees.rs"]

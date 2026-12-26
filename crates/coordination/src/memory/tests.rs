@@ -257,3 +257,32 @@ fn a_landing_moves_the_head_and_wakes_no_one_else() {
         Some(sha('c'))
     );
 }
+
+/// `login` set the key at 100 for this many seconds, and it is 105 when the
+/// service next looks.
+fn after_five_seconds(lasting: u64) -> Local {
+    use substate_testkit::keys::With;
+    let both = local().reports("login", work()).reports("expiry", work());
+    let watched = both.does("expiry", watch(&[KEY]));
+    let mut set = watched.does("login", set(KEY, "ready").lasting(lasting));
+    set.service.clock = || 105;
+    set.service.expire();
+    set
+}
+
+#[test]
+fn a_key_whose_time_is_up_clears() {
+    let mut expired = after_five_seconds(5);
+    let value = expired.reads("login", KEY).value;
+    assert_eq!((value, expired.service.next_expiry()), (None, None));
+}
+
+#[test]
+fn a_key_with_time_left_stays() {
+    let mut lasts = after_five_seconds(8);
+    let value = lasts.reads("login", KEY).value;
+    assert_eq!(
+        (value, lasts.service.next_expiry()),
+        (Some("ready".into()), Some(3))
+    );
+}

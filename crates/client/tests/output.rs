@@ -252,6 +252,7 @@ fn listed(commit: Option<&str>) -> String {
         },
         detail: None,
         link: None,
+        expires_at: None,
     };
     state(&[record], &SessionId("mine".into()), true)
 }

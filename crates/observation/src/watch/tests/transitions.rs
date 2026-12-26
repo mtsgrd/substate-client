@@ -1,210 +1,243 @@
-use super::{FILE, ORIGINAL, Repo, git, lines, next};
-use std::fs;
+#[cfg(unix)]
+use super::live::{live, next};
+use super::{Checkout, FILE, GITHUB, ORIGINAL, Repo, commits, edited, files, git};
 
 // Invoke Git once from inside the worktree diff, after HEAD was read. A
 // one-shot filter also works when the inner command itself runs filters.
 fn during_diff(repo: &Repo, command: &str) {
+    let me = "-c user.name=Test -c user.email=test@example.test";
+    let filter = format!("if test -f armed; then rm armed && git {me} {command} >&2; fi; cat");
+    git(
+        &repo.linked,
+        &["config", "filter.transition.clean", &filter],
+    );
     repo.write(".gitattributes", "old filter=transition\n");
-    repo.git(&[
-        "config",
-        "filter.transition.clean",
-        &format!("if test -f armed; then rm armed && git {command} >&2; fi; cat"),
-    ]);
     repo.write("armed", "");
     repo.write("old", "edited during checkout\n");
 }
 
-#[test]
-fn rebase_with_autostash_moves_ranges_and_keeps_uncommitted_work() {
+/// A watched checkout with one commit and one uncommitted edit.
+fn half_committed() -> (Repo, super::Watch) {
     let repo = Repo::new();
-    repo.write(FILE, &ORIGINAL.replace("six", "SIX"));
-    repo.git(&["commit", "-am", "topic"]);
+    repo.save(FILE, &edited(&[("six", "SIX")]));
     repo.write("old", "uncommitted\n");
-    let (observer, before) = next(repo.observe());
-    assert_eq!(before.files[FILE], Some(vec![lines(6, 7)]));
-
-    fs::write(repo.main.join(FILE), format!("zero\n{ORIGINAL}")).unwrap();
-    git(&repo.main, &["commit", "-am", "shift the base"]);
-    let base = git(&repo.main, &["rev-parse", "HEAD"]);
-    repo.git(&["rebase", "--autostash", "main"]);
-    let (observer, after) = next(observer);
-    assert_eq!(after.base, base);
-    assert_eq!(after.files[FILE], Some(vec![lines(7, 8)]));
-    assert_eq!(after.files["old"], Some(vec![lines(1, 2)]));
-    assert_ne!(before.origins[FILE], after.origins[FILE]);
-    assert_eq!(after.origins[FILE], repo.git(&["rev-parse", "HEAD"]));
-    assert!(!after.origins.contains_key("old"));
-
-    repo.git(&["switch", "-c", "another", "main"]);
-    let (_, switched) = next(observer);
-    assert_eq!(
-        switched.files,
-        [("old".into(), after.files["old"].clone())].into()
-    );
-    assert!(switched.origins.is_empty());
+    let (watch, _) = repo.watching();
+    (repo, watch)
 }
 
 #[test]
-fn rebase_conflict_tracks_resolution_edits_and_reattaches_to_the_branch() {
-    let repo = Repo::new();
-    repo.remote("origin", "git@github.com:team/test.git", "main", &repo.base);
-    repo.write("old", "topic\n");
-    repo.git(&["commit", "-am", "topic"]);
-    let (observer, before) = next(repo.observe());
-    fs::write(repo.main.join("old"), "upstream\n").unwrap();
-    git(&repo.main, &["commit", "-am", "conflict"]);
-    // A real content conflict leaves the linked worktree detached.
-    let paused = std::process::Command::new("git")
+fn rebase_with_autostash_moves_ranges_and_keeps_uncommitted_work() {
+    let (repo, mut watch) = half_committed();
+    let base = repo.main.save(FILE, &format!("zero\n{ORIGINAL}"));
+    repo.git("rebase --autostash main");
+    let after = watch.next();
+    assert_eq!(after.base, base);
+    assert_eq!(after.files, files([(FILE, "7-8"), ("old", "1-2")]));
+    assert_eq!(after.origins, commits([(FILE, &repo.head())]));
+}
+
+#[test]
+fn a_switch_leaves_the_commits_behind_and_takes_uncommitted_work_along() {
+    let (repo, mut watch) = half_committed();
+    repo.git("switch -c another main");
+    let switched = watch.next();
+    assert_eq!(switched.files, files([("old", "1-2")]));
+    assert_eq!(switched.origins, commits([]));
+}
+
+/// Rebase topic until a conflict in `old` stops it, which leaves the linked
+/// worktree detached.
+fn stopped_rebase(repo: &Repo) {
+    let rebase = std::process::Command::new("git")
         .current_dir(&repo.linked)
         .args(["rebase", "main"])
         .output()
         .unwrap();
-    assert_eq!(paused.status.code(), Some(1));
-    assert_eq!(
-        repo.git(&["rev-parse", "REBASE_HEAD"]),
-        before.origins["old"]
-    );
-    // Conflict markers are no edit yet: the last report stands until the
-    // conflicts are resolved, rather than ranges nobody can compare.
-    let mut observer = observer;
-    assert_eq!(observer.rescan().unwrap(), before);
+    assert_eq!(rebase.status.code(), Some(1));
+    repo.git("rev-parse REBASE_HEAD");
+}
 
-    repo.write("old", "resolved\n");
-    repo.git(&["add", "old"]);
-    repo.write(FILE, &ORIGINAL.replace("two", "TWO"));
-    let (observer, edited) = next(observer);
-    assert_eq!(edited.files["old"], Some(vec![lines(1, 2)]));
-    assert_eq!(edited.files[FILE], Some(vec![lines(2, 3)]));
-    assert!(edited.origins.is_empty());
-    repo.git(&["add", FILE]);
-    repo.git(&["-c", "core.editor=true", "rebase", "--continue"]);
-    let (_, done) = next(observer);
-    let context = done.git.unwrap();
-    assert_eq!(context.branch.as_deref(), Some("topic"));
-    assert_eq!(done.files, edited.files);
-    assert_eq!(done.origins[FILE], context.head);
+/// Topic and main with different commits to `old`.
+fn conflicting() -> Repo {
+    let repo = Repo::new();
+    repo.remote("origin", GITHUB, "main", "HEAD");
+    repo.save("old", "topic\n");
+    repo.main.save("old", "upstream\n");
+    repo
+}
+
+#[test]
+fn conflict_markers_leave_the_last_report_standing() {
+    let repo = conflicting();
+    let (mut watch, before) = repo.watching();
+    stopped_rebase(&repo);
+    // Rather than ranges nobody can compare.
+    assert_eq!(watch.scan(), before);
+}
+
+#[test]
+fn a_resolution_and_edits_beside_it_wake_during_a_rebase() {
+    let repo = conflicting();
+    let (mut watch, _) = repo.watching();
+    stopped_rebase(&repo);
+    watch.scan();
+    repo.write(FILE, &edited(&[("two", "TWO")]));
+    repo.stage("old", "resolved\n");
+    let work = watch.next();
+    assert_eq!(
+        (work.files, work.origins),
+        (files([("old", "1-2"), (FILE, "2-3")]), commits([]))
+    );
+}
+
+#[test]
+fn a_continued_rebase_reattaches_to_the_branch() {
+    let repo = conflicting();
+    let (mut watch, before) = repo.watching();
+    stopped_rebase(&repo);
+    repo.stage("old", "resolved\n");
+    repo.git("-c core.editor=true rebase --continue");
+    let done = watch.next();
+    assert_eq!(
+        (done.branch.as_deref(), done.files),
+        (Some("topic"), before.files)
+    );
+    assert_eq!(done.origins, commits([("old", &repo.head())]));
 }
 
 #[test]
 fn switching_during_diff_never_publishes_files_under_the_previous_branch() {
     let repo = Repo::new();
-    repo.remote("origin", "git@github.com:team/test.git", "main", &repo.base);
-    repo.git(&["branch", "second"]);
-    let mut observer = repo.observe();
-    let before = observer.rescan().unwrap();
     // Both branches point at the same commit, so a SHA check alone misses it.
+    repo.git("branch second");
+    let (mut watch, before) = repo.watching();
     during_diff(&repo, "switch second");
-    let raced = observer.rescan();
-    assert_eq!(repo.git(&["branch", "--show-current"]), "second");
+    let raced = watch.observer().rescan();
+    assert_eq!(repo.git("branch --show-current"), "second");
     assert!(raced.is_err());
-    assert_eq!(observer.scan.last.as_ref(), Some(&before));
-    let (_, recovered) = next(observer);
-    assert_eq!(recovered.git.unwrap().branch.as_deref(), Some("second"));
-    assert_eq!(recovered.files["old"], Some(vec![lines(1, 2)]));
+    assert_eq!(watch.observer().scan.last.as_ref(), Some(&before));
+}
+
+#[test]
+fn a_scan_crossed_by_a_switch_is_made_up_for_under_the_new_branch() {
+    let repo = Repo::new();
+    repo.git("branch second");
+    let (mut watch, _) = repo.watching();
+    during_diff(&repo, "switch second");
+    let work = watch.next();
+    assert_eq!(work.branch.as_deref(), Some("second"));
+    assert_eq!(work.files, files([("old", "1-2")]));
+}
+
+/// A watch on a checkout whose index and files Git replaces during its next
+/// scan. The branch and commit stay fixed, so only the index reveals that
+/// the worktree and cached diffs straddle a restore.
+fn restored_during_diff() -> (Repo, super::Watch, substate_protocol::WorkingSet) {
+    let repo = Repo::new();
+    repo.side("replacement", FILE, &edited(&[("two", "TWO")]));
+    repo.git("switch topic");
+    let (watch, before) = repo.watching();
+    during_diff(
+        &repo,
+        "restore --source replacement --staged --worktree -- .",
+    );
+    (repo, watch, before)
 }
 
 #[cfg(unix)]
 #[test]
 fn restoring_the_index_and_disk_during_diff_never_combines_two_states() {
-    let repo = Repo::new();
-    repo.git(&["switch", "-c", "replacement"]);
-    repo.write(FILE, &ORIGINAL.replace("two", "TWO"));
-    repo.git(&["commit", "-am", "replace the edit"]);
-    repo.git(&["switch", "topic"]);
-    let mut observer = repo.observe();
-    let before = observer.rescan().unwrap();
-    // Both the branch and commit stay fixed. Only the index replacement
-    // reveals that the worktree and cached diffs straddle a restore.
-    during_diff(
-        &repo,
-        "restore --source replacement --staged --worktree -- .",
-    );
-    let raced = observer.rescan();
-    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), FILE);
+    let (repo, mut watch, before) = restored_during_diff();
+    let raced = watch.observer().rescan();
+    assert_eq!(repo.git("diff --cached --name-only"), FILE);
     assert!(raced.is_err());
-    assert_eq!(observer.scan.last.as_ref(), Some(&before));
-    let (_, after) = next(observer);
-    assert_eq!(after.files, [(FILE.into(), Some(vec![lines(2, 3)]))].into());
+    assert_eq!(watch.observer().scan.last.as_ref(), Some(&before));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_scan_crossed_by_a_restore_is_made_up_for() {
+    let (_repo, mut watch, _) = restored_during_diff();
+    assert_eq!(watch.next().files, files([(FILE, "2-3")]));
 }
 
 #[cfg(unix)]
 #[test]
 fn live_rebase_during_diff_reports_only_the_new_base() {
-    use super::live::receive;
-    use crate::LiveObserver;
-
     let repo = Repo::new();
-    fs::write(repo.main.join(FILE), format!("zero\n{ORIGINAL}")).unwrap();
-    git(&repo.main, &["commit", "-am", "advance main"]);
-    let base = git(&repo.main, &["rev-parse", "HEAD"]);
-    during_diff(
-        &repo,
-        "-c user.name=Test -c user.email=test@example.test rebase --autostash main",
+    let base = repo.main.save(FILE, &format!("zero\n{ORIGINAL}"));
+    during_diff(&repo, "rebase --autostash main");
+    let (observer, work) = live(&repo, false);
+    let print = observer
+        .fingerprints()
+        .get(&base, "old", super::lines(1, 2));
+    assert_eq!(
+        (repo.head(), work.base, work.files),
+        (base.clone(), base, files([("old", "1-2")]))
     );
-    let mut observer = LiveObserver::new(&repo.linked, None, false).unwrap();
-    let work = receive(&mut observer).unwrap();
-    assert_eq!(repo.git(&["rev-parse", "HEAD"]), base);
-    assert_eq!(work.base, base);
-    assert_eq!(work.files, [("old".into(), Some(vec![lines(1, 2)]))].into());
-    assert!(observer.fingerprints().dirty("old"));
-    assert!(
-        observer
-            .fingerprints()
-            .get(&base, "old", lines(1, 2))
-            .is_some()
-    );
+    assert!(observer.fingerprints().dirty("old") && print.is_some());
 }
 
 #[cfg(unix)]
 #[test]
 fn a_commit_during_diff_is_an_ordinary_change_not_a_gap() {
-    use super::live::receive;
-    use crate::LiveObserver;
-
     let repo = Repo::new();
-    let mut observer = LiveObserver::new(&repo.linked, None, false).unwrap();
-    assert!(receive(&mut observer).unwrap().files.is_empty());
-    during_diff(
-        &repo,
-        "-c user.name=Test -c user.email=test@example.test commit -qam during",
+    let (mut observer, _) = live(&repo, false);
+    during_diff(&repo, "commit -qam during");
+    let (work, recovery) = next(&mut observer);
+    assert_eq!(repo.git("log -1 --format=%s"), "during");
+    assert_eq!(
+        (work.origins, recovery),
+        (commits([("old", &repo.head())]), false)
     );
-    let work = receive(&mut observer).unwrap();
-    assert!(!observer.last_was_recovery());
-    assert_eq!(work.origins["old"], repo.git(&["rev-parse", "HEAD"]));
-    assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "during");
+}
+
+/// Put another worktree where the linked one was, which moves away.
+fn replace(repo: &Repo) {
+    let path = repo.linked.to_str().unwrap();
+    git(&repo.main, &["worktree", "move", path, "../moved"]);
+    git(&repo.main, &["worktree", "add", "-b", "replacement", path]);
 }
 
 #[test]
 fn a_replacement_worktree_at_the_same_path_cannot_inherit_the_watch() {
     let repo = Repo::new();
+    let (mut watch, before) = repo.watching();
+    replace(&repo);
+    assert!(watch.observer().rescan().is_err());
+    assert_eq!(watch.observer().scan.last.as_ref(), Some(&before));
+}
+
+#[test]
+fn a_worktree_moved_back_to_its_path_has_its_watch_again() {
+    let repo = Repo::new();
     repo.write("old", "active work\n");
-    let mut observer = repo.observe();
-    let before = observer.rescan().unwrap();
+    let (mut watch, before) = repo.watching();
+    replace(&repo);
     let path = repo.linked.to_str().unwrap();
-    let moved = repo.linked.with_file_name("moved");
-    let moved = moved.to_str().unwrap();
-    git(&repo.main, &["worktree", "move", path, moved]);
-    git(&repo.main, &["worktree", "add", "-b", "replacement", path]);
-    assert!(observer.rescan().is_err());
-    assert_eq!(observer.scan.last.as_ref(), Some(&before));
     git(&repo.main, &["worktree", "remove", path]);
-    git(&repo.main, &["worktree", "move", moved, path]);
-    assert_eq!(observer.rescan().unwrap(), before);
+    git(&repo.main, &["worktree", "move", "../moved", path]);
+    assert_eq!(watch.scan(), before);
+}
+
+/// Make the linked worktree anew, on the same branch and at the same path.
+#[cfg(unix)]
+fn recreate(repo: &Repo) {
+    let path = repo.linked.to_str().unwrap();
+    let dir = repo.git("rev-parse --absolute-git-dir");
+    git(&repo.main, &["worktree", "remove", path]);
+    git(&repo.main, &["worktree", "add", path, "topic"]);
+    assert_eq!(repo.git("rev-parse --absolute-git-dir"), dir);
 }
 
 #[cfg(unix)]
 #[test]
 fn recreating_the_same_branch_and_git_directory_needs_a_new_watch() {
     let repo = Repo::new();
-    let path = repo.linked.to_str().unwrap();
-    let dir = repo.git(&["rev-parse", "--absolute-git-dir"]);
-    let mut observer = repo.observe();
-    let before = observer.rescan().unwrap();
-    git(&repo.main, &["worktree", "remove", path]);
-    git(&repo.main, &["worktree", "add", path, "topic"]);
-    assert_eq!(repo.git(&["rev-parse", "--absolute-git-dir"]), dir);
+    let (mut watch, before) = repo.watching();
+    recreate(&repo);
     repo.write("old", "new checkout\n");
-    assert!(observer.rescan().is_err());
-    assert_eq!(observer.scan.last.as_ref(), Some(&before));
-    assert!(repo.observe().rescan().unwrap().files.contains_key("old"));
+    assert!(watch.observer().rescan().is_err());
+    assert_eq!(watch.observer().scan.last.as_ref(), Some(&before));
+    assert_eq!(repo.scan().files, files([("old", "1-2")]));
 }

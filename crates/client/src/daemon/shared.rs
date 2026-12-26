@@ -62,6 +62,7 @@ mod tests {
                 id: "substate".into(),
                 at: 0,
             },
+            expires_at: None,
         };
         let shown = shown(&op, &[not_watched], &SessionId("login".into()));
         assert_eq!(

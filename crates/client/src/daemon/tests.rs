@@ -1291,6 +1291,7 @@ fn stored(key: &str) -> keys::Record {
             id: "service".into(),
             at: 123,
         },
+        expires_at: None,
     }
 }
 

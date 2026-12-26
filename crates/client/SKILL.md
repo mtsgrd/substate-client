@@ -189,7 +189,8 @@ Use the exact status key agreed with the other sessions.
   labelled **Test · Login** is the key `test/login`.
 - Create or change a status with `substate set KEY STATUS --session NAME`.
   Common values are `running`, `ready` and `failed`. Use a custom value when
-  the task calls for one. Add `--if-version 0` to create only, or pass the
+  the task calls for one. Add `--for 2h` when it is only true for a while: the key
+  then clears by itself. Add `--if-version 0` to create only, or pass the
   version you read to avoid overwriting a newer update.
 - Add `--commit ID` when reporting a result for a specific commit. Use the
   exact hexadecimal ID you tested. Omitting the flag clears the association

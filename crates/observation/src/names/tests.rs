@@ -1,41 +1,47 @@
 use super::*;
-use std::fs;
-
-use crate::worktrees::{Repo, git as run_git};
+use crate::testing::{Checkout, Repo};
 
 const RULE: &str =
     "export const LISTED = 'x';\nexport function hide() {}\n// whereas this is prose\n";
+/// What uses a name of the rule's.
+const USE: &str = "run(LISTED);\n";
 
-/// A repository with `rule.ts` on origin's main, and the two worktrees off it.
-fn repo() -> (Repo, [Worktree; 2]) {
+/// A repository with `rule.ts` on origin's main, and two worktrees off it:
+/// `a`, the main checkout, and `b`, the linked one.
+struct Pair {
+    repo: Repo,
+    both: [Worktree; 2],
+}
+
+fn pair() -> Pair {
     let repo = Repo::new();
-    fs::write(repo.main.join("rule.ts"), RULE).unwrap();
-    commit(&repo.main, "rule");
-    let base = run_git(&repo.main, &["rev-parse", "HEAD"]);
-    run_git(
-        &repo.main,
-        &["remote", "add", "origin", "https://example.test/a.git"],
-    );
-    run_git(
-        &repo.main,
-        &["update-ref", "refs/remotes/origin/main", "HEAD"],
-    );
-    run_git(&repo.main, &["remote", "set-head", "origin", "main"]);
-    run_git(&repo.main, &["switch", "-qc", "alice"]);
-    run_git(&repo.linked, &["reset", "-q", "--hard", &base]);
+    let base = repo.main.save("rule.ts", RULE);
+    repo.remote("origin", "https://example.test/a.git", "main", &base);
+    repo.main.git("switch -c alice");
+    repo.git("reset --hard main");
     let at = |root: &Path, branch: &str| Worktree {
         root: root.to_owned(),
         base: base.clone(),
         head: base.clone(),
         branch: Some(branch.into()),
     };
-    let pair = [at(&repo.main, "alice"), at(&repo.linked, "topic")];
-    (repo, pair)
+    let both = [at(&repo.main, "alice"), at(&repo.linked, "topic")];
+    Pair { repo, both }
 }
 
-fn commit(root: &Path, message: &str) {
-    run_git(root, &["add", "-A"]);
-    run_git(root, &["commit", "-qm", message]);
+impl Pair {
+    fn a(&self) -> &Path {
+        &self.repo.main
+    }
+
+    fn b(&self) -> &Path {
+        &self.repo.linked
+    }
+
+    /// The clashes `a` has with what is on branches, with no one in `b`.
+    fn alone(&self) -> Vec<Clash> {
+        check(&self.both[..1])
+    }
 }
 
 fn clash(root: &Path, removes: bool, name: &str, other: Other) -> Clash {
@@ -54,135 +60,136 @@ fn check(worktrees: &[Worktree]) -> Vec<Clash> {
 
 #[test]
 fn both_sides_hear_of_a_removed_name_the_other_still_uses() {
-    let (repo, both) = repo();
-    let (a, b) = (&repo.main, &repo.linked);
+    let pair = pair();
+    let (a, b) = (pair.a(), pair.b());
     // Neither is committed, and b's file is new to Git.
-    fs::write(b.join("feature.ts"), "run(LISTED, hide); // whereas\n").unwrap();
-    assert!(check(&both).is_empty());
-    fs::write(a.join("rule.ts"), "").unwrap();
-    fs::write(a.join("README.md"), "There is no LISTED.\n").unwrap();
-    let mut expected = vec![];
-    for name in ["LISTED", "hide"] {
-        expected.push(clash(a, true, name, Other::Worktree(b.clone())));
-        expected.push(clash(b, false, name, Other::Worktree(a.clone())));
-    }
+    b.write("feature.ts", "run(LISTED, hide); // whereas\n");
+    a.write("rule.ts", "");
+    a.write("README.md", "There is no LISTED.\n");
+    let mut expected = ["LISTED", "hide"]
+        .map(|name| {
+            let removed = clash(a, true, name, Other::Worktree(b.to_owned()));
+            [
+                removed,
+                clash(b, false, name, Other::Worktree(a.to_owned())),
+            ]
+        })
+        .concat();
     expected.sort();
-    assert_eq!(check(&both), expected);
+    assert_eq!(check(&pair.both), expected);
 }
 
 #[test]
-fn a_name_still_in_the_tree_or_only_in_prose_is_no_clash() {
-    let (repo, both) = repo();
-    let (a, b) = (&repo.main, &repo.linked);
-    fs::write(b.join("notes.md"), "LISTED and hide\n").unwrap();
-    fs::write(a.join("rule.ts"), "").unwrap();
-    assert!(check(&both).is_empty());
-    // Moved, not removed.
-    fs::write(b.join("feature.ts"), "run(LISTED);\n").unwrap();
-    fs::write(a.join("moved.ts"), "export const LISTED = 'x';\n").unwrap();
-    assert!(check(&both).is_empty());
+fn a_name_no_one_removes_only_in_prose_or_moved_is_no_clash() {
+    for (rule, elsewhere, user) in [
+        (RULE, "", "feature.ts"),
+        ("", "", "notes.md"),
+        ("", "export const LISTED = 'x';\n", "feature.ts"),
+    ] {
+        let pair = pair();
+        pair.b().write(user, USE);
+        pair.a().write("rule.ts", rule);
+        pair.a().write("moved.ts", elsewhere);
+        assert_eq!(check(&pair.both), []);
+    }
+}
+
+/// `b` pushes a use of the name as bob/feature, with no one left to report
+/// it, and `a` removes the name.
+fn pushed() -> Pair {
+    let pair = pair();
+    pair.b().save("feature.ts", USE);
+    pair.b().fetched("origin/bob/feature", "HEAD");
+    pair.a().write("rule.ts", "");
+    pair
 }
 
 #[test]
-fn pushed_branches_and_a_moved_main_count_though_no_one_here_has_them() {
-    let (repo, [a, _]) = repo();
-    let (main, linked) = (&repo.main, &repo.linked);
-    fs::write(linked.join("feature.ts"), "run(LISTED);\n").unwrap();
-    commit(linked, "feature");
-    run_git(
-        linked,
-        &["update-ref", "refs/remotes/origin/bob/feature", "HEAD"],
-    );
-    fs::write(main.join("rule.ts"), "").unwrap();
-    let alone = std::slice::from_ref(&a);
-    let by = |name: &str| vec![clash(main, true, "LISTED", Other::Branch(name.into()))];
-    assert_eq!(check(alone), by("bob/feature"));
-    // Once it has landed, as another commit, main is who uses the name and
-    // the branch left behind is no one's work.
-    run_git(linked, &["commit", "-q", "--amend", "-m", "landed"]);
-    run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    assert_eq!(check(alone), by("main"));
+fn a_pushed_branch_counts_though_no_one_here_has_it() {
+    let pair = pushed();
+    let by = Other::Branch("bob/feature".into());
+    assert_eq!(pair.alone(), [clash(pair.a(), true, "LISTED", by)]);
 }
 
 #[test]
-fn a_worktree_that_moved_since_its_report_has_not_removed_what_main_did() {
-    let (repo, both) = repo();
-    let (main, linked) = (&repo.main, &repo.linked);
-    fs::write(linked.join("feature.ts"), "run(LISTED);\n").unwrap();
-    fs::write(main.join("rule.ts"), "").unwrap();
-    commit(main, "someone else's removal");
-    let mut names = NameCheck::default();
-    assert!(names.clashes(&both, &BTreeSet::new()).is_empty());
-    // Its next report says where it is, and then what it removes counts.
-    let [mut a, b] = both;
-    a.head = run_git(main, &["rev-parse", "HEAD"]);
-    assert_eq!(names.clashes(&[a, b], &BTreeSet::new()).len(), 2);
+fn a_landed_use_is_mains_and_no_longer_its_branchs() {
+    let pair = pushed();
+    // It lands as another commit, and the branch left behind is no one's work.
+    pair.b().git("commit --amend -m landed");
+    pair.b().fetched("origin/main", "HEAD");
+    let by = Other::Branch("main".into());
+    assert_eq!(pair.alone(), [clash(pair.a(), true, "LISTED", by)]);
 }
 
 #[test]
 fn a_landed_branch_left_behind_does_not_use_what_main_has_since_removed() {
-    let (repo, [a, _]) = repo();
-    let (main, linked) = (&repo.main, &repo.linked);
-    fs::write(linked.join("feature.ts"), "run(LISTED);\n").unwrap();
-    commit(linked, "feature");
-    run_git(
-        linked,
-        &["update-ref", "refs/remotes/origin/bob/feature", "HEAD"],
-    );
-    run_git(linked, &["commit", "-q", "--amend", "-m", "landed"]);
-    fs::remove_file(linked.join("feature.ts")).unwrap();
-    fs::write(linked.join("rule.ts"), "").unwrap();
-    commit(linked, "removal");
-    run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    fs::write(main.join("rule.ts"), "").unwrap();
-    assert!(check(&[a]).is_empty());
+    let pair = pushed();
+    pair.b().git("commit --amend -m landed\nrm feature.ts");
+    pair.b().save("rule.ts", "");
+    pair.b().fetched("origin/main", "HEAD");
+    assert_eq!(pair.alone(), []);
+}
+
+#[test]
+fn a_worktree_that_moved_since_its_report_has_not_removed_what_main_did() {
+    let mut pair = pair();
+    pair.b().write("feature.ts", USE);
+    let removal = pair.a().save("rule.ts", "");
+    let mut names = NameCheck::default();
+    let moved = names.clashes(&pair.both, &BTreeSet::new()).len();
+    // Its next report says where it is, and then what it removes counts.
+    pair.both[0].head = removal;
+    let reported = names.clashes(&pair.both, &BTreeSet::new()).len();
+    assert_eq!((moved, reported), (0, 2));
+}
+
+/// `b`'s feature lands on top of another commit and main then edits its
+/// line. `a` is on that main and removes the name everywhere, while `b` is
+/// still on the branch as it was.
+fn edited_since_it_landed() -> Pair {
+    let mut pair = pair();
+    let base = pair.both[1].base.clone();
+    let feature = pair.b().save("feature.ts", "run(LISTED, 1);\n");
+    pair.b().fetched("origin/bob/feature", &feature);
+    pair.b().git(&format!("reset --hard {base}"));
+    pair.b().save("other.ts", "");
+    pair.b().git(&format!("cherry-pick {feature}"));
+    let main = pair.b().save("feature.ts", "run(LISTED, 2);\n");
+    pair.b().fetched("origin/main", &main);
+    pair.b().git(&format!("reset --hard {feature}"));
+    pair.a().git(&format!("reset --hard {main}"));
+    pair.a().write("rule.ts", "");
+    pair.a().write("feature.ts", "run(2);\n");
+    pair.both[0].base.clone_from(&main);
+    pair.both[0].head = main;
+    pair.both[1].head = feature;
+    pair
 }
 
 #[test]
 fn what_landed_is_not_its_branchs_however_main_has_changed_it_since() {
-    let (repo, [mut a, mut b]) = repo();
-    let (main, linked) = (&repo.main, &repo.linked);
-    let base = b.base.clone();
-    fs::write(linked.join("feature.ts"), "run(LISTED, 1);\n").unwrap();
-    commit(linked, "feature");
-    let feature = run_git(linked, &["rev-parse", "HEAD"]);
-    run_git(
-        linked,
-        &["update-ref", "refs/remotes/origin/bob/feature", "HEAD"],
-    );
-    // It lands on top of another commit, and main then edits its line.
-    run_git(linked, &["reset", "-q", "--hard", &base]);
-    fs::write(linked.join("other.ts"), "").unwrap();
-    commit(linked, "other");
-    run_git(linked, &["cherry-pick", &feature]);
-    fs::write(linked.join("feature.ts"), "run(LISTED, 2);\n").unwrap();
-    commit(linked, "edit");
-    run_git(linked, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-    // a is on that main and removes the name everywhere.
-    run_git(main, &["reset", "-q", "--hard", "origin/main"]);
-    a.base = run_git(main, &["rev-parse", "HEAD"]);
-    a.head.clone_from(&a.base);
-    fs::write(main.join("rule.ts"), "").unwrap();
-    fs::write(main.join("feature.ts"), "run(2);\n").unwrap();
-    assert!(check(std::slice::from_ref(&a)).is_empty());
-    // Nor is it its worktree's, until that uses the name anew.
-    run_git(linked, &["reset", "-q", "--hard", &feature]);
-    b.head = feature;
-    let both = [a, b];
-    assert!(check(&both).is_empty());
-    fs::write(linked.join("more.ts"), "run(LISTED);\n").unwrap();
-    assert_eq!(check(&both).len(), 2);
+    let pair = edited_since_it_landed();
+    assert_eq!((pair.alone(), check(&pair.both)), (vec![], vec![]));
+}
+
+#[test]
+fn a_worktree_left_behind_counts_once_it_uses_the_name_anew() {
+    let pair = edited_since_it_landed();
+    pair.b().write("more.ts", USE);
+    assert_eq!(check(&pair.both).len(), 2);
 }
 
 #[test]
 fn a_worktree_is_read_again_only_when_it_changed() {
-    let (repo, both) = repo();
-    fs::write(repo.linked.join("feature.ts"), "run(LISTED);\n").unwrap();
-    fs::write(repo.main.join("rule.ts"), "").unwrap();
+    let pair = pair();
+    pair.b().write("feature.ts", USE);
+    pair.a().write("rule.ts", "");
     let mut names = NameCheck::default();
-    assert_eq!(names.clashes(&both, &BTreeSet::new()).len(), 2);
-    fs::remove_file(repo.linked.join("feature.ts")).unwrap();
-    assert_eq!(names.clashes(&both, &BTreeSet::new()).len(), 2);
-    let changed = BTreeSet::from([repo.linked.clone()]);
-    assert!(names.clashes(&both, &changed).is_empty());
+    names.clashes(&pair.both, &BTreeSet::new());
+    pair.b().delete("feature.ts");
+    let changes = [BTreeSet::new(), BTreeSet::from([pair.b().to_owned()])];
+    assert_eq!(
+        changes.map(|changed| names.clashes(&pair.both, &changed).len()),
+        [2, 0]
+    );
 }

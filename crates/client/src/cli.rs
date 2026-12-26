@@ -225,6 +225,9 @@ enum Command {
         /// Set only if the key is at this version; 0 creates it only.
         #[arg(long, value_name = "N")]
         if_version: Option<String>,
+        /// Clear it after this long, such as 30m, 2h or 7d. Otherwise it stays.
+        #[arg(long = "for", value_name = "TIME")]
+        lasts: Option<String>,
         /// A line saying more about the value.
         #[arg(long, value_name = "TEXT")]
         detail: Option<String>,
@@ -300,7 +303,7 @@ enum Command {
         )]
         role: Option<String>,
         /// What you do next or wait for, in one short line, for the dashboard.
-        #[arg(long, value_name = "TEXT", conflicts_with_all = ["now", "role"])]
+        #[arg(long, value_name = "TEXT", conflicts_with = "now")]
         doing: Option<String>,
         /// Hand what this session holds in the role back to another listener.
         #[arg(long, requires = "role")]
@@ -787,6 +790,7 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             value,
             commit,
             if_version,
+            lasts,
             detail,
             link,
             session,
@@ -797,6 +801,7 @@ fn state(command: Command, mut word: impl FnMut(&str)) {
             }
             flag(&mut word, "--commit", commit.as_deref());
             flag(&mut word, "--if-version", if_version.as_deref());
+            flag(&mut word, "--for", lasts.as_deref());
             flag(&mut word, "--detail", detail.as_deref());
             flag(&mut word, "--link", link.as_deref());
             flag(&mut word, "--session", session.session.as_deref());
@@ -1137,6 +1142,13 @@ mod tests {
             Cli::try_parse_from([PROGRAM, "read", "k"]).is_err(),
             "read needs a session"
         );
+    }
+
+    #[test]
+    fn a_roles_watch_says_what_its_session_is_doing() {
+        let line = "watch --role fixer --session a --doing Rest";
+        let written: Vec<&str> = line.split(' ').collect();
+        assert_eq!(words(&written), written);
     }
 
     /// Whether the parser refuses the line.

@@ -369,9 +369,11 @@ fn run(args: &[&str], joins: bool, doing: Option<&str>) -> io::Result<()> {
     }
     let mut request = match args {
         ["hints", words @ ..] => return hints::run(words),
-        ["watch", "--role", name, "--session", session] => return roles::watch(name, session),
+        ["watch", "--role", name, "--session", session] => {
+            return roles::watch(name, session, doing.as_deref());
+        }
         ["watch", "--role", name, "--release", "--session", session] => {
-            return roles::release(name, session);
+            return roles::release(name, session, doing.as_deref());
         }
         ["comment", words @ .., "--session", name] => return comments::comment(words, name),
         ["comments", words @ .., "--session", name] => return comments::list(words, name),
@@ -894,6 +896,12 @@ fn rearm(words: &[&str]) -> Option<String> {
     if rest.first() == Some(&"--now") {
         return None;
     }
+    if let ["--role", role, "--release", session @ ..] = rest {
+        let plain = [&["watch", "--role", role], session].concat().join(" ");
+        return Some(format!(
+            "To take the role's work again, listen in the background: substate {plain}"
+        ));
+    }
     // A key's watch ends with its wake, so naming it again is a choice.
     let rest = rest.strip_prefix(&["--once"]).unwrap_or(rest);
     let named = rest.iter().take_while(|w| !w.starts_with("--")).count();
@@ -938,6 +946,14 @@ mod tests {
     fn a_listening_watch_names_itself_to_rearm() {
         let words = ["watch", "--role", "fixer", "--session", "a"];
         let line = super::rearm(&words).unwrap();
+        assert!(line.ends_with("substate watch --role fixer --session a"));
+    }
+
+    #[test]
+    fn work_handed_back_is_not_handed_back_again() {
+        let words = ["watch", "--role", "fixer", "--release", "--session", "a"];
+        let line = super::rearm(&words).unwrap();
+        assert!(!line.contains("Act on it"), "{line}");
         assert!(line.ends_with("substate watch --role fixer --session a"));
     }
 

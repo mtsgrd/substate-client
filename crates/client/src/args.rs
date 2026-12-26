@@ -205,10 +205,12 @@ fn value(text: &str) -> io::Result<keys::Json> {
 fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
     let mut commit = None;
     let (mut detail, mut link, mut if_version) = (None, None, None);
+    let mut expires_in = None;
     while let [flag, value, rest @ ..] = flags {
         match *flag {
             "--commit" if commit.is_none() => commit = Some((*value).into()),
             "--if-version" if if_version.is_none() => if_version = Some(number(value)?),
+            "--for" if expires_in.is_none() => expires_in = Some(seconds(value)?),
             "--detail" if detail.is_none() => detail = Some((*value).into()),
             "--link" if link.is_none() => link = Some((*value).into()),
             _ => return Err(io::Error::other(HELP)),
@@ -225,7 +227,22 @@ fn set(key: &str, status: &str, mut flags: &[&str]) -> io::Result<Operation> {
         detail,
         link,
         if_version,
+        expires_in,
     })
+}
+
+/// How long, such as 30m, 2h or 7d, in seconds.
+fn seconds(text: &str) -> io::Result<u64> {
+    let units = [('s', 1), ('m', 60), ('h', 60 * 60), ('d', 24 * 60 * 60)];
+    units
+        .iter()
+        .find_map(|(unit, each)| {
+            text.strip_suffix(*unit)?
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(*each)
+        })
+        .ok_or_else(|| io::Error::other("--for takes a time such as 30m, 2h or 7d"))
 }
 
 /// Whether the words ask for this.
@@ -248,6 +265,18 @@ fn a_set_accepts_its_flags_in_any_order() {
         assert!(asks(
             &format!("set deploy/web ready {flags}"),
             ready.clone()
+        ));
+    }
+}
+
+#[test]
+fn a_set_says_how_long_it_lasts() {
+    use substate_testkit::keys::{With, set};
+    for (words, seconds) in [("45s", 45), ("30m", 1800), ("2h", 7200), ("7d", 604_800)] {
+        let lasting = set("main/frozen", true).lasting(seconds);
+        assert!(asks(
+            &format!("set main/frozen true --for {words}"),
+            lasting
         ));
     }
 }
@@ -284,6 +313,10 @@ fn malformed_and_former_commands_are_refused() {
         "set deploy {\"a\":1} --if-version",
         "set deploy ready --detail a --detail b",
         "set deploy ok --if-version -1",
+        "set deploy ok --for 2",
+        "set deploy ok --for 0h",
+        "set deploy ok --for 2w",
+        "set deploy null --for 2h",
         "watch deploy other//path",
         "wait",
         "wait deploy/web",
